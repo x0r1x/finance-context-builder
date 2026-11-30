@@ -1,9 +1,12 @@
 from __future__ import annotations
 
+from datetime import date
 from pathlib import Path
 
 import pytest
+from tests.helpers.published import published_context
 
+from finance_context.context.observations import build_observations
 from finance_context.excel.a1 import index_to_col, parse_addr
 from finance_context.layout.detect import detect_layout
 from finance_context.layout.periods import marker_token
@@ -258,6 +261,134 @@ def test_visible_gap_still_splits_the_period_run() -> None:
     ]
     sheet = detect_layout(cells).sheets[0]
     assert [period.period_key for period in sheet.axes[0].periods] == ["2024", "2025"]
+
+
+@pytest.mark.parametrize(("row_shift", "col_shift"), [(0, 0), (5, 3)])
+def test_spaced_quarter_end_dates_form_one_axis(row_shift: int, col_shift: int) -> None:
+    sheet_name = f"Cash flow {row_shift}"
+    header_row = 4 + row_shift
+    first_row = 13 + row_shift
+    cols = [col + col_shift for col in (5, 7, 9, 11, 13)]
+    dates = [
+        date(2018, 3, 30),
+        date(2018, 6, 30),
+        date(2018, 9, 30),
+        date(2018, 12, 31),
+        date(2019, 3, 30),
+    ]
+    cells = [
+        _c(
+            sheet_name,
+            f"{index_to_col(col)}{header_row}",
+            str((end - date(1899, 12, 30)).days),
+            number_format="mm/yyyy",
+        )
+        for col, end in zip(cols, dates, strict=True)
+    ]
+    label = index_to_col(2 + col_shift)
+    cells.append(_c(sheet_name, f"{label}{header_row + 1}", "Currency"))
+    cells.extend(_c(sheet_name, f"{index_to_col(col)}{header_row + 1}", "A") for col in cols)
+    for offset, item in enumerate(("Operating profit", "Tax")):
+        row = first_row + offset
+        cells.append(_c(sheet_name, f"{label}{row}", item))
+        cells.extend(_c(sheet_name, f"{index_to_col(col)}{row}", str(col * 11)) for col in cols)
+
+    layout = detect_layout(cells)
+    sheet = layout.sheets[0]
+    block = next(block for block in sheet.blocks if any(row.row == first_row for row in block.rows))
+    assert block.kind == "timeline"
+    axis = next(axis for axis in sheet.axes if axis.id in block.axis_ids)
+    assert axis.header_row == header_row
+    assert axis.grain == "quarter"
+    assert [period.col for period in axis.periods] == cols
+    assert [period.period_key for period in axis.periods] == [
+        "2018Q1",
+        "2018Q2",
+        "2018Q3",
+        "2018Q4",
+        "2019Q1",
+    ]
+    doc = published_context(
+        job_id="spaced-quarters",
+        workbook_meta={"sheets": [{"name": sheet_name}]},
+        cells=cells,
+        layout=layout,
+    )
+    observations = build_observations(doc, [], q="Operating profit").observations
+    assert [(item.source.cell, item.period_id, item.value) for item in observations] == [
+        (f"{index_to_col(col)}{first_row}", key, str(col * 11))
+        for col, key in zip(cols, ("2018Q1", "2018Q2", "2018Q3", "2018Q4", "2019Q1"), strict=True)
+    ]
+
+
+def test_spaced_year_ends_choose_the_ruler_below_scenario_dates() -> None:
+    sheet_name = "Scenario"
+    cols = [5, 7, 9, 11, 13]
+    cells = [
+        _c(sheet_name, "E5", "31.12.2023"),
+        _c(sheet_name, "B6", "Stress test"),
+        _c(sheet_name, "O7", "31.12.1906"),
+        _c(sheet_name, "D14", "Stress revenue"),
+        _c(sheet_name, "D15", "Stress costs"),
+    ]
+    for col, year in zip(cols, range(2026, 2031), strict=True):
+        letter = index_to_col(col)
+        cells.extend(
+            [
+                _c(sheet_name, f"{letter}6", "31.12.1901"),
+                _c(sheet_name, f"{letter}7", f"31.12.{year}"),
+                _c(sheet_name, f"{letter}8", "F"),
+                _c(sheet_name, f"{letter}14", str(col * 10)),
+                _c(sheet_name, f"{letter}15", str(col * 20)),
+            ]
+        )
+
+    sheet = detect_layout(cells).sheets[0]
+    assert len(sheet.axes) == 1
+    axis = sheet.axes[0]
+    assert axis.header_row == 7
+    assert axis.grain == "year"
+    assert [period.col for period in axis.periods] == cols
+    years = [str(year) for year in range(2026, 2031)]
+    assert [period.period_key for period in axis.periods] == years
+    block = next(block for block in sheet.blocks if axis.id in block.axis_ids)
+    assert {row.row for row in block.rows if row.kind == "fact"} == {14, 15}
+
+
+def test_spaced_dates_do_not_join_independently_labelled_columns() -> None:
+    cells = [
+        _c("Tables", "B1", "31.12.2024"),
+        _c("Tables", "D1", "31.12.2025"),
+        _c("Tables", "F1", "31.12.2026"),
+        _c("Tables", "A2", "Revenue"),
+        _c("Tables", "B2", "600"),
+        _c("Tables", "C2", "Costs"),
+        _c("Tables", "D2", "200"),
+        _c("Tables", "E2", "Tax"),
+        _c("Tables", "F2", "100"),
+    ]
+    assert detect_layout(cells).sheets[0].axes == []
+
+
+def test_spaced_scenarios_with_one_reference_date_keep_local_keys() -> None:
+    cells = [
+        _c("Scenarios", "E1", "31.12.2024"),
+        _c("Scenarios", "D4", "Revenue"),
+        _c("Scenarios", "E4", "600"),
+        _c("Scenarios", "G4", "700"),
+        _c("Scenarios", "I4", "800"),
+        _c("Scenarios", "D5", "Costs"),
+        _c("Scenarios", "E5", "200"),
+        _c("Scenarios", "G5", "300"),
+        _c("Scenarios", "I5", "400"),
+    ]
+    sheet = detect_layout(cells).sheets[0]
+    assert sheet.axes == []
+    block = next(
+        block for block in sheet.blocks if any(row.label == "Revenue" for row in block.rows)
+    )
+    assert block.kind == "matrix"
+    assert [header.period_key for header in block.axis.headers] == ["c5", "c7", "c9"]
 
 
 def test_explicit_period_marker_stays_a_period_column() -> None:

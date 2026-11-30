@@ -1,8 +1,10 @@
 from __future__ import annotations
 
 import re
+from bisect import bisect_left, bisect_right
 from collections import defaultdict
 from datetime import date
+from itertools import groupby, pairwise
 
 from finance_context.excel.a1 import format_addr, index_to_col
 from finance_context.excel.dates import is_date_format, serial_to_date
@@ -102,17 +104,18 @@ def _axis_candidates(
     formula_cols = _formula_timeline_cols(by_row)
     candidates: list[tuple[list[int], TimeAxis]] = []
     bands = _header_bands(by_row, date1904)
+    row_ids = sorted(by_row)
     # One pass per column set. Every band used to rescan the rows under its header.
     scan = DerivedScan(by_row, date1904, [max(band_rows) for band_rows in bands])
     for band_rows in bands:
         body_end = _next_band_row(bands, max(band_rows))
         for axis in _axes_from_band(
-            sheet, band_rows, by_row, date1904, known, body_end=body_end, scan=scan
+            sheet, band_rows, by_row, date1904, known, body_end=body_end, row_ids=row_ids, scan=scan
         ):
             if _period_count(axis) >= 2:
                 candidates.append((band_rows, axis))
     taken = {row_n for band_rows, _ in candidates for row_n in band_rows}
-    for row_n in sorted(by_row):
+    for row_n in row_ids:
         if row_n in taken:
             continue
         labeled = _relative_run(
@@ -1438,6 +1441,7 @@ def _axes_from_band(
     hidden_cols: set[int] | None = None,
     body_end: int | None = None,
     *,
+    row_ids: list[int],
     scan: DerivedScan,
 ) -> list[TimeAxis]:
     header_row = max(band_rows)
@@ -1552,6 +1556,9 @@ def _axes_from_band(
         by_row=by_row,
         band_rows=band_rows,
         date1904=date1904,
+        spaced_date_cols=_spaced_date_columns(
+            composed, by_row, band_rows, row_ids, date1904, body_end
+        ),
     )
     axes: list[TimeAxis] = []
     multi = len(runs) > 1
@@ -1697,6 +1704,7 @@ def _split_header_runs(
     by_row: dict[int, list[dict]] | None = None,
     band_rows: list[int] | None = None,
     date1904: bool = False,
+    spaced_date_cols: set[int],
 ) -> list[list[AxisHeader]]:
     if not headers:
         return []
@@ -1727,7 +1735,12 @@ def _split_header_runs(
             and (len(runs[-1]) == 1 or _run_continues(runs[-1]))
             and _gap_is_total(prev.col, item.col, by_row, band_rows, date1904)
         )
-        gap = physical_gap and not join_gap and (not bridged or (hidden_only and not continues))
+        gap = (
+            physical_gap
+            and item.col not in spaced_date_cols
+            and not join_gap
+            and (not bridged or (hidden_only and not continues))
+        )
         left_cls = _header_key_class(prev.period_key)
         right_cls = _header_key_class(item.period_key)
         grain_break = (
@@ -1764,6 +1777,67 @@ def _split_header_runs(
         else:
             runs[-1].append(item)
     return [run for run in runs if len(run) >= 2]
+
+
+def _spaced_date_columns(
+    headers: list[AxisHeader],
+    by_row: dict[int, list[dict]],
+    band_rows: list[int],
+    row_ids: list[int],
+    date1904: bool,
+    body_end: int | None,
+) -> set[int]:
+    """Return continuation columns for a dated ruler with alternating blanks.
+
+    Three dates establish a repeated step. A data row before the next header
+    must span the ruler and leave its separator columns empty.
+    """
+    if len(headers) < 3 or not any(right.col - left.col == 2 for left, right in pairwise(headers)):
+        return set()
+    occupied = {
+        int(cell["col"])
+        for row in band_rows
+        for cell in by_row[row]
+        if cell.get("formula_raw") or _text(cell, date1904)
+    }
+    dates = {
+        header.col: _month_index(header.period_key)
+        for header in headers
+        if parse_period_key(header.period_key)[3]
+    }
+
+    def step(pair: tuple[AxisHeader, AxisHeader]) -> int | None:
+        left, right = (header.col for header in pair)
+        if right - left != 2 or left + 1 in occupied:
+            return None
+        first, last = dates.get(left), dates.get(right)
+        if first is None or last is None:
+            return None
+        delta = last - first
+        return delta if delta in _MONTH_STEPS else None
+
+    connected: set[int] = set()
+    start = bisect_right(row_ids, max(band_rows))
+    end = len(row_ids) if body_end is None else bisect_left(row_ids, body_end)
+    for delta, pairs in groupby(pairwise(headers), key=step):
+        if delta is None:
+            continue
+        run = list(pairs)
+        if len(run) < 2:
+            continue
+        first, last = run[0][0].col, run[-1][1].col
+        for index in range(start, end):
+            span = [cell for cell in by_row[row_ids[index]] if first <= int(cell["col"]) <= last]
+            if any(
+                (int(cell["col"]) - first) % 2
+                and (cell.get("formula_raw") or _text(cell, date1904))
+                for cell in span
+            ):
+                continue
+            if sum(_span_has_value([cell], date1904) for cell in span) >= 3:
+                connected.update(right.col for _, right in run)
+                break
+    return connected
 
 
 _SCENARIO_BANNERS = {"actual", "budget", "forecast", "plan", "бюджет", "план", "прогноз", "факт"}
