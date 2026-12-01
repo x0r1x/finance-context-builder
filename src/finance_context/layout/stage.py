@@ -6,11 +6,10 @@ import shutil
 import tempfile
 import time
 from collections.abc import Iterator
-from functools import cache
 from pathlib import Path
 
 from finance_context.excel.a1 import parse_addr
-from finance_context.layout.axes import calendar_years
+from finance_context.layout.calendar_sources import CalendarSources, calendar_years
 from finance_context.layout.cells import LayoutCell
 from finance_context.layout.detect import _sheet_layout, detect_layout
 from finance_context.layout.models import Layout, SheetLayout
@@ -203,15 +202,25 @@ def _detect_from_groups(
     meta: dict | None,
 ) -> Layout:
     """Lay out one sheet, then drop its cells. Shared timelines read flag rows only."""
-    @cache
+    path = dest_dir / "ir" / "cells.parquet"
+
     def workbook_years() -> tuple[set[int], set[int]]:
         batches = _iter_parquet_rows(
-            dest_dir / "ir" / "cells.parquet",
+            path,
             ["cached_value", "number_format", "formula_raw"],
             where="cached_value IS NOT NULL AND number_format IS NOT NULL",
         )
         return calendar_years((record for _, batch in batches for record in batch), date1904)
 
+    def read_calendar_row(sheet: str, row: int):
+        for _, batch in _iter_parquet_rows(
+            path, ["col", "cached_value", "number_format", "formula_raw"],
+            where="sheet = ? AND row = ? AND number_format IS NOT NULL",
+            params=[sheet, row],
+        ):
+            yield from batch
+
+    calendar_sources = CalendarSources(workbook_years, read_calendar_row, names)
     prepared = edges
     sheets = []
     try:
@@ -231,7 +240,7 @@ def _detect_from_groups(
                     hidden_rows=hidden_rows,
                     summary_below=summary_below,
                     defined_names=defined_names,
-                    workbook_years=workbook_years,
+                    calendar_sources=calendar_sources,
                 )
             )
             del sheet_cells

@@ -366,6 +366,7 @@ def test_spaced_year_end_mirrors_need_calendar_evidence(
         _c("Inputs", "D14", "Opening cost"),
         _c("Stress", "D14", "Scenario cost"),
         _c("Stress", "D164", "Scenario inputs"),
+        _c("Stress", "D173", "Scenario fallback"),
         _c("Accounts", "D11", "Revenue"),
     ]
     epoch = date(1899, 12, 30)
@@ -391,9 +392,15 @@ def test_spaced_year_end_mirrors_need_calendar_evidence(
                 _c("Stress", f"{letter}7", modern_serial, number_format="mm/yyyy",
                    formula=f"=DATE({modern_year},12,31)"),
                 _c("Stress", f"{letter}14", str(col * 10)),
-                _c("Stress", f"{letter}158", early_serial, number_format="mm/yyyy",
-                   formula=f"='Calendar source'!{letter}48"),
+                    _c(
+                        "Stress", f"{letter}158", early_serial, number_format="mm-dd-yy",
+                        formula=(
+                            "=INDEX('Calendar source'!$E$48:$M$48,"
+                            f'MATCH("F",\'Calendar source\'!$E$49:$M$49,0)+{letter}157)'
+                        ),
+                    ),
                 _c("Stress", f"{letter}164", str(col * 20)),
+                _c("Stress", f"{letter}173", "0"),
                 _c("Accounts", f"{letter}8", quarter_serial, number_format="mm/yyyy",
                    formula=f"='Calendar source'!{letter}54"),
                 _c("Accounts", f"{letter}11", str(col * 30)),
@@ -448,6 +455,71 @@ def test_spaced_year_end_mirrors_need_calendar_evidence(
         assert {item.period_id for item in local}.isdisjoint(
             {str(year) for year in (*range(1900, 1905), *range(2026, 2031))}
         )
+        fallback_row = build_observations(doc, [], q="Scenario fallback").observations
+        assert [(item.source.cell, item.period_id, item.value) for item in fallback_row] == [
+            (f"{index_to_col(col)}173", f"c{col}", "0") for col in cols
+        ]
+
+
+@pytest.mark.parametrize("linked_to_epoch", [False, True])
+def test_spaced_summary_keeps_working_calendar_and_rejects_only_the_scaffold_tail(
+    linked_to_epoch: bool,
+) -> None:
+    epoch = date(1899, 12, 30)
+    working = [
+        date(2026, month, day) for month, day in ((3, 31), (6, 30), (9, 30), (12, 31))
+    ] + [date(year, 12, 31) for year in range(2027, 2031)]
+    working_keys = [day.isoformat() for day in working]
+    early = [1925, 1926, 1927, 1928, 1929]
+    cells = [_c("Summary", "B3", "Cash flow")]
+    for col, year in enumerate(range(1900, 1930), start=5):
+        cells.append(
+            _c(
+                "Setup", f"{index_to_col(col)}48", str((date(year, 12, 31) - epoch).days),
+                number_format="mm/yyyy", formula=f"=DATE({year},12,31)",
+            )
+        )
+    for index, day in enumerate(working + [date(year, 12, 31) for year in early]):
+        col = index * 2 + 5
+        letter = index_to_col(col)
+        serial = str((day - epoch).days)
+        upstream = "=DATE(YEAR(A1),12,31)"
+        if day.year in early:
+            upstream = (
+                f"=Setup!{index_to_col(day.year - 1900 + 5)}48"
+                if linked_to_epoch else "=INDEX(Setup!A:AI,48,COLUMN())"
+            )
+        cells.extend(
+            [
+                _c("Inputs", f"{letter}8", serial, number_format="mm/yyyy", formula=upstream),
+                _c("Summary", f"{letter}2", serial, number_format="mm/yyyy",
+                   formula=f"=Inputs!${letter}$8"),
+                _c("Summary", f"{letter}3", str(col)),
+            ]
+        )
+
+    layout = detect_layout(cells)
+    summary = next(sheet for sheet in layout.sheets if sheet.name == "Summary")
+    assert {axis.id: [period.period_key for period in axis.periods] for axis in summary.axes} == (
+        {"Summary!r2c5": working_keys}
+        if linked_to_epoch
+        else {"Summary!r2c5": working_keys, "Summary!r2c21": list(map(str, early))}
+    )
+    doc = published_context(
+        job_id="summary-tail",
+        workbook_meta={"sheets": [{"name": sheet.name} for sheet in layout.sheets]},
+        cells=cells,
+        layout=layout,
+    )
+    observations = build_observations(doc, [], q="Cash flow").observations
+    assert [
+        (item.source.cell, item.period_id, item.value) for item in observations[:len(working)]
+    ] == [
+        (f"{index_to_col(col)}3", key, str(col))
+        for col, key in zip(range(5, 21, 2), working_keys, strict=True)
+    ]
+    if linked_to_epoch:
+        assert {item.period_id for item in observations}.isdisjoint(map(str, early))
 
 
 def test_spaced_dates_do_not_join_independently_labelled_columns() -> None:

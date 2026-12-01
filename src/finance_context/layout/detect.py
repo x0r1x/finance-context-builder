@@ -2,19 +2,17 @@ from __future__ import annotations
 
 from bisect import bisect_left
 from collections import defaultdict
-from functools import cache
 from pathlib import Path
 
 from finance_context.formulas.models import as_edge
 from finance_context.layout.axes import (
-    CalendarYears,
     _axis_candidates,
     _series_row_above,
     _table_groups,
-    calendar_years,
     is_labeled_model_year,
     local_model_year_regions,
 )
+from finance_context.layout.calendar_sources import CalendarSources, calendar_years
 from finance_context.layout.cells import (
     _cell_at,
     _is_number,
@@ -92,7 +90,6 @@ def detect_layout(
             order.append(name)
         bucket.append(cell)
 
-    @cache
     def workbook_years() -> tuple[set[int], set[int]]:
         return calendar_years(
             (
@@ -102,6 +99,15 @@ def detect_layout(
             date1904,
         )
 
+    def read_calendar_row(sheet: str, row: int):
+        for cell in by_sheet[sheet]:
+            if int(cell["row"]) == row:
+                yield (
+                    int(cell["col"]), cell.get("cached_value"),
+                    cell.get("number_format"), cell.get("formula_raw"),
+                )
+
+    calendar_sources = CalendarSources(workbook_years, read_calendar_row, order)
     sheets = [
         _sheet_layout(
             name,
@@ -114,7 +120,7 @@ def detect_layout(
             summary_below=below,
             defined_names=defined_names,
             name_headers=name_headers,
-            workbook_years=workbook_years,
+            calendar_sources=calendar_sources,
         )
         for name in order
     ]
@@ -135,7 +141,7 @@ def _sheet_layout(
     summary_below: dict[str, bool],
     defined_names: list | None,
     name_headers: tuple[str, ...] | None = None,
-    workbook_years: CalendarYears,
+    calendar_sources: CalendarSources,
 ) -> SheetLayout:
     """Blocks for one sheet. The caller drops ``sheet_cells`` before the next sheet."""
     row_ids = None if hidden_rows is None else set(hidden_rows.get(name, ()))
@@ -149,7 +155,7 @@ def _sheet_layout(
         summary_below=summary_below.get(name, True),
         defined_names=defined_names,
         name_headers=name_headers,
-        workbook_years=workbook_years,
+        calendar_sources=calendar_sources,
     )
     chart = chart_note(name)
     if chart:
@@ -170,7 +176,7 @@ def _blocks_for_sheet(
     defined_names: list | None = None,
     name_headers: tuple[str, ...] | None = None,
     *,
-    workbook_years: CalendarYears,
+    calendar_sources: CalendarSources,
 ) -> tuple[list[Block], list[TimeAxis], list[str]]:
     by_row: dict[int, list[dict]] = defaultdict(list)
     for cell in cells:
@@ -187,7 +193,7 @@ def _blocks_for_sheet(
             summary_below,
             defined_names,
             name_headers,
-            workbook_years=workbook_years,
+            calendar_sources=calendar_sources,
         )
     finally:
         clear_row_index()
@@ -204,14 +210,14 @@ def _blocks_indexed(
     defined_names: list | None,
     name_headers: tuple[str, ...] | None = None,
     *,
-    workbook_years: CalendarYears,
+    calendar_sources: CalendarSources,
 ) -> tuple[list[Block], list[TimeAxis], list[str]]:
     grids, grid_cells = sensitivity_blocks(sheet, by_row, date1904)
     if grid_cells:
         by_row = _without_taken(by_row, grid_cells)
         bind_row_index(by_row)
     found, axis_notes, local_headers = _axis_candidates(
-        sheet, by_row, date1904, hidden_cols, workbook_years=workbook_years
+        sheet, by_row, date1904, hidden_cols, calendar_sources=calendar_sources
     )
     horizontal_headers = sorted({axis.header_row for _band, axis in found if not axis.transposed})
     panels, panel_cells, schedules = local_table_blocks(
