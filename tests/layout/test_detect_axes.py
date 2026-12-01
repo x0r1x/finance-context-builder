@@ -8,9 +8,11 @@ from tests.helpers.published import published_context
 
 from finance_context.context.observations import build_observations
 from finance_context.excel.a1 import index_to_col, parse_addr
+from finance_context.formulas.stage import IR_CELL_COLUMNS
 from finance_context.layout.detect import detect_layout
 from finance_context.layout.periods import marker_token
 from finance_context.layout.stage import layout_workbook
+from finance_context.store.fs import write_parquet
 
 
 def _c(
@@ -353,6 +355,99 @@ def test_spaced_year_ends_choose_the_ruler_below_scenario_dates() -> None:
     assert [period.period_key for period in axis.periods] == years
     block = next(block for block in sheet.blocks if axis.id in block.axis_ids)
     assert {row.row for row in block.rows if row.kind == "fact"} == {14, 15}
+
+
+@pytest.mark.parametrize("historical_source", [False, True])
+@pytest.mark.parametrize("parquet", [False, True])
+def test_spaced_year_end_mirrors_need_calendar_evidence(
+    tmp_path: Path, historical_source: bool, parquet: bool
+) -> None:
+    cells = [
+        _c("Inputs", "D14", "Opening cost"),
+        _c("Stress", "D14", "Scenario cost"),
+        _c("Stress", "D164", "Scenario inputs"),
+        _c("Accounts", "D11", "Revenue"),
+    ]
+    epoch = date(1899, 12, 30)
+    cols = [5, 7, 9, 11, 13]
+    for index, col in enumerate(cols):
+        letter = index_to_col(col)
+        early_year = 1900 + index
+        early_serial = str((date(early_year, 12, 31) - epoch).days)
+        modern_year = 2026 + index
+        modern_serial = str((date(modern_year, 12, 31) - epoch).days)
+        quarter_serial = str((date(2018 + index // 4, (index % 4) * 3 + 3, 28) - epoch).days)
+        cells.extend(
+            [
+                _c(
+                    "Calendar source", f"{letter}48", early_serial, number_format="mm/yyyy",
+                    formula=None if historical_source else f"=DATE({early_year},12,31)",
+                ),
+                _c("Calendar source", f"{letter}54", quarter_serial, number_format="mm/yyyy"),
+                _c("Inputs", f"{letter}8", early_serial, number_format="mm/yyyy",
+                   formula=f"='Calendar source'!${letter}$48"),
+                _c("Inputs", f"{letter}14", "0", number_format="#,##0",
+                   formula=f"=SUM({letter}15:{letter}19)"),
+                _c("Stress", f"{letter}7", modern_serial, number_format="mm/yyyy",
+                   formula=f"=DATE({modern_year},12,31)"),
+                _c("Stress", f"{letter}14", str(col * 10)),
+                _c("Stress", f"{letter}158", early_serial, number_format="mm/yyyy",
+                   formula=f"='Calendar source'!{letter}48"),
+                _c("Stress", f"{letter}164", str(col * 20)),
+                _c("Accounts", f"{letter}8", quarter_serial, number_format="mm/yyyy",
+                   formula=f"='Calendar source'!{letter}54"),
+                _c("Accounts", f"{letter}11", str(col * 30)),
+            ]
+        )
+
+    if parquet:
+        write_parquet(
+            tmp_path / "ir" / "cells.parquet",
+            IR_CELL_COLUMNS,
+            [tuple(cell.get(name) for name, _ in IR_CELL_COLUMNS) for cell in cells],
+        )
+        layout = layout_workbook(tmp_path, edges=[])
+    else:
+        layout = detect_layout(cells)
+    sheets = {sheet.name: sheet for sheet in layout.sheets}
+    assert {axis.header_row for axis in sheets["Inputs"].axes} == (
+        {8} if historical_source else set()
+    )
+    assert {axis.header_row for axis in sheets["Stress"].axes} == (
+        {7, 158} if historical_source else {7}
+    )
+    assert [period.period_key for period in sheets["Accounts"].axes[0].periods] == [
+        "2018Q1", "2018Q2", "2018Q3", "2018Q4", "2019Q1"
+    ]
+    doc = published_context(
+        job_id="year-end-mirrors",
+        workbook_meta={"sheets": [{"name": name} for name in sheets]},
+        cells=cells,
+        layout=layout,
+    )
+    observations = build_observations(doc, [], q="Opening cost").observations
+    assert [(item.source.cell, item.value) for item in observations] == [
+        (f"{index_to_col(col)}14", "0") for col in cols
+    ]
+    if not historical_source:
+        fallback = [cell for cell in cells if cell["sheet"] == "Inputs" and cell["row"] != 8]
+        baseline = published_context(
+            job_id="no-calendar",
+            workbook_meta={"sheets": [{"name": "Inputs"}]},
+            cells=fallback,
+            layout=detect_layout(fallback),
+        )
+        expected = build_observations(baseline, [], q="Opening cost").observations
+        assert [item.period_id for item in observations] == [item.period_id for item in expected]
+        scenario = build_observations(doc, [], q="Scenario cost").observations
+        assert [item.period_id for item in scenario] == [str(year) for year in range(2026, 2031)]
+        local = build_observations(doc, [], q="Scenario inputs").observations
+        assert [(item.source.cell, item.value) for item in local] == [
+            (f"{index_to_col(col)}164", str(col * 20)) for col in cols
+        ]
+        assert {item.period_id for item in local}.isdisjoint(
+            {str(year) for year in (*range(1900, 1905), *range(2026, 2031))}
+        )
 
 
 def test_spaced_dates_do_not_join_independently_labelled_columns() -> None:

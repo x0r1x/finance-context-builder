@@ -2,13 +2,16 @@ from __future__ import annotations
 
 from bisect import bisect_left
 from collections import defaultdict
+from functools import cache
 from pathlib import Path
 
 from finance_context.formulas.models import as_edge
 from finance_context.layout.axes import (
+    CalendarYears,
     _axis_candidates,
     _series_row_above,
     _table_groups,
+    calendar_years,
     is_labeled_model_year,
     local_model_year_regions,
 )
@@ -88,6 +91,17 @@ def detect_layout(
             by_sheet[name] = bucket
             order.append(name)
         bucket.append(cell)
+
+    @cache
+    def workbook_years() -> tuple[set[int], set[int]]:
+        return calendar_years(
+            (
+                (cell.get("cached_value"), cell.get("number_format"), cell.get("formula_raw"))
+                for cell in cells
+            ),
+            date1904,
+        )
+
     sheets = [
         _sheet_layout(
             name,
@@ -100,6 +114,7 @@ def detect_layout(
             summary_below=below,
             defined_names=defined_names,
             name_headers=name_headers,
+            workbook_years=workbook_years,
         )
         for name in order
     ]
@@ -120,6 +135,7 @@ def _sheet_layout(
     summary_below: dict[str, bool],
     defined_names: list | None,
     name_headers: tuple[str, ...] | None = None,
+    workbook_years: CalendarYears,
 ) -> SheetLayout:
     """Blocks for one sheet. The caller drops ``sheet_cells`` before the next sheet."""
     row_ids = None if hidden_rows is None else set(hidden_rows.get(name, ()))
@@ -133,6 +149,7 @@ def _sheet_layout(
         summary_below=summary_below.get(name, True),
         defined_names=defined_names,
         name_headers=name_headers,
+        workbook_years=workbook_years,
     )
     chart = chart_note(name)
     if chart:
@@ -152,6 +169,8 @@ def _blocks_for_sheet(
     summary_below: bool = True,
     defined_names: list | None = None,
     name_headers: tuple[str, ...] | None = None,
+    *,
+    workbook_years: CalendarYears,
 ) -> tuple[list[Block], list[TimeAxis], list[str]]:
     by_row: dict[int, list[dict]] = defaultdict(list)
     for cell in cells:
@@ -168,6 +187,7 @@ def _blocks_for_sheet(
             summary_below,
             defined_names,
             name_headers,
+            workbook_years=workbook_years,
         )
     finally:
         clear_row_index()
@@ -183,12 +203,16 @@ def _blocks_indexed(
     summary_below: bool,
     defined_names: list | None,
     name_headers: tuple[str, ...] | None = None,
+    *,
+    workbook_years: CalendarYears,
 ) -> tuple[list[Block], list[TimeAxis], list[str]]:
     grids, grid_cells = sensitivity_blocks(sheet, by_row, date1904)
     if grid_cells:
         by_row = _without_taken(by_row, grid_cells)
         bind_row_index(by_row)
-    found, axis_notes = _axis_candidates(sheet, by_row, date1904, hidden_cols)
+    found, axis_notes, local_headers = _axis_candidates(
+        sheet, by_row, date1904, hidden_cols, workbook_years=workbook_years
+    )
     horizontal_headers = sorted({axis.header_row for _band, axis in found if not axis.transposed})
     panels, panel_cells, schedules = local_table_blocks(
         sheet, by_row, date1904, horizontal_headers, hidden_cols, edges, defined_names,
@@ -206,13 +230,13 @@ def _blocks_indexed(
         and not any((period.row, period.col) in panel_cells for period in item[1].periods)
     ]
     candidates = [item for item in found if not item[1].transposed]
-    groups = _split_side_tables(_table_groups(candidates), by_row, row_ids, date1904)
+    groups = _split_side_tables(_table_groups(candidates), by_row, row_ids, date1904, local_headers)
     blocks: list[Block] = []
     params_blocks: list[Block] = []
     axes: list[TimeAxis] = []
     header_rows: set[int] = set()
     group_cols = [_group_columns(group) for group in groups]
-    starts, ends = _group_bounds(groups, group_cols, row_ids)
+    starts, ends = _group_bounds(groups, group_cols, row_ids, local_headers)
     limits = _side_limits(groups, group_cols, starts, ends, by_row, row_ids, date1904)
     local_rows = [_table_cells(by_row, low, high) for low, high in limits]
     title_owners = _section_title_owners(groups, group_cols, local_rows, starts, date1904)
@@ -607,13 +631,15 @@ def _group_bounds(
     groups: list[list[tuple[list[int], TimeAxis]]],
     group_cols: list[set[int]],
     row_ids: list[int],
+    local_headers: dict[int, set[int]],
 ) -> tuple[list[int], list[int]]:
     """An axis ends at the next ruler that replaces its columns."""
     starts = [min(group[0][0]) for group in groups]
+    boundaries = [*zip(starts, group_cols, strict=True), *local_headers.items()]
     ends = [
         min(
             (
-                later for later, columns in zip(starts, group_cols, strict=True)
+                later for later, columns in boundaries
                 if later > start and _axis_replaces(current, columns)
             ),
             default=row_ids[-1] + 1 if row_ids else start + 1,
@@ -623,12 +649,14 @@ def _group_bounds(
     return starts, ends
 
 
-def _split_side_tables(groups, by_row, row_ids, date1904):
+def _split_side_tables(groups, by_row, row_ids, date1904, local_headers):
     """Keep common-name series together and split runs with their own row names."""
     if all(len(group) == 1 for group in groups):
         return groups
     separate = [[item] for group in groups for item in group]
-    _starts, ends = _group_bounds(separate, [_group_columns(g) for g in separate], row_ids)
+    _starts, ends = _group_bounds(
+        separate, [_group_columns(g) for g in separate], row_ids, local_headers
+    )
     result = []
     slot = 0
     for group in groups:

@@ -3,6 +3,7 @@ from __future__ import annotations
 import re
 from bisect import bisect_left, bisect_right
 from collections import defaultdict
+from collections.abc import Callable, Iterable
 from datetime import date
 from itertools import groupby, pairwise
 
@@ -94,15 +95,37 @@ _MODEL_YEAR_HEADER = re.compile(
 _FP_ENGINE = FormulaEngine(locale_hint="en")
 
 
+CalendarYears = Callable[[], tuple[set[int], set[int]]]
+
+
+def calendar_years(
+    cells: Iterable[tuple[str | None, str | None, str | None]], date1904: bool
+) -> tuple[set[int], set[int]]:
+    years: set[int] = set()
+    literal_years: set[int] = set()
+    for value, number_format, formula in cells:
+        if value is None or not is_date_format(number_format):
+            continue
+        day = serial_to_date(value, date1904=date1904)
+        if day is not None:
+            years.add(day.year)
+            if not formula:
+                literal_years.add(day.year)
+    return years, literal_years
+
+
 def _axis_candidates(
     sheet: str,
     by_row: dict[int, list[dict]],
     date1904: bool,
     hidden_cols: set[int] | None = None,
-) -> tuple[list[tuple[list[int], TimeAxis]], list[str]]:
+    *,
+    workbook_years: CalendarYears,
+) -> tuple[list[tuple[list[int], TimeAxis]], list[str], dict[int, set[int]]]:
     known = set(hidden_cols or ()) | _inferred_hidden_columns(by_row)
     formula_cols = _formula_timeline_cols(by_row)
     candidates: list[tuple[list[int], TimeAxis]] = []
+    local_headers: dict[int, set[int]] = {}
     bands = _header_bands(by_row, date1904)
     row_ids = sorted(by_row)
     # One pass per column set. Every band used to rescan the rows under its header.
@@ -110,7 +133,8 @@ def _axis_candidates(
     for band_rows in bands:
         body_end = _next_band_row(bands, max(band_rows))
         for axis in _axes_from_band(
-            sheet, band_rows, by_row, date1904, known, body_end=body_end, row_ids=row_ids, scan=scan
+            sheet, band_rows, by_row, date1904, known, body_end=body_end, row_ids=row_ids,
+            scan=scan, workbook_years=workbook_years, local_headers=local_headers,
         ):
             if _period_count(axis) >= 2:
                 candidates.append((band_rows, axis))
@@ -171,7 +195,7 @@ def _axis_candidates(
         _keep_dominant(_fold_year_banners(candidates)), by_row, date1904
     )
     vertical, notes = _vertical_axes(sheet, by_row, date1904, horizontal)
-    return [*horizontal, *vertical], notes
+    return [*horizontal, *vertical], notes, local_headers
 
 
 # A smaller rank is a finer period. A repeated quarter label over months is not
@@ -1443,6 +1467,8 @@ def _axes_from_band(
     *,
     row_ids: list[int],
     scan: DerivedScan,
+    workbook_years: CalendarYears,
+    local_headers: dict[int, set[int]],
 ) -> list[TimeAxis]:
     header_row = max(band_rows)
     cols = sorted(
@@ -1557,7 +1583,8 @@ def _axes_from_band(
         band_rows=band_rows,
         date1904=date1904,
         spaced_date_cols=_spaced_date_columns(
-            composed, by_row, band_rows, row_ids, date1904, body_end
+            sheet, composed, by_row, band_rows, row_ids, date1904, body_end,
+            workbook_years, local_headers,
         ),
     )
     axes: list[TimeAxis] = []
@@ -1780,12 +1807,15 @@ def _split_header_runs(
 
 
 def _spaced_date_columns(
+    sheet: str,
     headers: list[AxisHeader],
     by_row: dict[int, list[dict]],
     band_rows: list[int],
     row_ids: list[int],
     date1904: bool,
     body_end: int | None,
+    workbook_years: CalendarYears,
+    local_headers: dict[int, set[int]],
 ) -> set[int]:
     """Return continuation columns for a dated ruler with alternating blanks.
 
@@ -1834,10 +1864,66 @@ def _spaced_date_columns(
                 for cell in span
             ):
                 continue
-            if sum(_span_has_value([cell], date1904) for cell in span) >= 3:
-                connected.update(right.col for _, right in run)
-                break
+            if sum(_span_has_value([cell], date1904) for cell in span) < 3:
+                continue
+            if delta == 12 and not date1904 and run[0][0].period_key == "1900-12-31":
+                ruler = [run[0][0], *(right for _, right in run)]
+                if _epoch_year_end_mirror(sheet, ruler, by_row, band_rows, workbook_years):
+                    # The copied ruler still marks the start of a local table.
+                    local_headers.setdefault(min(band_rows), set()).update(
+                        header.col for header in ruler
+                    )
+                    break
+            connected.update(right.col for _, right in run)
+            break
     return connected
+
+
+def _epoch_year_end_mirror(
+    sheet: str,
+    headers: list[AxisHeader],
+    by_row: dict[int, list[dict]],
+    band_rows: list[int],
+    workbook_years: CalendarYears,
+) -> bool:
+    """Skip widening a copied year-end ladder seeded at the Excel epoch.
+
+    Require a competing calendar and preserve early ranges corroborated by
+    literal dates. The same reference pattern is also used for real calendars.
+    """
+    if any(not header.period_key.endswith("-12-31") for header in headers):
+        return False
+    for row in band_rows:
+        sources = set()
+        for header in headers:
+            cell = _cell_at(by_row[row], header.col)
+            if (
+                cell is None
+                or not is_date_format(cell.get("number_format"))
+                or _cell_iso_date(cell, False) != header.period_key
+                or not (formula := cell.get("formula_raw"))
+            ):
+                break
+            ref = _FP_ENGINE.parse(
+                formula, sheet=sheet, addr=format_addr(header.col, row)
+            ).ast
+            if (
+                not ref
+                or ref["op"] != "ref"
+                or ref.get("external")
+                or not (source_sheet := ref.get("sheet"))
+                or source_sheet.casefold() == sheet.casefold()
+            ):
+                break
+            sources.add((source_sheet.casefold(), ref["row"], ref["col"] - header.col))
+        else:
+            if len(sources) == 1:
+                years, literal_years = workbook_years()
+                last = int(headers[-1].period_key[:4])
+                return not any(1900 <= year <= last for year in literal_years) and any(
+                    year > last and year + 1 in years and year + 2 in years for year in years
+                )
+    return False
 
 
 _SCENARIO_BANNERS = {"actual", "budget", "forecast", "plan", "бюджет", "план", "прогноз", "факт"}
