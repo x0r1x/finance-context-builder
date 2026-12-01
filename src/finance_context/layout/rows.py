@@ -889,40 +889,35 @@ def _promote_template_siblings(
     unit_cols: set[int],
     date1904: bool,
 ) -> None:
-    """A blank list line is not a section just because its periods are empty.
-
-    ``Units, product 5`` repeats ``Units, product 1``: the same stem once the
-    index is blanked, and the same unit text when that column is filled.
-    Those rows stay in the list. A header has no such neighbour, so it still
-    opens the section. The run stops at a different label, which keeps
-    ``Scenario 1`` / ``Revenue`` / ``Scenario 2`` as separate headers.
-    """
+    """Use compatible data rows anywhere in this segment to identify empty list lines."""
     if len(rows) < 2:
         return
-    forms = [
-        None
-        if unit_rows[index]
-        else _template_form(row, by_row.get(row.row, []), period_cols, unit_cols, date1904)
-        for index, row in enumerate(rows)
-    ]
-    start = 0
-    while start < len(rows):
-        form = forms[start]
-        end = start + 1
-        if form is not None:
-            while end < len(rows) and forms[end] == form:
-                end += 1
-        filled = [rows[index] for index in range(start, end) if rows[index].kind != "abstract"]
-        if form is None or not filled:
-            start = end
+    candidates: list[tuple[int, str, tuple[str, ...]]] = []
+    # A None unit key summarizes all data rows for templates without a unit.
+    # An empty signature matches a template with any unit.
+    data_forms: dict[tuple[str, tuple[str, ...] | None], bool] = {}
+    for index, row in enumerate(rows):
+        if unit_rows[index]:
             continue
-        group_check = any(_row_in_check(item) for item in filled)
-        for index in range(start, end):
+        form = _template_form(row, by_row.get(row.row, []), period_cols, unit_cols, date1904)
+        if form is None:
+            continue
+        stem, unit = form
+        if row.kind == "abstract":
+            if not _followed_by_deeper_row(rows, index):
+                candidates.append((index, stem, unit))
+            continue
+        check = _row_in_check(row)
+        for key in (form, (stem, None)):
+            data_forms[key] = data_forms.get(key, False) or check
+
+    for index, stem, unit in candidates:
+        matching_check = data_forms.get((stem, unit or None))
+        unitless_check = data_forms.get((stem, ()))
+        if matching_check is not None or unitless_check is not None:
             row = rows[index]
-            if row.kind != "abstract" or _followed_by_deeper_row(rows, index):
-                continue
+            group_check = matching_check or unitless_check
             row.kind = "helper" if group_check or _row_in_check(row) else "fact"
-        start = end
 
 
 def _template_form(

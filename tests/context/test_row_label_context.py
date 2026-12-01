@@ -742,7 +742,22 @@ def test_empty_template_above_its_filled_sibling_is_not_a_header() -> None:
     assert rows[6].label_path == []
 
 
-def test_same_unit_marks_a_numbered_template_when_the_label_matches() -> None:
+@pytest.mark.parametrize(
+    ("filled_unit", "template_units", "expected_kinds", "expected_parent"),
+    [
+        ("руб./т", ("руб./т", "руб./т"), ("fact", "fact"), None),
+        ("руб./т", (None, None), ("fact", "fact"), None),
+        (None, ("руб./т", "руб./т"), ("fact", "fact"), None),
+        ("руб./т", ("%", "%"), ("abstract", "abstract"), "Price, item 3"),
+        ("руб./т", (None, "%"), ("fact", "abstract"), "Price, item 3"),
+    ],
+)
+def test_numbered_template_units_only_need_to_match_when_both_are_present(
+    filled_unit: str | None,
+    template_units: tuple[str | None, str | None],
+    expected_kinds: tuple[str, str],
+    expected_parent: str | None,
+) -> None:
     sheet = "Prices"
     cells = [
         _c(sheet, "A1", "Item"),
@@ -750,22 +765,47 @@ def test_same_unit_marks_a_numbered_template_when_the_label_matches() -> None:
         _c(sheet, "C1", "2024"),
         _c(sheet, "D1", "2025"),
         _c(sheet, "A2", "Price, item 1"),
-        _c(sheet, "B2", "руб./т"),
         _c(sheet, "C2", "10"),
         _c(sheet, "D2", "12"),
         _c(sheet, "A3", "Price, item 2"),
-        _c(sheet, "B3", "руб./т"),
         _c(sheet, "A4", "Price, item 3"),
-        _c(sheet, "B4", "руб./т"),
         _c(sheet, "A5", "Revenue"),
         _c(sheet, "B5", "тыс. руб."),
         _c(sheet, "C5", "100"),
         _c(sheet, "D5", "110"),
     ]
+    for row_n, unit in enumerate((filled_unit, *template_units), start=2):
+        if unit is not None:
+            cells.append(_c(sheet, f"B{row_n}", unit))
     rows = {row.row: row for block in _publish(sheet, cells).blocks for row in block.rows}
-    assert rows[3].kind == rows[4].kind == "fact"
-    assert rows[5].label_path == []
-    assert rows[5].parent_label is None
+    assert (rows[3].kind, rows[4].kind) == expected_kinds
+    for row_n in (3, 4):
+        if rows[row_n].kind == "fact":
+            assert rows[row_n].value_statuses == ["empty", "empty"]
+    assert rows[5].values == ["100", "110"]
+    assert rows[5].label_path == ([expected_parent] if expected_parent else [])
+    assert rows[5].parent_label == expected_parent
+
+
+def test_numbered_template_rows_can_match_across_a_subtotal() -> None:
+    sheet = "Inputs"
+    values = ["10", "11", "12", "13"]
+    cells = _quarter_sheet(
+        sheet,
+        [
+            (2, "Units, product 1", values),
+            (3, "Units, product 2", None),
+            (4, "Units, subtotal", values),
+            (5, "Units, product 3", None),
+            (6, "Revenue", values),
+        ],
+    )
+    rows = {row.row: row for block in _publish(sheet, cells).blocks for row in block.rows}
+    assert rows[3].kind == rows[5].kind == "fact"
+    assert rows[5].value_statuses == ["empty"] * 4
+    assert rows[4].values == rows[6].values == values
+    assert rows[6].label_path == []
+    assert rows[6].parent_label is None
 
 
 def test_numbered_section_headers_with_facts_between_them_stay_headers() -> None:
