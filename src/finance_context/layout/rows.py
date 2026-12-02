@@ -103,6 +103,8 @@ _SUM_FUNCS = {"sum", "сумм"}
 _IF_FUNCS = {"if", "если"}
 _AggregateSpans = tuple[tuple[int, int], ...]
 _FORMULA_STRING_LITERAL = re.compile(r'"(?:[^"]|"")*"')
+# A numbered list item: ``Units, product 5`` shares a stem with ``Units, product 1``.
+_LIST_INDEX = re.compile(r"\d+")
 
 
 class _AggregateRows(NamedTuple):
@@ -865,6 +867,9 @@ def _data_rows(
             section_stack.append(item)
     segment_starts.append(len(out))
     for lo, hi in pairwise(segment_starts):
+        _promote_template_siblings(
+            out[lo:hi], units[lo:hi], by_row, period_cols, unit_cols, date1904
+        )
         _rewire_parents(
             out[lo:hi],
             outlines[lo:hi],
@@ -874,6 +879,90 @@ def _data_rows(
             units[lo:hi],
         )
     return out
+
+
+def _promote_template_siblings(
+    rows: list[LayoutRow],
+    unit_rows: list[bool],
+    by_row: dict[int, list[dict]],
+    period_cols: set[int],
+    unit_cols: set[int],
+    date1904: bool,
+) -> None:
+    """Use compatible data rows anywhere in this segment to identify empty list lines."""
+    if len(rows) < 2:
+        return
+    candidates: list[tuple[int, str, tuple[str, ...]]] = []
+    # A None unit key summarizes all data rows for templates without a unit.
+    # An empty signature matches a template with any unit.
+    data_forms: dict[tuple[str, tuple[str, ...] | None], bool] = {}
+    for index, row in enumerate(rows):
+        if unit_rows[index]:
+            continue
+        form = _template_form(row, by_row.get(row.row, []), period_cols, unit_cols, date1904)
+        if form is None:
+            continue
+        stem, unit = form
+        if row.kind == "abstract":
+            if not _followed_by_deeper_row(rows, index):
+                candidates.append((index, stem, unit))
+            continue
+        check = _row_in_check(row)
+        for key in (form, (stem, None)):
+            data_forms[key] = data_forms.get(key, False) or check
+
+    for index, stem, unit in candidates:
+        matching_check = data_forms.get((stem, unit or None))
+        unitless_check = data_forms.get((stem, ()))
+        if matching_check is not None or unitless_check is not None:
+            row = rows[index]
+            group_check = matching_check or unitless_check
+            row.kind = "helper" if group_check or _row_in_check(row) else "fact"
+
+
+def _template_form(
+    row: LayoutRow,
+    row_cells: list[dict],
+    period_cols: set[int],
+    unit_cols: set[int],
+    date1904: bool,
+) -> tuple[str, tuple[str, ...]] | None:
+    """Stem plus unit text. ``None`` is a one-off header, not a list item."""
+    stem = _LIST_INDEX.sub("#", " ".join(row.label.casefold().split()))
+    if "#" not in stem:
+        return None
+    return stem, _unit_signature(row, row_cells, period_cols, unit_cols, date1904)
+
+
+def _unit_signature(
+    row: LayoutRow,
+    row_cells: list[dict],
+    period_cols: set[int],
+    unit_cols: set[int],
+    date1904: bool,
+) -> tuple[str, ...]:
+    left = min(period_cols) if period_cols else None
+    found: list[str] = []
+    for cell in sorted(row_cells, key=lambda item: int(item["col"])):
+        col = int(cell["col"])
+        if col <= row.label_col or col in period_cols or (left is not None and col >= left):
+            continue
+        text = _text(cell, date1904)
+        if not text or _is_number(text):
+            continue
+        if col not in unit_cols and not is_unit_text(text):
+            continue
+        found.append(" ".join(text.casefold().split()))
+    return tuple(found)
+
+
+def _row_in_check(row: LayoutRow) -> bool:
+    return row.check_row or any(_CHECK.search(label) for label in row.section_path)
+
+
+def _followed_by_deeper_row(rows: list[LayoutRow], index: int) -> bool:
+    nxt = index + 1
+    return nxt < len(rows) and rows[nxt].indent > rows[index].indent
 
 
 def _rewire_parents(
