@@ -2,7 +2,7 @@ from __future__ import annotations
 
 from typing import Literal
 
-from pydantic import BaseModel, ConfigDict, Field
+from pydantic import BaseModel, ConfigDict, Field, model_serializer
 
 from finance_context.vocab import FormulaClass
 
@@ -45,6 +45,14 @@ class FormulaLink(BaseModel):
     refs: list[str] = Field(default_factory=list)
     row_key: str | None = None
     period_id: str | None = None
+    value_source_cell: str | None = None
+
+    @model_serializer(mode="wrap")
+    def _serialize(self, handler):
+        data = handler(self)
+        if self.value_source_cell is None:
+            data.pop("value_source_cell", None)
+        return data
 
 
 class GraphContract(BaseModel):

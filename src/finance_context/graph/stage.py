@@ -32,6 +32,7 @@ from finance_context.graph.models import (
 )
 from finance_context.graph.ranges import CellGrid, RangeHops, SegmentIds, hop_flags, is_cell_id
 from finance_context.graph.refs import parse_node_id
+from finance_context.graph.value_sources import value_sources
 from finance_context.layout.models import (
     Layout,
     is_series_column,
@@ -321,9 +322,14 @@ def _bind_refs(formulas: dict[str, _Formula], formula_edges) -> None:
 
 
 def _links_from_formulas(
-    formulas: dict[str, _Formula], lags: dict | None = None, *, bits: bool = False
+    formulas: dict[str, _Formula],
+    lags: dict | None = None,
+    *,
+    bits: bool = False,
+    sources: dict[str, str] | None = None,
 ) -> list[FormulaLink]:
     lags = lags or {}
+    sources = sources or {}
     links: list[FormulaLink] = []
     for cell in sorted(formulas):
         rec = formulas[cell]
@@ -339,9 +345,15 @@ def _links_from_formulas(
                 refs=rec.refs,
                 row_key=rec.row_key,
                 period_id=rec.period_id,
+                value_source_cell=sources.get(cell),
             )
         )
     return links
+
+
+def _value_sources(book: Path, formulas: dict[str, _Formula], cells=None) -> dict[str, str]:
+    candidates = ((cell, rec.formula, rec.refs) for cell, rec in formulas.items() if rec.formula)
+    return value_sources(book, candidates, cells)
 
 
 def _circular_rows(layout: Layout) -> dict[tuple[str, int], str]:
@@ -614,7 +626,8 @@ def build_formula_graph(
         _add_range_lags(lags, users, view, period_of)
         _bind_refs(formulas, edges)
         _attach_formula_text(book, formulas)
-        doc.links = _links_from_formulas(formulas, lags)
+        sources = _value_sources(book, formulas, cells)
+        doc.links = _links_from_formulas(formulas, lags, sources=sources)
         if chosen.json_stream:
             _stream_graph_files(dest_dir, doc)
         else:
@@ -1778,10 +1791,11 @@ def _graph_from_parquet(
     _rss_mark("before_formula_text", formulas=len(formulas))
     _attach_formula_text(book, formulas)
     _rss_mark("after_formula_text", formulas=len(formulas))
+    sources = _value_sources(book, formulas)
     if stream_json:
-        _stream_graph_files(dest_dir, doc, formulas)
+        _stream_graph_files(dest_dir, doc, formulas, sources=sources)
     else:
-        doc.links = _links_from_formulas(formulas, bits=True)
+        doc.links = _links_from_formulas(formulas, bits=True, sources=sources)
         write_json(
             dest_dir / "graph" / "graph.json",
             doc.model_dump(mode="json", by_alias=True),
@@ -1799,6 +1813,8 @@ def _stream_graph_files(
     dest_dir,
     doc: GraphDocument,
     formulas: dict[str, _Formula] | None = None,
+    *,
+    sources: dict[str, str] | None = None,
 ) -> None:
     """Write graph.json with json.dump. Links are streamed when the caller kept them columnar."""
     from finance_context.render.graph import _cell, render_graph_markdown
@@ -1810,6 +1826,7 @@ def _stream_graph_files(
         atomic_write_bytes(dest_dir / "graph" / "graph.md", markdown.encode("utf-8"))
         return
     n_links = len(formulas)
+    sources = sources or {}
     head = doc.model_dump(mode="json", by_alias=True)
     head["links"] = _LINKS_SLOT
     text = json.dumps(head, ensure_ascii=False, indent=2)
@@ -1842,6 +1859,8 @@ def _stream_graph_files(
                         "row_key": rec.row_key,
                         "period_id": rec.period_id,
                     }
+                    if cell in sources:
+                        item["value_source_cell"] = sources[cell]
                     body = json.dumps(item, ensure_ascii=False, indent=2).replace("\n", "\n    ")
                     json_file.write(("" if first else ",\n") + "    " + body)
                     first = False

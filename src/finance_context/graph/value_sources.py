@@ -1,0 +1,79 @@
+from collections.abc import Iterable, Iterator
+from pathlib import Path
+
+from finance_context.excel.a1 import format_addr
+from finance_context.formulas.engine import FormulaEngine
+
+
+def _ref(node: dict, sheet: str) -> str | None:
+    if node['op'] != 'ref' or node.get('external'):
+        return None
+    return f"{node.get('sheet') or sheet}!{format_addr(node['col'], node['row'])}"
+
+
+def _cached_text(rows: Iterable[dict], wanted: set[str]) -> dict[str, str]:
+    # IR stores the cache as text and does not distinguish numbers from text
+    # that looks numeric. Restrict equality to unambiguous alphabetic labels.
+    found = {}
+    for row in rows:
+        value = row.get('cached_value')
+        if not isinstance(value, str) or not value.isalpha():
+            continue
+        if value.casefold() in {'true', 'false', 'inf', 'infinity', 'nan', 'snan'}:
+            continue
+        cell = f"{row['sheet']}!{row['addr']}"
+        if cell in wanted:
+            found[cell] = value
+    return found
+
+
+def _cache_rows(book: Path) -> Iterator[dict]:
+    import pyarrow.parquet as pq
+
+    path = book / 'ir' / 'cells.parquet'
+    if path.is_file():
+        for batch in pq.ParquetFile(path).iter_batches(columns=['sheet', 'addr', 'cached_value']):
+            yield from batch.to_pylist()
+
+
+def value_sources(
+    book: Path, formulas: Iterable[tuple[str, str, list[str]]], cells: Iterable[dict] | None = None
+) -> dict[str, str]:
+    """Prove a single-cell copy from the formula shape and saved condition operands."""
+    engine = FormulaEngine()
+    direct = {}
+    conditional = {}
+    wanted = set()
+    for cell, formula, refs in formulas:
+        if not refs or (len(refs) != 1 and not formula.lstrip('= ').upper().startswith('IF')):
+            continue
+        sheet, addr = cell.rsplit('!', 1)
+        ast = engine.parse(formula, sheet=sheet, addr=addr).ast
+        if ast is None:
+            continue
+        if (target := _ref(ast, sheet)) in refs and target != cell:
+            direct[cell] = target
+            continue
+        if ast['op'] != 'func' or ast['name'].upper() != 'IF' or len(ast['args']) != 3:
+            continue
+        condition, yes, no = ast['args']
+        if condition['op'] != 'bin' or condition['kind'] != '=':
+            continue
+        left = _ref(condition['left'], sheet)
+        right = _ref(condition['right'], sheet)
+        if left is None or right is None:
+            continue
+        targets = (_ref(yes, sheet), _ref(no, sheet))
+        choices = tuple(target if target in refs and target != cell else None for target in targets)
+        if any(choices):
+            conditional[cell] = (left, right, choices)
+            wanted.update((left, right))
+    if not wanted:
+        return direct
+    cached = _cached_text(cells if cells is not None else _cache_rows(book), wanted)
+    for cell, (left, right, (yes, no)) in conditional.items():
+        if left in cached and right in cached:
+            target = yes if cached[left].casefold() == cached[right].casefold() else no
+            if target is not None:
+                direct[cell] = target
+    return direct
