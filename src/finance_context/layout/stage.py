@@ -215,7 +215,7 @@ def _detect_from_groups(
     def read_calendar_row(sheet: str, row: int):
         for _, batch in _iter_parquet_rows(
             path, ["col", "cached_value", "number_format", "formula_raw"],
-            where="sheet = ? AND row = ? AND number_format IS NOT NULL",
+            where="sheet = ? AND row = ?",
             params=[sheet, row],
         ):
             yield from batch

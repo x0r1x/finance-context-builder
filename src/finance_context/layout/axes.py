@@ -1557,6 +1557,8 @@ def _axes_from_band(
     for row_n in band_rows:
         for col, year in _year_banner_by_column(by_row[row_n], date1904).items():
             banner_years.setdefault(col, year)
+    if not date1904:
+        _local_computed_rulers(sheet, composed, by_row, band_rows, calendar_sources, local_headers)
     spaced_cols = _spaced_date_columns(
         sheet, composed, by_row, band_rows, row_ids, date1904, body_end,
         calendar_sources, local_headers,
@@ -1860,6 +1862,52 @@ def _spaced_date_columns(
             connected.update(right.col for _, right in run)
             break
     return connected
+
+
+def _local_computed_rulers(
+    sheet: str,
+    headers: list[AxisHeader],
+    by_row: dict[int, list[dict]],
+    band_rows: list[int],
+    sources: CalendarSources,
+    local_headers: dict[int, set[int]],
+) -> None:
+    # Split before testing provenance. A genuine left-hand calendar must not
+    # disappear with a local right-hand tail on the same physical header row.
+    runs: list[list[AxisHeader]] = []
+    previous = None
+    for header in headers:
+        if not parse_period_key(header.period_key)[3]:
+            previous = None
+            continue
+        if (
+            previous is None or header.col - previous.col not in (1, 2)
+            or header.period_key[4:] != previous.period_key[4:]
+            or int(header.period_key[:4]) != int(previous.period_key[:4]) + 1
+        ):
+            runs.append([])
+        runs[-1].append(header)
+        previous = header
+    for run in runs:
+        if len(run) < 3:
+            continue
+        for row in band_rows:
+            source = []
+            for header in run:
+                cell = _cell_at(by_row[row], header.col)
+                if (
+                    cell is None or not cell.get("formula_raw")
+                    or not is_date_format(cell.get("number_format"))
+                    or _cell_iso_date(cell, False) != header.period_key
+                ):
+                    break
+                source.append((header.col, date.fromisoformat(header.period_key)))
+            else:
+                if sources.computed_scaffold(sheet, row, tuple(source)):
+                    local_headers.setdefault(min(band_rows), set()).update(
+                        header.col for header in run
+                    )
+                    break
 
 
 def _is_copied_calendar_scaffold(
