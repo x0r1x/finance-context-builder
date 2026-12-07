@@ -206,6 +206,15 @@ class Block(BaseModel):
     timeline_ids: list[str] = Field(default_factory=list)
     rows: list[LayoutRow]
     kind: BlockKind = "timeline"
+    # Internal evidence from the physical report header; two values conflict.
+    report_units: list[str] = Field(default_factory=list)
+
+    @model_serializer(mode="wrap")
+    def _slim(self, handler):
+        data = handler(self)
+        if not data.get("report_units"):
+            data.pop("report_units", None)
+        return data
 
 
 class SheetLayout(BaseModel):

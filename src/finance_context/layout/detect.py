@@ -43,6 +43,7 @@ from finance_context.layout.params import (
     detect_params_block,
 )
 from finance_context.layout.periods import classify_header
+from finance_context.layout.report_units import report_units
 from finance_context.layout.resolve import project_axis
 from finance_context.layout.rows import (
     _NAME_COLUMN_SKIP,
@@ -308,6 +309,11 @@ def _blocks_indexed(
                 kind="timeline",
             )
         )
+    physical_axes = {axis.id: axis for axis in axes}
+    original_block_axes = {
+        block.block_id: [physical_axes[axis_id] for axis_id in block.axis_ids]
+        for block in blocks
+    }
     blocks, axes = _share_repeated_axes(blocks, axes, by_row, date1904)
     turned_blocks, turned_axes = _transposed_blocks(sheet, by_row, date1904, vertical)
     for region, scheduled_axes in schedules:
@@ -366,6 +372,7 @@ def _blocks_indexed(
             [*blocks, *local],
             key=lambda block: min((row.row for row in block.rows), default=0),
         )
+    report_units(blocks, original_block_axes, by_row, date1904)
     return blocks, axes, [*axis_notes, *notes]
 
 

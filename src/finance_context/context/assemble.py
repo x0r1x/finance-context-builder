@@ -1,6 +1,8 @@
 from __future__ import annotations
 
-from finance_context.context.measure import Measure, _combine_measure, _parse_text
+import re
+
+from finance_context.context.measure import Measure, _combine_measure, _parse_text, parse_measure
 from finance_context.context.series import normalize_series, scale_factor_for, value_status
 from finance_context.excel.a1 import value_coord
 from finance_context.layout.models import LayoutRow, published_row_key
@@ -16,6 +18,8 @@ from finance_context.models.context import (
 from finance_context.vocab import ValueStatus
 
 _SERIES_KINDS = {"fact", "flag", "helper"}
+_FORMAT_LITERAL = re.compile(r'"[^"]*"|\[[^\]]*\]|[\\_*].')
+_DISPLAY_SCALE = re.compile(r"[0#?],+(?![0#?,.])")
 
 
 def block_label_col(
@@ -137,6 +141,7 @@ def _resolved_hints(
     *,
     unit_from_cell: str | None = None,
     number_formats: list[str] | None = None,
+    report_unit: str | None = None,
 ) -> RowHints:
     """Currency, scale, and unit for one row. The label is parsed once.
 
@@ -146,6 +151,21 @@ def _resolved_hints(
     """
     label_measure = _parse_text(layout_row.label or "")
     hinted = _combine_measure(unit_text, label_measure, number_formats)
+    if report_unit and label_measure == Measure() and not unit_from_cell:
+        report = parse_measure(report_unit)
+        # An off-axis banner is a default, never a second component of an
+        # explicit row measure or an inconsistent currency number format.
+        if (
+            hinted.unit in (None, "money")
+            and hinted.currency in (None, report.currency)
+            # Excel display-only thousands may explain the banner without
+            # changing the stored numbers. Do not apply the scale twice.
+            and not any(
+                _DISPLAY_SCALE.search(_FORMAT_LITERAL.sub("", fmt))
+                for fmt in number_formats or []
+            )
+        ):
+            hinted = report
     if hinted.unit == "money" and _percent_formatted(number_formats or []):
         hinted = Measure(unit="rate")
     if hinted.unit == "rate":

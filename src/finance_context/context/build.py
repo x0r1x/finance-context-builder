@@ -398,7 +398,9 @@ def _stream_one_block(
         yield skeleton.model_dump(mode="json")
         return
     parent_by_row = {row.row: row.label for row in block.rows}
-    block_unit = _header_unit(sheet, block, header_by_addr, date1904)
+    report_units = block.report_units
+    block_unit = None if report_units else _header_unit(sheet, block, header_by_addr, date1904)
+    report_unit = report_units[0] if len(report_units) == 1 else None
     block_rows = {int(row.row) for row in block.rows}
     for axis in axes_for(sheet, block):
         for period in axis.periods:
@@ -471,6 +473,9 @@ def _stream_one_block(
                     unit_text,
                     unit_from_cell=unit_from_cell,
                     number_formats=formats,
+                    report_unit=(
+                        report_unit if not unit_text and layout_row.kind == "fact" else None
+                    ),
                 )
                 series_unit = hints.unit
                 series: list[RowSeries] = []
