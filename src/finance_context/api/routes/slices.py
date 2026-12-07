@@ -21,7 +21,6 @@ from finance_context.api.http import (
     _require_artifact,
     _schema_id,
 )
-from finance_context.api.routes.jobs import _load_meta
 from finance_context.api.routes.trace import _precedents
 from finance_context.api.threads import run_blocking
 from finance_context.context.catalog import build_catalog
@@ -133,7 +132,7 @@ async def get_summary(request: Request, job_id: str) -> Response:
 def _summary(request: Request, job_id: str, head: bool) -> Response:
     context_path = _require_artifact(request, job_id, "context/context.json")
     graph_path = _require_artifact(request, job_id, "graph/graph.json")
-    dest = context_path.parent
+    dest = _ctx(request).store.dest_dir(job_id)
     etag = strong_etag(
         _schema_id(SummaryDocument),
         _content_sha256(dest),
@@ -147,11 +146,8 @@ def _summary(request: Request, job_id: str, head: bool) -> Response:
         return _stat_head(etag)
     context_payload = _read_json(context_path)
     graph_payload = _read_json(graph_path)
-    doc = build_summary(
-        context_payload,
-        graph_payload,
-        meta=_load_meta(dest),
-    )
+    # The passport describes the published artifacts, not the mutable job lifecycle.
+    doc = build_summary(context_payload, graph_payload)
     return cached_json(doc.model_dump(mode="json", by_alias=True), etag)
 
 
@@ -208,7 +204,8 @@ def _observations(
     graph_path = _require_artifact(request, job_id, "graph/graph.json")
     if not (row_key or (q and q.strip())):
         raise ApiError(400, "selector_required")
-    dest = context_path.parent
+    ctx = _ctx(request)
+    dest = ctx.store.dest_dir(job_id)
     etag = strong_etag(
         _schema_id(ObservationDocument),
         _content_sha256(dest),
@@ -229,7 +226,6 @@ def _observations(
         for item in raw_links
         if isinstance(raw_links, list) and isinstance(item, dict)
     ]
-    ctx = _ctx(request)
     lookup = _precedents(dest, ctx.store.shared_dir(job_id), ctx.settings.trace_range_members)
     doc = build_observations(
         context,

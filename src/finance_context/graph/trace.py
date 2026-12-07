@@ -32,141 +32,172 @@ def trace_graph(
     there are and how many were followed. A dependents walk finds the formulas
     reading a cell through every range node whose bounds contain it.
     """
-    if direction not in {"precedents", "dependents"}:
-        direction = "precedents"
-    depth = max(1, min(int(depth), 32))
-    book = book_dir or dest_dir
-    cells = {f"{c['sheet']}!{c['addr']}": c for c in read_parquet(book / "ir" / "cells.parquet")}
-    index_path = dest_dir / "graph" / "index.parquet"
-    if index_path.is_file():
-        index = {row["node_id"]: row for row in read_parquet(index_path)}
-    else:
-        index = {}
-    edges_path = dest_dir / "graph" / "edges.parquet"
-    if not edges_path.is_file():
-        # Enriched edges are written with the graph. A job that only kept the
-        # formula cell edges still has the precedents (PF Model!AA172 → Z172).
-        edges_path = book / "ir" / "cell_edges.parquet"
-    edges = read_parquet(edges_path) if edges_path.is_file() else []
+    return TraceGraph(dest_dir, book_dir=book_dir).walk(
+        origin, direction=direction, depth=depth, range_members=range_members
+    )
 
-    fwd: dict[str, list[dict]] = defaultdict(list)
-    rev: dict[str, list[dict]] = defaultdict(list)
-    for edge in edges:
-        if edge.get("unresolved") or edge.get("dangling") or not edge.get("target"):
-            continue
-        src, tgt = str(edge["source"]), str(edge["target"])
-        fwd[src].append(edge)
-        rev[tgt].append(edge)
-    nodes_by_id = range_nodes(rev)
-    ranges = _Ranges(nodes_by_id, index, book) if nodes_by_id else None
 
-    starts = _resolve_origin(origin, index, context_path=dest_dir / "context" / "context.json")
-    if not starts and origin.strip() in cells:
-        starts = [origin.strip()]
-    if not starts and ranges is not None and ranges.covers(origin.strip()):
-        # A blank cell inside a range: what reads it is still a fair question.
-        starts = [origin.strip()]
-    if not starts:
+class TraceGraph:
+    """Prepared inputs for multiple walks within one request."""
+
+    def __init__(self, dest_dir: Path, *, book_dir: Path | None = None) -> None:
+        book = book_dir or dest_dir
+        cells = {
+            f"{c['sheet']}!{c['addr']}": c for c in read_parquet(book / "ir" / "cells.parquet")
+        }
+        index_path = dest_dir / "graph" / "index.parquet"
+        if index_path.is_file():
+            index = {row["node_id"]: row for row in read_parquet(index_path)}
+        else:
+            index = {}
+        edges_path = dest_dir / "graph" / "edges.parquet"
+        if not edges_path.is_file():
+            # Enriched edges are written with the graph. A job that only kept the
+            # formula cell edges still has the precedents (PF Model!AA172 → Z172).
+            edges_path = book / "ir" / "cell_edges.parquet"
+        edges = read_parquet(edges_path) if edges_path.is_file() else []
+
+        fwd: dict[str, list[dict]] = defaultdict(list)
+        rev: dict[str, list[dict]] = defaultdict(list)
+        for edge in edges:
+            if edge.get("unresolved") or edge.get("dangling") or not edge.get("target"):
+                continue
+            src, tgt = str(edge["source"]), str(edge["target"])
+            fwd[src].append(edge)
+            rev[tgt].append(edge)
+        self._cells = cells
+        self._index = index
+        self._fwd = fwd
+        self._rev = rev
+        self._range_nodes = range_nodes(rev)
+        self._ranges = _Ranges(self._range_nodes, index, book) if self._range_nodes else None
+        self._context_path = dest_dir / "context" / "context.json"
+
+    def walk(
+        self,
+        origin: str,
+        *,
+        direction: str = "precedents",
+        depth: int = 8,
+        range_members: int = DEFAULT_TRACE_RANGE_MEMBERS,
+    ) -> TraceDocument:
+        if direction not in {"precedents", "dependents"}:
+            direction = "precedents"
+        depth = max(1, min(int(depth), 32))
+        cells = self._cells
+        index = self._index
+        fwd = self._fwd
+        rev = self._rev
+        nodes_by_id = self._range_nodes
+        ranges = self._ranges
+
+        starts = _resolve_origin(origin, index, context_path=self._context_path)
+        if not starts and origin.strip() in cells:
+            starts = [origin.strip()]
+        if not starts and ranges is not None and ranges.covers(origin.strip()):
+            # A blank cell inside a range: what reads it is still a fair question.
+            starts = [origin.strip()]
+        if not starts:
+            return TraceDocument(
+                origin=origin,
+                direction=direction,  # type: ignore[arg-type]
+                depth=depth,
+                stopped="empty",
+            )
+
+        limit = max(0, int(range_members))
+        seen: set[str] = set()
+        nodes: list[TraceNode] = []
+        used_edges: list[TraceEdge] = []
+        queue: deque[tuple[str, int]] = deque((node, 0) for node in starts)
+        stopped: str | None = None
+        hit_depth = False
+        while queue:
+            current, level = queue.popleft()
+            if current in seen:
+                stopped = "cycle"
+                continue
+            seen.add(current)
+            meta = index.get(current) or (ranges.blank_meta(current) if ranges is not None else {})
+            nodes.append(_node(current, cells.get(current, {}), meta, level))
+            if direction == "precedents" and meta.get("node_type") == "input" and level > 0:
+                stopped = "input"
+                continue
+            if direction == "precedents":
+                outgoing = fwd.get(current, ())
+                readers: list[tuple[dict, str]] = []
+            else:
+                outgoing = rev.get(current, ())
+                readers = ranges.readers(current, rev) if ranges is not None else []
+            if level >= depth:
+                if outgoing or readers:
+                    hit_depth = True
+                continue
+            emitted: set[tuple[str, str]] = set()
+
+            for edge in outgoing:
+                range_ref = edge.get("range_ref")
+                target = str(range_ref) if range_ref else str(edge["target"])
+                if direction == "precedents":
+                    node = nodes_by_id.get(str(edge["target"]))
+                    if node is not None and ranges is not None:
+                        if not ranges.has_cells(node):
+                            # An expansion of a whole column with no cells had no
+                            # edge to report. A bounded block always has cells.
+                            continue
+                        members = ranges.members(node)
+                        shown = members if limit == 0 else members[:limit]
+                        _emit(
+                            used_edges,
+                            emitted,
+                            edge,
+                            target,
+                            members_total=len(members),
+                            members_shown=len(shown),
+                        )
+                        for member in shown:
+                            if member in seen:
+                                stopped = "cycle"
+                                continue
+                            queue.append((member, level + 1))
+                        continue
+                    nxt = str(edge["target"])
+                else:
+                    nxt = str(edge["source"])
+                _emit(used_edges, emitted, edge, target)
+                if index.get(nxt, {}).get("node_type") == "empty":
+                    continue
+                if nxt in seen:
+                    stopped = "cycle"
+                    continue
+                queue.append((nxt, level + 1))
+
+            for edge, reader in readers:
+                range_ref = edge.get("range_ref")
+                offset, lag = ranges.offset_and_lag(reader, current)  # type: ignore[union-attr]
+                _emit(
+                    used_edges,
+                    emitted,
+                    edge,
+                    str(range_ref or edge["target"]),
+                    period_lag=lag,
+                    col_offset=offset,
+                )
+                if reader in seen:
+                    stopped = "cycle"
+                    continue
+                queue.append((reader, level + 1))
+
+        if stopped is None:
+            stopped = "depth" if hit_depth else ("leaf" if not used_edges else "complete")
         return TraceDocument(
             origin=origin,
             direction=direction,  # type: ignore[arg-type]
             depth=depth,
-            stopped="empty",
+            stopped=stopped,
+            nodes=nodes,
+            edges=_unique_edges(used_edges),
         )
-
-    limit = max(0, int(range_members))
-    seen: set[str] = set()
-    nodes: list[TraceNode] = []
-    used_edges: list[TraceEdge] = []
-    queue: deque[tuple[str, int]] = deque((node, 0) for node in starts)
-    stopped: str | None = None
-    hit_depth = False
-    while queue:
-        current, level = queue.popleft()
-        if current in seen:
-            stopped = "cycle"
-            continue
-        seen.add(current)
-        meta = index.get(current) or (ranges.blank_meta(current) if ranges is not None else {})
-        nodes.append(_node(current, cells.get(current, {}), meta, level))
-        if direction == "precedents" and meta.get("node_type") == "input" and level > 0:
-            stopped = "input"
-            continue
-        if direction == "precedents":
-            outgoing = fwd[current]
-            readers: list[tuple[dict, str]] = []
-        else:
-            outgoing = rev[current]
-            readers = ranges.readers(current, rev) if ranges is not None else []
-        if level >= depth:
-            if outgoing or readers:
-                hit_depth = True
-            continue
-        emitted: set[tuple[str, str]] = set()
-
-        for edge in outgoing:
-            range_ref = edge.get("range_ref")
-            target = str(range_ref) if range_ref else str(edge["target"])
-            if direction == "precedents":
-                node = nodes_by_id.get(str(edge["target"]))
-                if node is not None and ranges is not None:
-                    if not ranges.has_cells(node):
-                        # An expansion of a whole column with no cells had no
-                        # edge to report. A bounded block always has cells.
-                        continue
-                    members = ranges.members(node)
-                    shown = members if limit == 0 else members[:limit]
-                    _emit(
-                        used_edges,
-                        emitted,
-                        edge,
-                        target,
-                        members_total=len(members),
-                        members_shown=len(shown),
-                    )
-                    for member in shown:
-                        if member in seen:
-                            stopped = "cycle"
-                            continue
-                        queue.append((member, level + 1))
-                    continue
-                nxt = str(edge["target"])
-            else:
-                nxt = str(edge["source"])
-            _emit(used_edges, emitted, edge, target)
-            if index.get(nxt, {}).get("node_type") == "empty":
-                continue
-            if nxt in seen:
-                stopped = "cycle"
-                continue
-            queue.append((nxt, level + 1))
-
-        for edge, reader in readers:
-            range_ref = edge.get("range_ref")
-            offset, lag = ranges.offset_and_lag(reader, current)  # type: ignore[union-attr]
-            _emit(
-                used_edges,
-                emitted,
-                edge,
-                str(range_ref or edge["target"]),
-                period_lag=lag,
-                col_offset=offset,
-            )
-            if reader in seen:
-                stopped = "cycle"
-                continue
-            queue.append((reader, level + 1))
-
-    if stopped is None:
-        stopped = "depth" if hit_depth else ("leaf" if not used_edges else "complete")
-    return TraceDocument(
-        origin=origin,
-        direction=direction,  # type: ignore[arg-type]
-        depth=depth,
-        stopped=stopped,
-        nodes=nodes,
-        edges=_unique_edges(used_edges),
-    )
 
 
 def _emit(
