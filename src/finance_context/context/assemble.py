@@ -38,9 +38,11 @@ _DISPLAY_SCALE = re.compile(r"[0#?],+(?![0#?,.])")
 _QUANTITY_LABEL = re.compile(
     r"^\s*(?:(?:units?\s+(?:sold|produced|shipped)|number\s+of\s+units|"
     r"количество|численность)\b|(?:total\s+)?head\s*count(?=\s*(?:$|\(|[,;]))|"
-    r"(?:средневзвешенное\s+)?число\s+(?:дней|(?:[а-яё]+\s+)*акций)\b|"
+    r"(?:средневзвешенное\s+)?(?:число|количество)\s+(?:дней|(?:[а-яё]+\s+)*акций)\b|"
     r"(?:(?:обыкновенные|привилегированные)\s+)?акции\s+в\s+обращении\b|"
     r"(?:number\s+of\s+days|days\s+in\s+(?:the\s+)?period)\b|"
+    r"(?:срок\s+погашения|time\s+to\s+maturity)"
+    r"(?:\s*[,;]\s*(?:дней|дн\.|месяцев|лет|days?|months?|years?))?\s*$|"
     r"(?:(?:weighted\s+average|number\s+of)\s+(?:number\s+of\s+)?"
     r"(?:(?:ordinary|common|preferred|preference)\s+)?shares|"
     r"(?:(?:ordinary|common|preferred|preference)\s+)?shares\s+outstanding)\b)",
@@ -48,7 +50,7 @@ _QUANTITY_LABEL = re.compile(
 )
 _RATIO_LABEL = re.compile(
     r"^\s*(?:dscr\b|(?:(?:interest|debt\s+service)\s+)?coverage\s+ratio\b|"
-    r"коэффициент(?:ы|а|ов)?\b|коэф\.(?=\s|$)|"
+    r"(?:рентабельность\s+продаж|return\s+on\s+sales|коэффициент(?:ы|а|ов)?)\b|коэф\.(?=\s|$)|"
     r"(?:(?:net\s+)?debt|(?:чистый\s+|общий\s+)?долг)\s*(?:/|[- ]to[- ])\s*"
     r"(?:ebitda|equity|собственн\w+\s+(?:средств\w*|капитал\w*))\b)",
     re.IGNORECASE,

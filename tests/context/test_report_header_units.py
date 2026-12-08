@@ -390,11 +390,24 @@ def test_report_scale_respects_dimensions_and_mixed_active_sections(
         ("Обыкновенные акции в обращении", None, ["2", "3", "4"], False),
         ("Число акций, шт.", None, ["2", "3", "4"], False),
         ("Средневзвешенное число обыкновенных акций", None, ["2", "3", "4"], False),
+        (
+            "Средневзвешенное количество обыкновенных акций в обращении",
+            None, ["2", "3", "4"], False,
+        ),
         ("Weighted average shares outstanding", None, ["2", "3", "4"], False),
         ("Number of ordinary shares issued", None, ["2", "3", "4"], False),
         ("Число дней в периоде", None, ["2", "3", "4"], False),
         ("Days in the period", None, ["2", "3", "4"], False),
+        ("Рентабельность продаж", None, ["2", "3", "4"], False),
+        ("Return on sales", None, ["2", "3", "4"], False),
+        ("Срок погашения", None, ["2", "3", "4"], False),
+        ("Срок погашения, дней", None, ["2", "3", "4"], False),
+        ("Time to maturity", None, ["2", "3", "4"], False),
         ("Заемное финансирование", None, ["2", "3", "4"], True),
+        ("Валовая прибыль", None, ["2", "3", "4"], True),
+        ("Валовая маржа, тыс. руб.", None, ["2", "3", "4"], True),
+        ("Погашение долга", None, ["2", "3", "4"], True),
+        ("Debt maturity repayments", None, ["2", "3", "4"], True),
         ("Прибыль на акцию", None, ["2", "3", "4"], True),
         ("Стоимость обыкновенных акций в обращении", None, ["2", "3", "4"], True),
         ("Earnings per share", None, ["2", "3", "4"], True),
@@ -446,7 +459,10 @@ def test_report_scale_respects_dimensions_and_mixed_active_sections(
             assert response.status_code == 200, response.text
             observed = response.json()["observations"]
             assert [item["value"] for item in observed] == values, label
-            factor = banner_factor if monetary else None
+            factor = (
+                1000 if label == "Валовая маржа, тыс. руб."
+                else banner_factor if monetary else None
+            )
             kind = "money" if factor else ("count" if label == "Days in the period" else None)
             for item, value in zip(observed, values, strict=True):
                 assert (
