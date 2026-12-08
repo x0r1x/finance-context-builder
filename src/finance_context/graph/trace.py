@@ -2,7 +2,10 @@ from __future__ import annotations
 
 import json
 from collections import defaultdict, deque
+from collections.abc import Callable
+from dataclasses import dataclass
 from pathlib import Path
+from stat import S_ISREG
 
 from finance_context.formulas.csr import SheetUsage, _span_has, present_count, whole_axis
 from finance_context.graph.models import TraceDocument, TraceEdge, TraceNode
@@ -13,6 +16,89 @@ from finance_context.settings import DEFAULT_TRACE_RANGE_MEMBERS
 from finance_context.store.fs import read_parquet
 
 _FILLED = {"calculated", "input"}
+TRACE_READ_ATTEMPTS = 2
+
+
+type _FileIdentity = tuple[int, int, int, int, int]
+
+
+class TraceInputsChanged(RuntimeError):
+    """A graph publication changed while the request was reading it."""
+
+
+@dataclass(frozen=True, slots=True)
+class _TraceFile:
+    path: Path
+    identity: _FileIdentity | None
+
+    @classmethod
+    def capture(cls, path: Path) -> _TraceFile:
+        try:
+            stat = path.stat()
+        except (FileNotFoundError, NotADirectoryError):
+            return cls(path, None)
+        if not S_ISREG(stat.st_mode):
+            return cls(path, None)
+        # Inode and change time catch atomic replacement even if a copier
+        # preserves the previous file's modification time and length.
+        identity = (stat.st_dev, stat.st_ino, stat.st_size, stat.st_mtime_ns, stat.st_ctime_ns)
+        return cls(path, identity)
+
+
+@dataclass(frozen=True, slots=True)
+class TraceInputs:
+    """Chosen trace artifacts and their cheap metadata identities."""
+
+    cells: _TraceFile
+    index: _TraceFile
+    edges: _TraceFile
+    presence: _TraceFile
+    context: _TraceFile
+    graph_json: _TraceFile
+
+    @classmethod
+    def capture(cls, dest: Path, book: Path) -> TraceInputs:
+        edges = _TraceFile.capture(dest / "graph" / "edges.parquet")
+        if edges.identity is None:
+            # Legacy reports can trace using the shared raw formula edges.
+            edges = _TraceFile.capture(book / "ir" / "cell_edges.parquet")
+        return cls(
+            cells=_TraceFile.capture(book / "ir" / "cells.parquet"),
+            index=_TraceFile.capture(dest / "graph" / "index.parquet"),
+            edges=edges,
+            presence=_TraceFile.capture(book / "raw" / "cell_presence.parquet"),
+            context=_TraceFile.capture(dest / "context" / "context.json"),
+            graph_json=_TraceFile.capture(dest / "graph" / "graph.json"),
+        )
+
+    def cache_key(self) -> tuple[object, ...]:
+        # Include the selected edge source even when its metadata is identical.
+        # Presence can affect traces that traverse whole rows or columns.
+        return (
+            self.cells.identity,
+            self.index.identity,
+            (self.edges.path.name, self.edges.identity),
+            self.presence.identity,
+            self.context.identity,
+            self.graph_json.identity,
+        )
+
+    def read_consistently[T](self, dest: Path, book: Path, read: Callable[[], T]) -> T:
+        """Recheck metadata on success and when a reader fails after capture.
+
+        The backend can report disappearing files as e.g. DuckDB IOException
+        rather than FileNotFoundError. Only retry errors explained by a changed
+        snapshot; a stable read error is not an artifact-publishing race.
+        """
+        try:
+            result = read()
+        except Exception as exc:
+            if self != self.capture(dest, book):
+                raise TraceInputsChanged from exc
+            raise
+        if self != self.capture(dest, book):
+            raise TraceInputsChanged
+        return result
 
 
 def trace_graph(
@@ -32,30 +118,38 @@ def trace_graph(
     there are and how many were followed. A dependents walk finds the formulas
     reading a cell through every range node whose bounds contain it.
     """
-    return TraceGraph(dest_dir, book_dir=book_dir).walk(
-        origin, direction=direction, depth=depth, range_members=range_members
-    )
+    book = book_dir or dest_dir
+
+    def walk(inputs: TraceInputs) -> TraceDocument:
+        return TraceGraph(dest_dir, inputs=inputs).walk(
+            origin, direction=direction, depth=depth, range_members=range_members
+        )
+
+    for _ in range(TRACE_READ_ATTEMPTS):
+        inputs = TraceInputs.capture(dest_dir, book)
+        try:
+            return inputs.read_consistently(dest_dir, book, lambda inputs=inputs: walk(inputs))
+        except TraceInputsChanged:
+            continue
+    raise TraceInputsChanged
 
 
 class TraceGraph:
     """Prepared inputs for multiple walks within one request."""
 
-    def __init__(self, dest_dir: Path, *, book_dir: Path | None = None) -> None:
-        book = book_dir or dest_dir
-        cells = {
-            f"{c['sheet']}!{c['addr']}": c for c in read_parquet(book / "ir" / "cells.parquet")
-        }
-        index_path = dest_dir / "graph" / "index.parquet"
-        if index_path.is_file():
-            index = {row["node_id"]: row for row in read_parquet(index_path)}
-        else:
-            index = {}
-        edges_path = dest_dir / "graph" / "edges.parquet"
-        if not edges_path.is_file():
-            # Enriched edges are written with the graph. A job that only kept the
-            # formula cell edges still has the precedents (PF Model!AA172 → Z172).
-            edges_path = book / "ir" / "cell_edges.parquet"
-        edges = read_parquet(edges_path) if edges_path.is_file() else []
+    def __init__(
+        self, dest_dir: Path, *, book_dir: Path | None = None, inputs: TraceInputs | None = None
+    ) -> None:
+        chosen = inputs or TraceInputs.capture(dest_dir, book_dir or dest_dir)
+        if chosen.cells.identity is None:
+            raise FileNotFoundError(chosen.cells.path)
+        cells = {f"{c['sheet']}!{c['addr']}": c for c in read_parquet(chosen.cells.path)}
+        index = (
+            {row["node_id"]: row for row in read_parquet(chosen.index.path)}
+            if chosen.index.identity is not None
+            else {}
+        )
+        edges = read_parquet(chosen.edges.path) if chosen.edges.identity is not None else []
 
         fwd: dict[str, list[dict]] = defaultdict(list)
         rev: dict[str, list[dict]] = defaultdict(list)
@@ -70,8 +164,10 @@ class TraceGraph:
         self._fwd = fwd
         self._rev = rev
         self._range_nodes = range_nodes(rev)
-        self._ranges = _Ranges(self._range_nodes, index, book) if self._range_nodes else None
-        self._context_path = dest_dir / "context" / "context.json"
+        self._ranges = (
+            _Ranges(self._range_nodes, index, chosen.presence) if self._range_nodes else None
+        )
+        self._context_path = chosen.context.path
 
     def walk(
         self,
@@ -227,9 +323,9 @@ def _emit(
 class _Ranges:
     """Range nodes of one book for a trace: members, covering nodes, blank cells."""
 
-    def __init__(self, nodes_by_id: dict, index: dict[str, dict], book: Path) -> None:
+    def __init__(self, nodes_by_id: dict, index: dict[str, dict], presence: _TraceFile) -> None:
         self._index = index
-        self._book = book
+        self._presence = presence
         self._present: SheetUsage | None = None
         self._grid = CellGrid.from_cells(
             node_id for node_id, row in index.items() if row.get("node_type") in _FILLED
@@ -271,9 +367,14 @@ class _Ranges:
 
     def _usage(self) -> SheetUsage:
         if self._present is None:
-            from finance_context.memory import usage_for_book
+            from finance_context.memory import PresenceIndex, load_presence, usage_from_presence
 
-            self._present = usage_for_book(self._book)
+            presence = (
+                load_presence(self._presence.path)
+                if self._presence.identity is not None
+                else PresenceIndex()
+            )
+            self._present = usage_from_presence(presence)
         return self._present
 
     def has_cells(self, node) -> bool:
