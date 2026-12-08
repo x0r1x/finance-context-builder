@@ -22,12 +22,12 @@ def test_index_unit_is_a_ratio_and_percent_stays_a_rate() -> None:
 def test_percent_format_replaces_only_a_money_caption() -> None:
     generation = LayoutRow(row=351, label="Net generation", kind="fact")
     energy = _resolved_hints(
-        generation, "MWh p.a.", unit_from_cell="MWh p.a.", number_formats=["0.00%"]
+        generation, "MWh p.a.", unit_from_cell="MWh p.a.", number_formats=[("0.00%", "0.1")]
     )
     assert energy.unit == "count"
     revenue = LayoutRow(row=10, label="Revenue", kind="fact")
     money = _resolved_hints(
-        revenue, "EUR'000", unit_from_cell="EUR'000", number_formats=["0.00%"]
+        revenue, "EUR'000", unit_from_cell="EUR'000", number_formats=[("0.00%", "0.1")]
     )
     assert money.unit == "rate"
 

@@ -2,9 +2,17 @@ from __future__ import annotations
 
 import re
 
-from finance_context.context.measure import Measure, _combine_measure, _parse_text, parse_measure
+from finance_context.context.measure import (
+    Measure,
+    _combine_measure,
+    _number_format_currencies,
+    _observed_numeric_formats,
+    _parse_text,
+    parse_measure,
+)
 from finance_context.context.series import normalize_series, scale_factor_for, value_status
 from finance_context.excel.a1 import value_coord
+from finance_context.layout.cells import parse_number
 from finance_context.layout.models import LayoutRow, published_row_key
 from finance_context.layout.periods import display_cell_text
 from finance_context.layout.relations import RowRelation
@@ -140,7 +148,7 @@ def _resolved_hints(
     unit_text: str | None = None,
     *,
     unit_from_cell: str | None = None,
-    number_formats: list[str] | None = None,
+    number_formats: list[tuple[str | None, str | None]] | None = None,
     report_unit: str | None = None,
 ) -> RowHints:
     """Currency, scale, and unit for one row. The label is parsed once.
@@ -150,23 +158,42 @@ def _resolved_hints(
     caption does, and a percent format can replace a money caption.
     """
     label_measure = _parse_text(layout_row.label or "")
-    hinted = _combine_measure(unit_text, label_measure, number_formats)
-    if report_unit and label_measure == Measure() and not unit_from_cell:
+    use_report_unit = (
+        report_unit and label_measure == Measure() and not unit_from_cell and not unit_text
+    )
+    samples = number_formats or []
+    # Text-only rows still carry legacy format hints (e.g. a unit marker
+    # in a percentage-styled series). Resolve sections only for numeric rows,
+    # counting numeric caches without a format as numbers too.
+    if use_report_unit and any(
+        value is not None and parse_number(value) is not None for _fmt, value in samples
+    ):
+        formats = [
+            section for fmt, value in samples if fmt
+            for section in _observed_numeric_formats(fmt, value)
+        ]
+    else:
+        formats = [fmt for fmt, _value in samples if fmt]
+    hinted = _combine_measure(unit_text, label_measure, formats)
+    if use_report_unit:
         report = parse_measure(report_unit)
-        # An off-axis banner is a default, never a second component of an
-        # explicit row measure or an inconsistent currency number format.
-        if (
+        currencies = {code for fmt in formats for code in _number_format_currencies(fmt)}
+        if len(currencies) > 1 and hinted.unit == "money":
+            # Row hints also feed observations. No single currency (or scale)
+            # represents these slots; don't publish the first format as a common unit.
+            hinted = Measure(unit="money")
+        elif (
             hinted.unit in (None, "money")
-            and hinted.currency in (None, report.currency)
+            and (not currencies or currencies == {report.currency})
             # Excel display-only thousands may explain the banner without
             # changing the stored numbers. Do not apply the scale twice.
             and not any(
                 _DISPLAY_SCALE.search(_FORMAT_LITERAL.sub("", fmt))
-                for fmt in number_formats or []
+                for fmt in formats
             )
         ):
             hinted = report
-    if hinted.unit == "money" and _percent_formatted(number_formats or []):
+    if hinted.unit == "money" and _percent_formatted(formats):
         hinted = Measure(unit="rate")
     if hinted.unit == "rate":
         row_measure = Measure(unit="rate")

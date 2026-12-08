@@ -5,6 +5,7 @@ from __future__ import annotations
 import json
 from pathlib import Path
 
+import pytest
 from fastapi.testclient import TestClient
 from tests.helpers.xlsx import CellSpec, SheetSpec, build_xlsx
 
@@ -41,8 +42,16 @@ def _amount(
 def _workbook(path: Path) -> Path:
     return build_xlsx(
         path,
-        cell_xfs=[0, 9, 164],
-        num_formats={164: '#,##0,'},
+        cell_xfs=[0, 9, 164, 165, 166, 167, 168, 169, 170],
+        num_formats={
+            164: '#,##0,',
+            165: '0.00 ₽',
+            166: '0.00 $',
+            167: '0.00 ₽;0.00 $',
+            168: '[$₽-419]#,##0.00;[Red]-[$₽-419]#,##0.00;[$₽-419]0.00;@" USD"',
+            169: '0.00 ₽" ;";0.00 €;0.00 $',
+            170: '[>=1000]0.00 $;[<0]0.00 €;0.00 ₽;@" USD"',
+        },
         sheets=[
             SheetSpec("Отчёт", [
                 _text("B2", "Ввод финансовой отчётности"),
@@ -72,6 +81,47 @@ def _workbook(path: Path) -> Path:
                 *_ruler(32, "B", "DEF", from_row=26),
                 *_amount(33, "B", "DEF", "Рубли"),
                 *_amount(34, "B", "DEF", "Запас"),
+            ]),
+            SheetSpec("Смешанные валюты", [
+                _text("E3", "тыс. руб."),
+                *_ruler(6, "B", "DEF"),
+                *_ruler(6, "J", "LMN"),
+                _text("M3", "USDm"),
+                _text("C6", "Ед. изм."),
+                _text("B7", "Раскрытие А"),
+                CellSpec("D7", "2", style=3), CellSpec("E7", "3", style=4),
+                CellSpec("F7", "4"),
+                _text("B8", "Раскрытие Б"),
+                CellSpec("D8", "3", style=4), CellSpec("E8", "2", style=3),
+                CellSpec("F8", "4"),
+                _text("B9", "Раскрытие В"),
+                CellSpec("D9", "2", style=3), CellSpec("E9", "3"),
+                CellSpec("F9", "4"),
+                *_amount(10, "B", "DEF", "Единица ряда", style=4),
+                _text("C10", "млн долл."),
+                *_amount(11, "B", "DEF", "Доля рынка", style=1),
+                *_amount(12, "B", "DEF", "Масштаб отображения", style=2),
+                _text("B13", "Две валюты в формате"),
+                CellSpec("D13", "2", style=5), CellSpec("E13", "-3", style=5),
+                CellSpec("F13", "4", style=5),
+                _text("B14", "Валюта только в текстовой секции"),
+                CellSpec("D14", "2", style=6), CellSpec("E14", "3"), CellSpec("F14", "4"),
+                *_amount(15, "B", "DEF", "Иная валюта в неактивных секциях", style=7),
+                _text("B16", "Активные секции разных валют"),
+                CellSpec("D16", "2", style=7), CellSpec("E16", "-3", style=7),
+                CellSpec("F16", "0", style=7),
+                *_amount(17, "B", "DEF", "Условная секция", style=8),
+                _text("B18", "Условный валютный конфликт"),
+                CellSpec("D18", "1000", style=8), CellSpec("E18", "-3", style=8),
+                CellSpec("F18", "4", style=8),
+                _text("B19", "Текстовый ряд"),
+                CellSpec("D19", "RUR", type="str", formula="D20", style=1),
+                CellSpec("E19", style=1), CellSpec("F19", style=1),
+                _text("B20", "Числа без числового формата"),
+                _text("D20", "RUR", style=1),
+                CellSpec("E20", "3"), CellSpec("F20", "4"),
+                *_amount(7, "J", "LMN", "Neighbor loan", style=4),
+                *_amount(8, "J", "LMN", "Neighbor reserve"),
             ]),
             SheetSpec("Противоречие", [
                 _text("E1", "тыс. руб."),
@@ -172,3 +222,73 @@ def test_report_header_money_scope_is_published_by_pipeline(tmp_path: Path) -> N
     assert observation["unit"]["currency"] == "RUB"
     assert observation["scale_factor"] == 1000
     assert observation["normalized_value"] == "2000"
+
+
+@pytest.mark.parametrize("stream", [False, True])
+def test_mixed_currency_report_rows_do_not_inherit_the_banner(tmp_path: Path, stream: bool) -> None:
+    data = tmp_path / "data"
+    settings = Settings(
+        data_dir=data, embedded_worker=False, graph_stream=stream, json_stream=stream,
+        _env_file=None,
+    )
+    dest = data / "sessions" / "local" / "jobs" / _JOB
+    _workbook(dest / "source" / "source.xlsx")
+    Pipeline(settings).run(dest, job_id=_JOB, source_filename="synthetic.xlsx")
+    published = json.loads((dest / "context" / "context.json").read_text())
+    rows = {
+        row["label"]: row
+        for block in published["blocks"] if block["sheet"] == "Смешанные валюты"
+        for row in block["rows"] if row["kind"] == "fact"
+    }
+    cases = [
+        ("Раскрытие А", ["D7", "E7", "F7"], "money", None, None, ["2", "3", "4"]),
+        ("Раскрытие Б", ["D8", "E8", "F8"], "money", None, None, ["3", "2", "4"]),
+        ("Раскрытие В", ["D9", "E9", "F9"], "money", "RUB", 1000, ["2", "3", "4"]),
+        ("Единица ряда", ["D10", "E10", "F10"], "money", "USD", 1000000, ["2", "3", "4"]),
+        ("Доля рынка", ["D11", "E11", "F11"], "rate", None, None, ["2", "3", "4"]),
+        ("Масштаб отображения", ["D12", "E12", "F12"], None, None, None, ["2", "3", "4"]),
+        ("Две валюты в формате", ["D13", "E13", "F13"], "money", None, None, ["2", "-3", "4"]),
+        ("Валюта только в текстовой секции", ["D14", "E14", "F14"],
+         "money", "RUB", 1000, ["2", "3", "4"]),
+        ("Иная валюта в неактивных секциях", ["D15", "E15", "F15"],
+         "money", "RUB", 1000, ["2", "3", "4"]),
+        ("Активные секции разных валют", ["D16", "E16", "F16"],
+         "money", None, None, ["2", "-3", "0"]),
+        ("Условная секция", ["D17", "E17", "F17"], "money", "RUB", 1000, ["2", "3", "4"]),
+        ("Условный валютный конфликт", ["D18", "E18", "F18"],
+         "money", None, None, ["1000", "-3", "4"]),
+        ("Neighbor loan", ["L7", "M7", "N7"], "money", "USD", 1000000, ["2", "3", "4"]),
+    ]
+    with TestClient(create_app(settings)) as client:
+        for label, cells, kind, currency, factor, values in cases:
+            response = client.get(
+                f"/v1/context-jobs/{_JOB}/observations",
+                params={"row_key": rows[label]["row_key"]},
+            )
+            assert response.status_code == 200, response.text
+            observed = {item["source"]["cell"]: item for item in response.json()["observations"]}
+            assert set(observed) == set(cells), label
+            for cell, value in zip(cells, values, strict=True):
+                item = observed[cell]
+                expected = str(int(value) * factor) if factor is not None else value
+                assert (item["value"], item["normalized_value"]) == (value, expected), (label, cell)
+                assert (item["unit"]["kind"], item["unit"]["currency"], item["scale_factor"]) == (
+                    kind, currency, factor,
+                ), (label, cell)
+
+        for label, kind, currency, factor, values in [
+            ("Текстовый ряд", "rate", None, None, [("RUR", None), (None, None), (None, None)]),
+            ("Числа без числового формата", "money", "RUB", 1000,
+             [("RUR", None), ("3", "3000"), ("4", "4000")]),
+        ]:
+            response = client.get(
+                f"/v1/context-jobs/{_JOB}/observations",
+                params={"row_key": rows[label]["row_key"]},
+            )
+            assert response.status_code == 200, response.text
+            observed = response.json()["observations"]
+            assert [(item["value"], item["normalized_value"]) for item in observed] == values
+            assert [
+                (item["unit"]["kind"], item["unit"]["currency"], item["scale_factor"])
+                for item in observed
+            ] == [(kind, currency, factor)] * len(values)

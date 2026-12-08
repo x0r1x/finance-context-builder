@@ -771,13 +771,13 @@ def _row_number_formats(
     layout_row: LayoutRow,
     headers: list,
     by_addr: dict[tuple[str, int, int], dict],
-) -> list[str]:
-    out: list[str] = []
+) -> list[tuple[str | None, str | None]]:
+    out = []
     for header in headers:
         cell = _value_cell(sheet_name, layout_row, header, by_addr, row_num)
-        fmt = None if cell is None else cell.get("number_format")
-        if fmt:
-            out.append(str(fmt))
+        if cell is not None:
+            fmt = cell.get("number_format")
+            out.append((str(fmt) if fmt else None, cell.get("cached_value")))
     return out
 
 

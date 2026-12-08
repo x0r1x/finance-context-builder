@@ -1,8 +1,11 @@
 from __future__ import annotations
 
+import operator
 import re
 from dataclasses import dataclass
+from functools import lru_cache
 
+from finance_context.layout.cells import parse_number
 from finance_context.layout.units import annotated_unit_caption
 
 _CURRENCY_SYM = {"GBP": "£", "EUR": "€", "USD": "$", "RUB": "₽"}
@@ -221,6 +224,99 @@ def currency_code_from_text(text: str | None) -> str | None:
         if code:
             return code
     return _currency_code(_FORMAT_CURRENCY_TAG.sub(" ", text))
+
+
+# Semicolons and @ count only outside literals, bracket tags and escaped spacing.
+_FORMAT_TOKEN = re.compile(r'"[^"]*"|\[[^\]]*\]|[\\_*].|[;@]')
+_CONDITION = re.compile(
+    r"\[(<=|>=|<>|<|>|=)\s*([+-]?(?:[0-9]+(?:\.[0-9]*)?|\.[0-9]+)"
+    r"(?:[Ee][+-]?[0-9]+)?)\s*\]"
+)
+_COMPARISON = {
+    "<=": operator.le, ">=": operator.ge, "<>": operator.ne,
+    "<": operator.lt, ">": operator.gt, "=": operator.eq,
+}
+
+
+@lru_cache(maxsize=1024)
+def _numeric_format_sections(fmt: str) -> tuple[tuple[str, ...], tuple[str | None, ...]]:
+    sections = []
+    conditions = []
+    start = 0
+    condition = None
+    is_text = False
+    for token in _FORMAT_TOKEN.finditer(fmt):
+        text = token[0]
+        if text == ";":
+            sections.append(fmt[start:token.start()])
+            conditions.append(condition)
+            start = token.end()
+            condition = None
+            is_text = False
+        elif text == "@":
+            is_text = True
+        elif text.startswith(("[<", "[>", "[=")):
+            # Excel allows at most one condition per section.
+            condition = text if condition is None else ""
+    # Fourth section is text. An explicitly marked final text section can
+    # also follow fewer than three numeric sections.
+    if len(sections) < 3 and not is_text:
+        sections.append(fmt[start:])
+        conditions.append(condition)
+    return tuple(sections[:3]), tuple(conditions[:3])
+
+
+def _observed_numeric_formats(fmt: str, cached: str | None) -> tuple[str, ...]:
+    """Format evidence for the numeric cache, not for other signs or text."""
+    value = parse_number(cached) if cached is not None else None
+    if value is None:
+        return ()
+    sections, conditions = _numeric_format_sections(fmt)
+    if not sections:
+        return ()
+    if all(condition is None for condition in conditions):
+        index = 1 if value < 0 and len(sections) >= 2 else (
+            2 if value == 0 and len(sections) == 3 else 0
+        )
+        return (sections[index],)
+    # Conditional sections precede at most one unconditional fallback.
+    # When we cannot interpret the sequence, keep numeric evidence rather
+    # than guessing that a potentially incompatible currency is inactive.
+    if None in conditions[:-1] or conditions[2:3] not in ((), (None,)):
+        return sections
+    rules = []
+    for condition in conditions:
+        if condition is None:
+            rules.append(None)
+        else:
+            match = _CONDITION.fullmatch(condition)
+            if match is None or (limit := parse_number(match[2])) is None:
+                return sections
+            rules.append((_COMPARISON[match[1]], limit))
+    for section, rule in zip(sections, rules, strict=True):
+        if rule is None or rule[0](value, rule[1]):
+            return (section,)
+    return ()
+
+
+@lru_cache(maxsize=1024)
+def _number_format_currencies(fmt: str) -> frozenset[str]:
+    """All currencies named by a number format, ignoring locale-only tags."""
+    if fmt == "General":
+        return frozenset()
+    codes = {
+        code
+        for symbol in _FORMAT_CURRENCY_TAG.findall(fmt)
+        if (code := _currency_code(symbol)) is not None
+    }
+    text = _FORMAT_CURRENCY_TAG.sub(" ", fmt)
+    codes.update(code for code, pattern in _CURRENCY_PATTERNS if pattern.search(text))
+    codes.update(
+        _normalize_iso(match.group("code") or match.group("code2"))
+        for match in _ISO_SCALED.finditer(text)
+    )
+    codes.update(_normalize_iso(match.group("code")) for match in _ISO_BARE.finditer(text))
+    return frozenset(codes)
 
 
 def _currency_code(text: str) -> str | None:

@@ -1,3 +1,4 @@
+import re
 from collections.abc import Iterable, Iterator
 from pathlib import Path
 
@@ -25,6 +26,19 @@ def _cached_text(rows: Iterable[dict], wanted: set[str]) -> dict[str, str]:
         if cell in wanted:
             found[cell] = value
     return found
+
+
+_SIMPLE_TEXT = (re.compile(r"[A-Za-z]+"), re.compile(r"[А-Яа-я]+"))
+
+
+def _condition_equals(left: str, right: str) -> bool | None:
+    if left == right:
+        return True
+    # Excel collation is not Unicode casefold (e.g. a ligature can compare
+    # equal to two letters). Without proof of the branch, omit the source.
+    if any(pattern.fullmatch(left) and pattern.fullmatch(right) for pattern in _SIMPLE_TEXT):
+        return left.casefold() == right.casefold()
+    return None
 
 
 def _cache_rows(book: Path) -> Iterator[dict]:
@@ -72,8 +86,17 @@ def value_sources(
         return direct
     cached = _cached_text(cells if cells is not None else _cache_rows(book), wanted)
     for cell, (left, right, (yes, no)) in conditional.items():
-        if left in cached and right in cached:
-            target = yes if cached[left].casefold() == cached[right].casefold() else no
-            if target is not None:
-                direct[cell] = target
+        if left not in cached or right not in cached:
+            continue
+        # With two known text operands the comparison can choose either branch,
+        # but its collation does not matter when both branches copy the same cell.
+        if yes is not None and yes == no:
+            direct[cell] = yes
+            continue
+        equal = _condition_equals(cached[left], cached[right])
+        if equal is None:
+            continue
+        target = yes if equal else no
+        if target is not None:
+            direct[cell] = target
     return direct
