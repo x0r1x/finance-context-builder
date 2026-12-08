@@ -540,3 +540,103 @@ def test_currency_conflicts_independent_of_report_scale_eligibility(
                     item["unit"]["kind"], item["unit"]["currency"], item["scale_factor"],
                     item["normalized_value"],
                 ) == (kind, currency, factor, "2000" if factor else "2"), label
+
+
+@pytest.mark.parametrize("caption", ["тыс. руб.", None])
+@pytest.mark.parametrize("stream", [False, True])
+def test_explicit_row_unit_survives_lower_priority_format_conflicts(
+    tmp_path: Path, caption: str | None, stream: bool,
+) -> None:
+    settings = Settings(
+        data_dir=tmp_path, embedded_worker=False, graph_stream=stream, json_stream=stream,
+        _env_file=None,
+    )
+    dest = tmp_path / "sessions" / "local" / "jobs" / _JOB
+    # Styles: RUB, USD, real %, physical quantity, literal %, conditional-currency sections.
+    cases = [
+        ("Долг с единицей слева", "млн руб.", (1, 2, 0), ("money", "RUB", 1_000_000)),
+        ("Раскрытие с обратным порядком", "млн руб.", (2, 1, 0), ("money", "RUB", 1_000_000)),
+        ("Итог заимствований (млн руб.)", None, (2, 1, 0), ("money", "RUB", 1_000_000)),
+        ("Outstanding loan, USDm", None, (1, 2, 0), ("money", "USD", 1_000_000)),
+        ("Прямые расходы, тыс. руб.", "млн руб.", (1, 2, 0), ("money", "RUB", 1_000_000)),
+        ("Valuation, USD bn", "руб.", (2, 1, 0), ("money", "RUB", 1)),
+        ("Плата в долларах, млрд долл.", "EUR", (1, 2, 0), ("money", "EUR", 1)),
+        ("Проектный заём", "млн руб.", (1, 3, 4), ("money", "RUB", 1_000_000)),
+        ("Резерв, млн руб.", None, (4, 3, 1), ("money", "RUB", 1_000_000)),
+        ("Доля заёмных средств", "%", (2, 4, 1), ("rate", None, None)),
+        ("Discount rate, %", None, (4, 1, 2), ("rate", None, None)),
+        ("Доля расходов (тыс. руб.), %", None, (1, 3, 2), ("rate", None, None)),
+        ("Мощность", "MWh", (1, 3, 2), ("count", None, None)),
+        ("Годовая выработка, MWh", None, (2, 4, 1), ("count", None, None)),
+        ("Доля резерва, %", "млн руб.", (1, 2, 0), ("money", "RUB", 1_000_000)),
+        ("Прочие обязательства", None, (1, 2, 0), ("money", None, None)),
+        ("Прочие активы", None, (2, 1, 0), ("money", None, None)),
+        ("Оценка состава", None, (3, 4, 0), (None, None, None)),
+        ("Вспомогательный ряд", None, (4, 3, 0), (None, None, None)),
+        ("Оценка остатка", None, (3, 1, 4), (None, None, None)),
+        ("Корректировка расходов", None, (4, 1, 3), (None, None, None)),
+        ("Средства без конфликта", None, (5, 6, 1),
+         ("money", "RUB", 1_000 if caption else None)),
+        ("Доля с оформлением", "млн руб.", (3, 3, 3), ("rate", None, None)),
+    ]
+    build_xlsx(
+        dest / "source" / "source.xlsx",
+        cell_xfs=[0, 164, 165, 166, 167, 168, 169],
+        num_formats={
+            164: '0.00" ₽"',
+            165: '0.00" $"',
+            166: '0.00%',
+            167: '0.00" шт."',
+            168: '0.00 ₽" 100%"',
+            169: '0.00 ₽;0.00 $;0.00%;@" USD"',
+        },
+        sheets=[SheetSpec("Балансы", [
+            *([_text("E3", caption)] if caption else []),
+            _text("M3", "USDm"),
+            *_ruler(6, "B", "DEF"),
+            _text("C6", "Ед. изм."),
+            *_ruler(6, "J", "LMN"),
+            *[
+                cell
+                for row, (label, own_unit, styles, _) in enumerate(cases, 7)
+                for cell in [
+                    _text(f"B{row}", label),
+                    *([_text(f"C{row}", own_unit)] if own_unit else []),
+                    *[
+                        CellSpec(f"{col}{row}", str(i), style=style)
+                        for i, (col, style) in enumerate(zip("DEF", styles, strict=True), 2)
+                    ],
+                ]
+            ],
+            *_amount(7, "J", "LMN", "Neighbor borrowing", style=2),
+            *_amount(8, "J", "LMN", "Neighbor reserve", style=2),
+        ])],
+    )
+    Pipeline(settings).run(dest, job_id=_JOB, source_filename="precedence.xlsx")
+    published = json.loads((dest / "context" / "context.json").read_text())
+    keys = {
+        line["label"]: line["row_key"] for block in published["blocks"] for line in block["rows"]
+    }
+    with TestClient(create_app(settings)) as client:
+        for row, (label, _, _, (kind, currency, factor)) in enumerate(cases, 7):
+            response = client.get(
+                f"/v1/context-jobs/{_JOB}/observations", params={"row_key": keys[label]},
+            )
+            assert response.status_code == 200, response.text
+            observed = response.json()["observations"]
+            assert [item["source"]["cell"] for item in observed] == [f"{c}{row}" for c in "DEF"]
+            assert [item["period_id"] for item in observed] == ["2023", "2024", "2025"]
+            for i, item in enumerate(observed, 2):
+                assert item["value"] == str(i), label
+                assert item["normalized_value"] == str(i * (factor or 1)), label
+                assert (item["unit"]["kind"], item["unit"]["currency"], item["scale_factor"]) == (
+                    kind, currency, factor,
+                ), label
+        neighbor = client.get(
+            f"/v1/context-jobs/{_JOB}/observations", params={"row_key": keys["Neighbor borrowing"]},
+        )
+        assert neighbor.status_code == 200, neighbor.text
+        assert [
+            (item["source"]["cell"], item["unit"]["currency"], item["scale_factor"])
+            for item in neighbor.json()["observations"]
+        ] == [(f"{col}7", "USD", 1_000_000) for col in "LMN"]

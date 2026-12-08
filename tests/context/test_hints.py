@@ -1,5 +1,7 @@
 from __future__ import annotations
 
+import pytest
+
 from finance_context.context.assemble import _resolved_hints
 from finance_context.layout.models import LayoutRow
 
@@ -38,3 +40,35 @@ def test_k_pound_in_label_sets_money_gbp() -> None:
     assert hints.unit == "money"
     assert hints.currency == "GBP"
     assert hints.scale == "k"
+
+
+
+@pytest.mark.parametrize(
+    ("label", "caption", "unit_cell", "formats", "expected"),
+    [
+        ("Capital expenditure, thousands", None, None, ["0.00 $"], ("money", "USD", "k", None)),
+        ("Generation tariff, £/MWh", None, None, ["0.00 £"], ("price", "GBP", "unit", "MWh")),
+        ("Выручка, руб.", "млн руб.", None, ["0.00 ₽"], ("money", "RUB", "m", None)),
+        ("Выручка, руб.", "млн руб.", "млн руб.", ["0.00 ₽"], ("money", "RUB", "m", None)),
+        ("Инфляция, RUB", "%", "%", ["General"], ("rate", "RUB", None, None)),
+        ("Operating costs", "млн руб.", None, ["0.00%"], ("rate", None, None, None)),
+        ("Выручка, USDm", "тыс. руб.", None, ["0.00 $", "0.00 ₽"], ("money", "USD", "m", None)),
+        ("Generation tariff, £/MWh", "USDm", None, ["0.00 £", "0.00 $"],
+         ("price", "GBP", "unit", "MWh")),
+        ("Выручка, USDm", "руб.", "руб.", ["0.00 $", "0.00 ₽"], ("money", "RUB", "unit", None)),
+    ],
+)
+def test_row_authority_preserves_compatible_composition(
+    label: str,
+    caption: str | None,
+    unit_cell: str | None,
+    formats: list[str],
+    expected: tuple[str, str | None, str | None, str | None],
+) -> None:
+    hints = _resolved_hints(
+        LayoutRow(row=15, label=label, kind="fact"),
+        caption,
+        unit_from_cell=unit_cell,
+        number_formats=[(fmt, "2") for fmt in formats],
+    )
+    assert (hints.unit, hints.currency, hints.scale, hints.unit_per) == expected

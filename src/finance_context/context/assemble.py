@@ -171,11 +171,12 @@ def _resolved_hints(
     number_formats: list[tuple[str | None, str | None]] | None = None,
     report_unit: str | None = None,
 ) -> RowHints:
-    """Currency, scale, and unit for one row. The label is parsed once.
+    """Retain row text evidence when active number formats disagree.
 
-    ``unit_text`` is the block caption or the row's own unit. ``unit_from_cell``
-    is only that row's unit cell. The label can still name the unit when the
-    caption does, and a percent format can replace a money caption.
+    unit_text may be inherited, while unit_from_cell is strictly local.
+    Conflicting formats cannot author a row-wide measurement. Keep
+    the established percent-format override for a monetary caption when
+    the active formats do not disagree on dimension.
     """
     label = layout_row.label or ""
     label_measure = _parse_text(label)
@@ -188,8 +189,7 @@ def _resolved_hints(
     )
     samples = number_formats or []
     # Text-only rows still carry legacy format hints (e.g. a unit marker
-    # in a percentage-styled series). Resolve sections only for numeric rows,
-    # counting numeric caches without a format as numbers too.
+    # in a percentage-styled series). Numeric rows use active sections only.
     numeric = any(value is not None and parse_number(value) is not None for _fmt, value in samples)
     if numeric:
         formats = [
@@ -203,18 +203,24 @@ def _resolved_hints(
         for code in _number_format_currencies(fmt)
     }
     dimension_marker = any(map(_format_has_dimension_marker, formats))
-    if numeric and currencies and (dimension_marker or any(map(_has_percent_operator, formats))):
-        # An explicit percentage row unit outranks a stray currency style.
-        explicit = _combine_measure(unit_from_cell, label_measure)
-        if explicit.unit == "rate":
-            return RowHints(unit="rate")
-        # Neither dimension can stand in for the whole row, regardless of
-        # which cell appears first or whether a monetary banner is available.
-        return RowHints()
+    has_percent = any(map(_has_percent_operator, formats))
+    mixed_dimensions = numeric and sum((bool(currencies), dimension_marker, has_percent)) > 1
+    mixed_currencies = (numeric or bool(report_unit)) and len(currencies) > 1
+
+    if mixed_dimensions or mixed_currencies:
+        # Do not backfill a resolved unit cell with parts of an incompatible
+        # label. Both are row-level evidence, unlike a caption or format.
+        explicit = parse_measure(unit_from_cell)
+        if explicit.unit is None:
+            explicit = _combine_measure(unit_from_cell, label_measure)
+        if explicit.unit is not None:
+            return _measure_hints(explicit)
+        if mixed_dimensions:
+            return RowHints()
+
     hinted = _combine_measure(unit_text, label_measure, formats)
-    if (numeric or report_unit) and len(currencies) > 1 and hinted.unit == "money":
-        # Currency ambiguity is separate from inheriting or rejecting a banner.
-        # Don't publish the first cell's currency for every slot in the row.
+    if mixed_currencies and hinted.unit == "money":
+        # A common monetary dimension is known, not a currency or multiplier.
         return RowHints(unit="money")
     if use_report_unit and not dimension_marker:
         report = parse_measure(report_unit)
@@ -231,19 +237,28 @@ def _resolved_hints(
             hinted = report
     if hinted.unit == "money" and _percent_formatted(formats):
         hinted = Measure(unit="rate")
-    if hinted.unit == "rate":
-        row_measure = Measure(unit="rate")
-    else:
-        row_measure = _combine_measure(unit_from_cell, label_measure, None)
-    # row_measure is main's second pass (row unit cell + label) and wins for unit.
-    # hinted is the first pass (block or row caption, label, and number formats)
-    # and wins for unit_per, currency, and scale. This mirrors main's old
-    # `unit = m2.unit or hints.unit` and `hints.x or m2.x` exactly. It must not be normalized.
+    # Preserve the existing composition when styles agree. It can combine
+    # partial evidence, such as a label's scale and a format's currency.
+    row_measure = (
+        Measure(unit="rate") if hinted.unit == "rate"
+        else _combine_measure(unit_from_cell, label_measure)
+    )
     return RowHints(
         unit=row_measure.unit or hinted.unit,
         unit_per=hinted.per or row_measure.per,
         currency=hinted.currency or row_measure.currency,
         scale=hinted.scale or row_measure.scale,
+    )
+
+
+def _measure_hints(measure: Measure) -> RowHints:
+    if measure.unit == "rate":
+        return RowHints(unit="rate")
+    return RowHints(
+        unit=measure.unit,
+        unit_per=measure.per,
+        currency=measure.currency,
+        scale=measure.scale,
     )
 
 
