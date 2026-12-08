@@ -671,3 +671,81 @@ def test_explicit_row_unit_survives_lower_priority_format_conflicts(
             (item["source"]["cell"], item["unit"]["currency"], item["scale_factor"])
             for item in neighbor.json()["observations"]
         ] == [(f"{col}7", "USD", 1_000_000) for col in "LMN"]
+
+
+@pytest.mark.parametrize("caption", ["тыс. руб.", "USDm"])
+def test_report_money_does_not_override_general_format_noncurrency_dimensions(
+    tmp_path: Path, caption: str,
+) -> None:
+    settings = Settings(data_dir=tmp_path, embedded_worker=False, _env_file=None)
+    dest = tmp_path / "sessions" / "local" / "jobs" / _JOB
+    dimensionless = [
+        "Маржа EBITDA", "Валовая маржа", "EBITDA рентабельность",
+        "Рентабельность активов", "Рентабельность собственного капитала (ROE)",
+        "Gross margin", "EBITDA margin", "Operating profit margin", "ROA",
+        "Return on invested capital (ROIC)", "Число магазинов", "Number of outlets",
+        "Площадь торговых помещений, м2", "Площадь, кв. м", "Площадь, м^2",
+        "Retail area (m²)", "Retail area, sq. m", "Retail area, sqm",
+        "Объём продаж, куб. м", "Продажи, м3", "Volume (m³)", "Storage, cu. m",
+    ]
+    money = [
+        "Сумма маржи по контрактам", "Gross margin amount", "EBITDA margin contribution",
+        "Затраты на 1 м2", "Стоимость площади", "Выручка", "Borrowing balance",
+    ]
+    cases = [
+        *[(label, None, 0) for label in dimensionless],
+        *[(label, None, 0) for label in money],
+        ("Gross margin, USD bn", None, 0),
+        ("Operating margin, standalone", "тыс. руб.", 0),
+        ("Рентабельность продаж, %", None, 0),
+        ("Другой показатель", None, 1),
+        ("Отгрузка", None, 2),
+    ]
+    build_xlsx(
+        dest / "source" / "source.xlsx",
+        cell_xfs=[0, 164, 165],
+        num_formats={164: '0.00"m2"', 165: '0.00" куб. м"'},
+        sheets=[SheetSpec("Модель", [
+            _text("E3", caption),
+            *_ruler(6, "B", "DEF"),
+            _text("C6", "Ед. изм."),
+            *[
+                cell
+                for row, (label, own_unit, style) in enumerate(cases, 7)
+                for cell in [
+                    _text(f"B{row}", label),
+                    *([_text(f"C{row}", own_unit)] if own_unit else []),
+                    *[CellSpec(f"{c}{row}", "0.2", style=style) for c in "DEF"],
+                ]
+            ],
+        ])],
+    )
+    Pipeline(settings).run(dest, job_id=_JOB, source_filename="dimensions.xlsx")
+    published = json.loads((dest / "context" / "context.json").read_text())
+    keys = {r["label"]: r["row_key"] for b in published["blocks"] for r in b["rows"]}
+    assert set(keys) == {label for label, _, _ in cases}
+    currency, factor = ("RUB", 1000) if caption.startswith("тыс.") else ("USD", 1_000_000)
+    expected = {
+        **{label: (None, None, None) for label in dimensionless},
+        **{label: ("money", currency, factor) for label in money},
+        "Gross margin, USD bn": ("money", "USD", 1_000_000_000),
+        "Operating margin, standalone": ("money", "RUB", 1000),
+        "Рентабельность продаж, %": ("rate", None, None),
+        "Другой показатель": (None, None, None),
+        "Отгрузка": (None, None, None),
+    }
+    with TestClient(create_app(settings)) as client:
+        for label, _, _ in cases:
+            response = client.get(
+                f"/v1/context-jobs/{_JOB}/observations", params={"row_key": keys[label]},
+            )
+            assert response.status_code == 200, response.text
+            observations = response.json()["observations"]
+            assert [item["value"] for item in observations] == ["0.2"] * 3
+            for item in observations:
+                assert (
+                    item["unit"]["kind"], item["unit"]["currency"], item["scale_factor"],
+                ) == expected[label], label
+                assert item["normalized_value"] == {
+                    None: "0.2", 1000: "200", 1_000_000: "200000", 1_000_000_000: "200000000",
+                }[expected[label][2]], label

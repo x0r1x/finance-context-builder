@@ -90,9 +90,16 @@ _PER_ANNUM_SUFFIX = re.compile(
 # An explicit displayed dimension is a veto for a monetary banner, not a
 # published unit on its own. Keep this vocabulary shared by captions and
 # numeric formats so a marker does not depend on the language of the label.
+# Area and volume share the same grammar across Latin/Cyrillic and
+# plain, superscript and caret exponents, as used in ordinary Excel cells.
+_METRIC_AREA_VOLUME = (
+    r"(?:[mм]\s*(?:[²³]|\^?\s*[23])|"
+    r"(?:кв|куб)\.?\s*м|(?:sq|cu)\.?\s*m|"
+    r"(?:square|cubic)\s+met(?:er|re)s?)"
+)
 _DIMENSION_MARKER = (
     r"(?:x|×|х|раз(?:а|ов)?|times|ratio|ед\.?|единиц[ауы]?|шт\.?|штук[аи]?|"
-    r"units?|pieces?|pcs\.?|count|fte|чел\.?|kg|tonnes?|кг|тонн[аыу]?|м[²³])"
+    rf"units?|pieces?|pcs\.?|count|fte|чел\.?|kg|tonnes?|кг|тонн[аыу]?|{_METRIC_AREA_VOLUME})"
 )
 _DIMENSION_UNIT = re.compile(_DIMENSION_MARKER, re.IGNORECASE)
 _DIMENSION_SUFFIX = re.compile(

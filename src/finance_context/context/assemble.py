@@ -36,26 +36,40 @@ _DISPLAY_SCALE = re.compile(r"[0#?],+(?![0#?,.])")
 # explicit quantity label or a dimensionless ratio. Keep unknown row units
 # unchanged rather than adding a new unit classification to published facts.
 _QUANTITY_LABEL = re.compile(
-    r"^\s*(?:(?:units?\s+(?:sold|produced|shipped)|number\s+of\s+units|"
-    r"количество|численность)\b|(?:total\s+)?head\s*count(?=\s*(?:$|\(|[,;]))|"
-    r"(?:средневзвешенное\s+)?(?:число|количество)\s+(?:дней|(?:[а-яё]+\s+)*акций)\b|"
+    r"^\s*(?:(?:units?\s+(?:sold|produced|shipped)|number\s+of|число|количество|численность)\b|"
+    r"(?:total\s+)?head\s*count(?=\s*(?:$|\(|[,;]))|"
+    r"средневзвешенное\s+(?:число|количество)\s+(?:[а-яё]+\s+)*акций\b|"
     r"(?:(?:обыкновенные|привилегированные)\s+)?акции\s+в\s+обращении\b|"
-    r"(?:number\s+of\s+days|days\s+in\s+(?:the\s+)?period)\b|"
+    r"days\s+in\s+(?:the\s+)?period\b|"
     r"(?:срок\s+погашения|time\s+to\s+maturity)"
     r"(?:\s*[,;]\s*(?:дней|дн\.|месяцев|лет|days?|months?|years?))?\s*$|"
-    r"(?:(?:weighted\s+average|number\s+of)\s+(?:number\s+of\s+)?"
+    r"(?:weighted\s+average\s+(?:number\s+of\s+)?"
     r"(?:(?:ordinary|common|preferred|preference)\s+)?shares|"
     r"(?:(?:ordinary|common|preferred|preference)\s+)?shares\s+outstanding)\b)",
     re.IGNORECASE,
 )
 _RATIO_LABEL = re.compile(
     r"^\s*(?:dscr\b|(?:(?:interest|debt\s+service)\s+)?coverage\s+ratio\b|"
-    r"(?:рентабельность\s+продаж|return\s+on\s+sales|коэффициент(?:ы|а|ов)?)\b|коэф\.(?=\s|$)|"
+    r"коэффициент(?:ы|а|ов)?\b|коэф\.(?=\s|$)|"
     r"(?:(?:net\s+)?debt|(?:чистый\s+|общий\s+)?долг)\s*(?:/|[- ]to[- ])\s*"
     r"(?:ebitda|equity|собственн\w+\s+(?:средств\w*|капитал\w*))\b)",
     re.IGNORECASE,
 )
 _RATIO_SUFFIX = re.compile(r"\bratio\s*\)?\s*$", re.IGNORECASE)
+# Match complete conventional margin/return names, not any occurrence of
+# "margin": "Gross margin amount" and "Сумма маржи" can be monetary.
+_PROFITABILITY_LABEL = re.compile(
+    r"\s*(?:"
+    r"(?:валовая|операционная|чистая)\s+маржа|маржа\s+(?:по\s+)?(?:ebitda|ebit)|"
+    r"(?:ebitda|ebit|валовая|операционная|чистая)\s+рентабельность|"
+    r"рентабельность(?:\s+(?:по\s+)?(?:продаж|активов|собственного\s+капитала|"
+    r"инвестированного\s+капитала|инвестиций|ebitda|ebit))?|"
+    r"(?:gross|operating|net)(?:\s+profit)?\s+margin|(?:ebitda|ebit)\s+margin|"
+    r"return\s+on\s+(?:sales|assets|equity|investments?|(?:invested|employed)\s+capital|"
+    r"capital\s+employed)|ro[asei]|ro(?:ce|ic)"
+    r")(?:\s*\(ro(?:[asei]|ce|ic)\))?\s*",
+    re.IGNORECASE,
+)
 
 
 def block_label_col(
@@ -193,6 +207,7 @@ def _resolved_hints(
         and not (
             _label_has_dimension_marker(label) or _QUANTITY_LABEL.match(label)
             or _RATIO_LABEL.match(label) or _RATIO_SUFFIX.search(label)
+            or _PROFITABILITY_LABEL.fullmatch(label)
         )
     )
     samples = number_formats or []
