@@ -198,26 +198,27 @@ def _resolved_hints(
         ]
     else:
         formats = [fmt for fmt, _value in samples if fmt]
-    if numeric and any(map(_has_percent_operator, formats)) and any(
-        not _has_percent_operator(fmt) and _number_format_currencies(fmt) for fmt in formats
-    ):
+    currencies = {
+        code for fmt in formats if not _has_percent_operator(fmt)
+        for code in _number_format_currencies(fmt)
+    }
+    dimension_marker = any(map(_format_has_dimension_marker, formats))
+    if numeric and currencies and (dimension_marker or any(map(_has_percent_operator, formats))):
         # An explicit percentage row unit outranks a stray currency style.
         explicit = _combine_measure(unit_from_cell, label_measure)
         if explicit.unit == "rate":
             return RowHints(unit="rate")
-        # Different active sections describe different dimensions. Observations
-        # currently publish one unit and multiplier for the whole row, so neither
-        # dimension can stand in for the other (regardless of size or order).
+        # Neither dimension can stand in for the whole row, regardless of
+        # which cell appears first or whether a monetary banner is available.
         return RowHints()
     hinted = _combine_measure(unit_text, label_measure, formats)
-    if use_report_unit and not any(map(_format_has_dimension_marker, formats)):
+    if (numeric or report_unit) and len(currencies) > 1 and hinted.unit == "money":
+        # Currency ambiguity is separate from inheriting or rejecting a banner.
+        # Don't publish the first cell's currency for every slot in the row.
+        return RowHints(unit="money")
+    if use_report_unit and not dimension_marker:
         report = parse_measure(report_unit)
-        currencies = {code for fmt in formats for code in _number_format_currencies(fmt)}
-        if len(currencies) > 1 and hinted.unit == "money":
-            # Row hints also feed observations. No single currency (or scale)
-            # represents these slots; don't publish the first format as a common unit.
-            hinted = Measure(unit="money")
-        elif (
+        if (
             hinted.unit in (None, "money")
             and (not currencies or currencies == {report.currency})
             # Excel display-only thousands may explain the banner without

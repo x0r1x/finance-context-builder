@@ -487,3 +487,56 @@ def test_format_spacing_and_explicit_rate_in_published_observations(
         assert item["scale_factor"] is None
         assert item["unit"]["kind"] == expected_kind
         assert item["unit"]["currency"] is None
+
+
+@pytest.mark.parametrize("caption", ["тыс. руб.", None])
+def test_currency_conflicts_independent_of_report_scale_eligibility(
+    tmp_path: Path, caption: str | None,
+) -> None:
+    settings = Settings(data_dir=tmp_path, embedded_worker=False, _env_file=None)
+    dest = tmp_path / "sessions" / "local" / "jobs" / _JOB
+    cases = [
+        ("Раскрытие А", [1, 2, 3], None, None),
+        ("Раскрытие Б", [2, 1, 3], None, None),
+        ("Раскрытие В", [1, 3, 0], None, None),
+        ("Раскрытие Г", [1, 2, 0], "money", None),
+        ("Подтверждённый заём", [1, 0, 0], "money", "RUB"),
+    ]
+    build_xlsx(
+        dest / "source" / "source.xlsx",
+        cell_xfs=[0, 164, 165, 166],
+        num_formats={164: '0.00" ₽"', 165: '0.00" $"', 166: '0.00 "шт."'},
+        sheets=[SheetSpec("Модель", [
+            *([_text("E3", caption)] if caption else []),
+            *_ruler(6, "B", "DEF"),
+            _text("C6", "Ед. изм."),
+            *[
+                cell
+                for row, (label, styles, _, _) in enumerate(cases, 7)
+                for cell in [
+                    _text(f"B{row}", label),
+                    *[
+                        CellSpec(f"{col}{row}", "2", style=style)
+                        for col, style in zip("DEF", styles, strict=True)
+                    ],
+                ]
+            ],
+        ])],
+    )
+    Pipeline(settings).run(dest, job_id=_JOB, source_filename="mixed.xlsx")
+    published = json.loads((dest / "context" / "context.json").read_text())
+    keys = {row["label"]: row["row_key"] for b in published["blocks"] for row in b["rows"]}
+    with TestClient(create_app(settings)) as client:
+        for label, _, kind, currency in cases:
+            response = client.get(
+                f"/v1/context-jobs/{_JOB}/observations", params={"row_key": keys[label]},
+            )
+            assert response.status_code == 200, response.text
+            observations = response.json()["observations"]
+            assert [item["value"] for item in observations] == ["2"] * 3, label
+            factor = 1000 if currency == "RUB" and caption else None
+            for item in observations:
+                assert (
+                    item["unit"]["kind"], item["unit"]["currency"], item["scale_factor"],
+                    item["normalized_value"],
+                ) == (kind, currency, factor, "2000" if factor else "2"), label
