@@ -192,7 +192,7 @@ def _parse_format(fmt: str) -> Measure:
         return Measure()
     if _has_percent_operator(fmt):
         return Measure(unit="rate")
-    currency = currency_code_from_text(fmt)
+    currency = currency_code_from_text(_without_format_spacing(fmt))
     if currency:
         return Measure(unit="money", currency=currency)
     return Measure()
@@ -236,6 +236,15 @@ _COMPARISON = {
     "<=": operator.le, ">=": operator.ge, "<>": operator.ne,
     "<": operator.lt, ">": operator.gt, "=": operator.eq,
 }
+
+
+def _without_format_spacing(fmt: str) -> str:
+    """Skip Excel padding/fill tokens, not visible escaped or quoted symbols."""
+    if "_" not in fmt and "*" not in fmt:
+        return fmt
+    return _FORMAT_TOKEN.sub(
+        lambda match: " " if match[0].startswith(("_", "*")) else match[0], fmt,
+    )
 
 
 @lru_cache(maxsize=1024)
@@ -309,6 +318,7 @@ def _number_format_currencies(fmt: str) -> frozenset[str]:
     """All currencies named by a number format, ignoring locale-only tags."""
     if fmt == "General":
         return frozenset()
+    fmt = _without_format_spacing(fmt)
     codes = {
         code
         for symbol in _FORMAT_CURRENCY_TAG.findall(fmt)

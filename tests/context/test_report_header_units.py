@@ -375,6 +375,8 @@ def test_report_scale_respects_dimensions_and_mixed_active_sections(
         ("Interest coverage ratio", None, ["2", "3", "4"], False),
         ("Чистый долг / EBITDA", None, ["2", "3", "4"], False),
         ("Долг / Собственные средства", None, ["2", "3", "4"], False),
+        ("Коэффициент оборачиваемости", None, ["2", "3", "4"], False),
+        ("Current ratio", None, ["2", "3", "4"], False),
         ("Доля В", 1, ["2", "2", "-2"], False),
         ("Доля Б", 1, ["-2", "2", "2"], False),
         ("Проценты к уплате", None, ["2", "3", "4"], True),
@@ -422,3 +424,49 @@ def test_report_scale_respects_dimensions_and_mixed_active_sections(
                     "money" if factor else None, "RUB" if factor else None,
                     factor, str(int(value) * factor) if factor else value,
                 ), label
+
+
+@pytest.mark.parametrize("caption", ["тыс. руб.", None])
+@pytest.mark.parametrize(
+    ("marker_format", "rate_label", "expected_kind"),
+    [
+        pytest.param('0.00_$"%"', "Доля проекта", "rate", id="layout-currency"),
+        pytest.param('0.00*₽"%"', "Доля проекта", "rate", id="fill-currency"),
+        pytest.param('0.00" ₽"', "Доля проекта, %", "rate", id="explicit-label"),
+        pytest.param('0.00" ₽"', "Доля проекта", None, id="unresolved-conflict"),
+    ],
+)
+def test_format_spacing_and_explicit_rate_in_published_observations(
+    tmp_path: Path, caption: str | None, marker_format: str,
+    rate_label: str, expected_kind: str | None,
+) -> None:
+    settings = Settings(data_dir=tmp_path, embedded_worker=False, _env_file=None)
+    dest = tmp_path / "sessions" / "local" / "jobs" / _JOB
+    build_xlsx(
+        dest / "source" / "source.xlsx",
+        cell_xfs=[0, 164, 165],
+        num_formats={164: "0.00%", 165: marker_format},
+        sheets=[SheetSpec("Модель", [
+            *([_text("E3", caption)] if caption else []),
+            *_ruler(6, "B", "DEF"),
+            _text("C6", "Ед. изм."),
+            _text("B7", rate_label),
+            CellSpec("D7", "2", style=1),
+            CellSpec("E7", "3", style=2),
+            CellSpec("F7", "4", style=1),
+        ])],
+    )
+    Pipeline(settings).run(dest, job_id=_JOB, source_filename="rate.xlsx")
+    published = json.loads((dest / "context" / "context.json").read_text())
+    [key] = [r["row_key"] for b in published["blocks"] for r in b["rows"]
+             if r["label"] == rate_label]
+    with TestClient(create_app(settings)) as client:
+        response = client.get(f"/v1/context-jobs/{_JOB}/observations", params={"row_key": key})
+    assert response.status_code == 200, response.text
+    observations = response.json()["observations"]
+    assert [item["value"] for item in observations] == ["2", "3", "4"]
+    for item in observations:
+        assert item["normalized_value"] == item["value"]
+        assert item["scale_factor"] is None
+        assert item["unit"]["kind"] == expected_kind
+        assert item["unit"]["currency"] is None

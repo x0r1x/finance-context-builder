@@ -41,11 +41,12 @@ _QUANTITY_LABEL = re.compile(
 )
 _RATIO_LABEL = re.compile(
     r"^\s*(?:dscr\b|(?:(?:interest|debt\s+service)\s+)?coverage\s+ratio\b|"
-    r"коэффициент\s+покрытия\b|"
+    r"коэффициент(?:ы|а|ов)?\b|коэф\.(?=\s|$)|"
     r"(?:(?:net\s+)?debt|(?:чистый\s+|общий\s+)?долг)\s*(?:/|[- ]to[- ])\s*"
     r"(?:ebitda|equity|собственн\w+\s+(?:средств\w*|капитал\w*))\b)",
     re.IGNORECASE,
 )
+_RATIO_SUFFIX = re.compile(r"\bratio\s*\)?\s*$", re.IGNORECASE)
 
 
 def block_label_col(
@@ -179,7 +180,10 @@ def _resolved_hints(
     label_measure = _parse_text(label)
     use_report_unit = (
         report_unit and label_measure == Measure() and not unit_from_cell and not unit_text
-        and not (_QUANTITY_LABEL.search(label) or _RATIO_LABEL.match(label))
+        and not (
+            _QUANTITY_LABEL.search(label) or _RATIO_LABEL.match(label)
+            or _RATIO_SUFFIX.search(label)
+        )
     )
     samples = number_formats or []
     # Text-only rows still carry legacy format hints (e.g. a unit marker
@@ -196,6 +200,10 @@ def _resolved_hints(
     if numeric and any(map(_has_percent_operator, formats)) and any(
         not _has_percent_operator(fmt) and _number_format_currencies(fmt) for fmt in formats
     ):
+        # An explicit percentage row unit outranks a stray currency style.
+        explicit = _combine_measure(unit_from_cell, label_measure)
+        if explicit.unit == "rate":
+            return RowHints(unit="rate")
         # Different active sections describe different dimensions. Observations
         # currently publish one unit and multiplier for the whole row, so neither
         # dimension can stand in for the other (regardless of size or order).
