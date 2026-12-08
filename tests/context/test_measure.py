@@ -45,6 +45,12 @@ def test_percent_is_rate_not_years() -> None:
     assert measure.display() == "%"
 
 
+@pytest.mark.parametrize("text", ['Доля, "%"', r"Доля, \%", "Margin, %"])
+def test_percent_in_text_labels_remains_a_rate(text: str) -> None:
+    assert parse_measure(unit_text=text).unit == "rate"
+    assert parse_measure(label=text).unit == "rate"
+
+
 def test_years_duration() -> None:
     measure = parse_measure(unit_text="years", label="Concession Duration")
     assert measure.unit == "years"

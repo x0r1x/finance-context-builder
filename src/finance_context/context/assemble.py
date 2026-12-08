@@ -5,6 +5,7 @@ import re
 from finance_context.context.measure import (
     Measure,
     _combine_measure,
+    _has_percent_operator,
     _number_format_currencies,
     _observed_numeric_formats,
     _parse_text,
@@ -165,9 +166,7 @@ def _resolved_hints(
     # Text-only rows still carry legacy format hints (e.g. a unit marker
     # in a percentage-styled series). Resolve sections only for numeric rows,
     # counting numeric caches without a format as numbers too.
-    if use_report_unit and any(
-        value is not None and parse_number(value) is not None for _fmt, value in samples
-    ):
+    if any(value is not None and parse_number(value) is not None for _fmt, value in samples):
         formats = [
             section for fmt, value in samples if fmt
             for section in _observed_numeric_formats(fmt, value)
@@ -212,5 +211,5 @@ def _resolved_hints(
 
 
 def _percent_formatted(formats: list[str]) -> bool:
-    percents = sum(1 for fmt in formats if "%" in fmt)
+    percents = sum(1 for fmt in formats if _has_percent_operator(fmt))
     return percents > 0 and percents * 2 >= len(formats)

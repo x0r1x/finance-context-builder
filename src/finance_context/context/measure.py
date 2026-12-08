@@ -190,7 +190,7 @@ def _per_label(token: str) -> str:
 def _parse_format(fmt: str) -> Measure:
     if not fmt:
         return Measure()
-    if "%" in fmt:
+    if _has_percent_operator(fmt):
         return Measure(unit="rate")
     currency = currency_code_from_text(fmt)
     if currency:
@@ -226,8 +226,8 @@ def currency_code_from_text(text: str | None) -> str | None:
     return _currency_code(_FORMAT_CURRENCY_TAG.sub(" ", text))
 
 
-# Semicolons and @ count only outside literals, bracket tags and escaped spacing.
-_FORMAT_TOKEN = re.compile(r'"[^"]*"|\[[^\]]*\]|[\\_*].|[;@]')
+# Section separators, @ and % count only outside literals, tags and padding.
+_FORMAT_TOKEN = re.compile(r'"[^"]*"|\[[^\]]*\]|[\\_*].|[;@%]')
 _CONDITION = re.compile(
     r"\[(<=|>=|<>|<|>|=)\s*([+-]?(?:[0-9]+(?:\.[0-9]*)?|\.[0-9]+)"
     r"(?:[Ee][+-]?[0-9]+)?)\s*\]"
@@ -236,6 +236,11 @@ _COMPARISON = {
     "<=": operator.le, ">=": operator.ge, "<>": operator.ne,
     "<": operator.lt, ">": operator.gt, "=": operator.eq,
 }
+
+
+@lru_cache(maxsize=1024)
+def _has_percent_operator(section: str) -> bool:
+    return any(token[0] == "%" for token in _FORMAT_TOKEN.finditer(section))
 
 
 @lru_cache(maxsize=1024)

@@ -224,6 +224,73 @@ def test_report_header_money_scope_is_published_by_pipeline(tmp_path: Path) -> N
     assert observation["normalized_value"] == "2000"
 
 
+@pytest.mark.parametrize(
+    ("number_format", "raw_value", "expected"),
+    [
+        pytest.param('0.00 ₽" 100%"', "2", ("money", "RUB", 1000, "2000"), id="quoted-percent"),
+        pytest.param(r"0.00 ₽\%", "2", ("money", "RUB", 1000, "2000"), id="escaped-percent"),
+        pytest.param('0.00" ₽"', "2", ("money", "RUB", 1000, "2000"), id="quoted-currency"),
+        pytest.param("0.00 ₽_%", "2", ("money", "RUB", 1000, "2000"), id="spacing"),
+        pytest.param("0.00 ₽*%", "2", ("money", "RUB", 1000, "2000"), id="fill"),
+        pytest.param("0.00_%*%%", "2", ("rate", None, None, "2"), id="operator-after-decoration"),
+        pytest.param("0.00%", "2", ("rate", None, None, "2"), id="operator"),
+        pytest.param("0.00 ₽;0.00%", "2", ("money", "RUB", 1000, "2000"), id="positive-money"),
+        pytest.param("0.00 ₽;0.00%", "-2", ("rate", None, None, "-2"), id="negative-rate"),
+        pytest.param("0.00%;0.00 ₽", "-2", ("money", "RUB", 1000, "-2000"), id="negative-money"),
+        pytest.param("0.00%;0.00 ₽", "2", ("rate", None, None, "2"), id="positive-rate"),
+        pytest.param("0.00 ₽;0.00 ₽;0.00%;@", "0", ("rate", None, None, "0"), id="zero-rate"),
+        pytest.param("0.00 ₽;@%", "2", ("money", "RUB", 1000, "2000"), id="text-section"),
+    ],
+)
+def test_percent_operator_in_published_report_observations(
+    tmp_path: Path,
+    number_format: str,
+    raw_value: str,
+    expected: tuple[str, str | None, int | None, str],
+) -> None:
+    settings = Settings(data_dir=tmp_path, embedded_worker=False, _env_file=None)
+    dest = tmp_path / "sessions" / "local" / "jobs" / _JOB
+    build_xlsx(
+        dest / "source" / "source.xlsx",
+        cell_xfs=[0, 164],
+        num_formats={164: number_format},
+        sheets=[SheetSpec("Отчёт", [
+            _text("E3", "тыс. руб."),
+            *_ruler(6, "B", "DEF"),
+            _text("C6", "Ед. изм."),
+            _text("B7", "Заём"),
+            *[CellSpec(f"{col}7", raw_value, style=1) for col in "DEF"],
+            _text("B8", "Резерв"),
+            _text("C8", "тыс. руб."),
+            *[CellSpec(f"{col}8", raw_value, style=1) for col in "DEF"],
+        ])],
+    )
+    Pipeline(settings).run(dest, job_id=_JOB, source_filename="synthetic.xlsx")
+    published = json.loads((dest / "context" / "context.json").read_text())
+    row_keys = [
+        row["row_key"]
+        for block in published["blocks"]
+        for row in block["rows"]
+        if row["label"] in {"Заём", "Резерв"}
+    ]
+    with TestClient(create_app(settings)) as client:
+        response = client.get(
+            f"/v1/context-jobs/{_JOB}/observations",
+            params={"row_key": row_keys, "period_id": "2023"},
+        )
+    assert response.status_code == 200, response.text
+    observations = {item["source"]["cell"]: item for item in response.json()["observations"]}
+    assert set(observations) == {"D7", "D8"}
+    for cell, item in observations.items():
+        assert item["value"] == raw_value
+        assert (
+            item["unit"]["kind"],
+            item["unit"]["currency"],
+            item["scale_factor"],
+            item["normalized_value"],
+        ) == expected, cell
+
+
 @pytest.mark.parametrize("stream", [False, True])
 def test_mixed_currency_report_rows_do_not_inherit_the_banner(tmp_path: Path, stream: bool) -> None:
     data = tmp_path / "data"
