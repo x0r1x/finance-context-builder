@@ -37,7 +37,13 @@ _DISPLAY_SCALE = re.compile(r"[0#?],+(?![0#?,.])")
 # unchanged rather than adding a new unit classification to published facts.
 _QUANTITY_LABEL = re.compile(
     r"^\s*(?:(?:units?\s+(?:sold|produced|shipped)|number\s+of\s+units|"
-    r"количество|численность)\b|(?:total\s+)?head\s*count(?=\s*(?:$|\(|[,;])))",
+    r"количество|численность)\b|(?:total\s+)?head\s*count(?=\s*(?:$|\(|[,;]))|"
+    r"(?:средневзвешенное\s+)?число\s+(?:дней|(?:[а-яё]+\s+)*акций)\b|"
+    r"(?:(?:обыкновенные|привилегированные)\s+)?акции\s+в\s+обращении\b|"
+    r"(?:number\s+of\s+days|days\s+in\s+(?:the\s+)?period)\b|"
+    r"(?:(?:weighted\s+average|number\s+of)\s+(?:number\s+of\s+)?"
+    r"(?:(?:ordinary|common|preferred|preference)\s+)?shares|"
+    r"(?:(?:ordinary|common|preferred|preference)\s+)?shares\s+outstanding)\b)",
     re.IGNORECASE,
 )
 _RATIO_LABEL = re.compile(

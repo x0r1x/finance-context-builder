@@ -386,6 +386,20 @@ def test_report_scale_respects_dimensions_and_mixed_active_sections(
         ("Headcount", None, ["2", "3", "4"], False),
         ("Количество выпущенных изделий", None, ["2", "3", "4"], False),
         ("Объём отгрузки (units)", None, ["2", "3", "4"], False),
+        ("Число обыкновенных акций", None, ["2", "3", "4"], False),
+        ("Обыкновенные акции в обращении", None, ["2", "3", "4"], False),
+        ("Число акций, шт.", None, ["2", "3", "4"], False),
+        ("Средневзвешенное число обыкновенных акций", None, ["2", "3", "4"], False),
+        ("Weighted average shares outstanding", None, ["2", "3", "4"], False),
+        ("Number of ordinary shares issued", None, ["2", "3", "4"], False),
+        ("Число дней в периоде", None, ["2", "3", "4"], False),
+        ("Days in the period", None, ["2", "3", "4"], False),
+        ("Заемное финансирование", None, ["2", "3", "4"], True),
+        ("Прибыль на акцию", None, ["2", "3", "4"], True),
+        ("Стоимость обыкновенных акций в обращении", None, ["2", "3", "4"], True),
+        ("Earnings per share", None, ["2", "3", "4"], True),
+        ("Shares issued", None, ["2", "3", "4"], True),
+        ("Fair value of weighted average shares outstanding", None, ["2", "3", "4"], True),
         ("Costs of staffing", None, ["2", "3", "4"], True),
         ("Экономия на оплате труда", 5, ["2", "3", "4"], True),
         ("Доля В", 1, ["2", "2", "-2"], False),
@@ -433,12 +447,13 @@ def test_report_scale_respects_dimensions_and_mixed_active_sections(
             observed = response.json()["observations"]
             assert [item["value"] for item in observed] == values, label
             factor = banner_factor if monetary else None
+            kind = "money" if factor else ("count" if label == "Days in the period" else None)
             for item, value in zip(observed, values, strict=True):
                 assert (
                     item["unit"]["kind"], item["unit"]["currency"],
                     item["scale_factor"], item["normalized_value"],
                 ) == (
-                    "money" if factor else None, "RUB" if factor else None,
+                    kind, "RUB" if factor else None,
                     factor, str(int(value) * factor) if factor else value,
                 ), label
 
