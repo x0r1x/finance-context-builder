@@ -5,7 +5,9 @@ import re
 from finance_context.context.measure import (
     Measure,
     _combine_measure,
+    _format_has_dimension_marker,
     _has_percent_operator,
+    _label_has_dimension_marker,
     _number_format_currencies,
     _observed_numeric_formats,
     _parse_text,
@@ -34,9 +36,8 @@ _DISPLAY_SCALE = re.compile(r"[0#?],+(?![0#?,.])")
 # explicit quantity label or a dimensionless ratio. Keep unknown row units
 # unchanged rather than adding a new unit classification to published facts.
 _QUANTITY_LABEL = re.compile(
-    r"(?:^|[,;()]\s*)(?:ед(?:\.|иниц[ауы]?)?|шт\.?|units?|pcs\.?)"
-    r"\s*\)?\s*$|^\s*(?:units?\s+(?:sold|produced|shipped)|"
-    r"number\s+of\s+units)\b",
+    r"^\s*(?:(?:units?\s+(?:sold|produced|shipped)|number\s+of\s+units|"
+    r"количество|численность)\b|(?:total\s+)?head\s*count(?=\s*(?:$|\(|[,;])))",
     re.IGNORECASE,
 )
 _RATIO_LABEL = re.compile(
@@ -181,8 +182,8 @@ def _resolved_hints(
     use_report_unit = (
         report_unit and label_measure == Measure() and not unit_from_cell and not unit_text
         and not (
-            _QUANTITY_LABEL.search(label) or _RATIO_LABEL.match(label)
-            or _RATIO_SUFFIX.search(label)
+            _label_has_dimension_marker(label) or _QUANTITY_LABEL.match(label)
+            or _RATIO_LABEL.match(label) or _RATIO_SUFFIX.search(label)
         )
     )
     samples = number_formats or []
@@ -209,7 +210,7 @@ def _resolved_hints(
         # dimension can stand in for the other (regardless of size or order).
         return RowHints()
     hinted = _combine_measure(unit_text, label_measure, formats)
-    if use_report_unit:
+    if use_report_unit and not any(map(_format_has_dimension_marker, formats)):
         report = parse_measure(report_unit)
         currencies = {code for fmt in formats for code in _number_format_currencies(fmt)}
         if len(currencies) > 1 and hinted.unit == "money":

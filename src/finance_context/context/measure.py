@@ -87,6 +87,23 @@ _PER_ANNUM_SUFFIX = re.compile(
 )
 
 
+# An explicit displayed dimension is a veto for a monetary banner, not a
+# published unit on its own. Keep this vocabulary shared by captions and
+# numeric formats so a marker does not depend on the language of the label.
+_DIMENSION_MARKER = (
+    r"(?:x|×|х|раз(?:а|ов)?|times|ratio|ед\.?|единиц[ауы]?|шт\.?|штук[аи]?|"
+    r"units?|pieces?|pcs\.?|count|fte|чел\.?|kg|tonnes?|кг|тонн[аыу]?|м[²³])"
+)
+_DIMENSION_UNIT = re.compile(_DIMENSION_MARKER, re.IGNORECASE)
+_DIMENSION_SUFFIX = re.compile(
+    rf"(?:^|[,;]\s*|\(\s*){_DIMENSION_MARKER}\s*\)?\s*$", re.IGNORECASE,
+)
+
+
+def _label_has_dimension_marker(text: str) -> bool:
+    return _DIMENSION_SUFFIX.search(text) is not None
+
+
 @dataclass(frozen=True)
 class Measure:
     unit: str | None = None
@@ -332,6 +349,21 @@ def _number_format_currencies(fmt: str) -> frozenset[str]:
     )
     codes.update(_normalize_iso(match.group("code")) for match in _ISO_BARE.finditer(text))
     return frozenset(codes)
+
+
+@lru_cache(maxsize=1024)
+def _format_has_dimension_marker(section: str) -> bool:
+    """Read visible unit literals, excluding padding, fill and currency tags."""
+    has_marker = any(
+        token[0].startswith(('"', "\\"))
+        and _DIMENSION_UNIT.fullmatch(
+            (token[0][1:-1] if token[0][0] == '"' else token[0][1:]).strip()
+        )
+        for token in _FORMAT_TOKEN.finditer(section)
+    )
+    # Currency plus a dimension literal can express a price per unit. That is
+    # not evidence that the numbers in this section are dimensionless.
+    return has_marker and not _number_format_currencies(section)
 
 
 def _currency_code(text: str) -> str | None:
