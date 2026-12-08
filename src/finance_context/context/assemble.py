@@ -30,6 +30,23 @@ _SERIES_KINDS = {"fact", "flag", "helper"}
 _FORMAT_LITERAL = re.compile(r'"[^"]*"|\[[^\]]*\]|[\\_*].')
 _DISPLAY_SCALE = re.compile(r"[0#?],+(?![0#?,.])")
 
+# A report banner is a default for monetary amounts, not evidence against an
+# explicit quantity label or a dimensionless ratio. Keep unknown row units
+# unchanged rather than adding a new unit classification to published facts.
+_QUANTITY_LABEL = re.compile(
+    r"(?:^|[,;()]\s*)(?:ед(?:\.|иниц[ауы]?)?|шт\.?|units?|pcs\.?)"
+    r"\s*\)?\s*$|^\s*(?:units?\s+(?:sold|produced|shipped)|"
+    r"number\s+of\s+units)\b",
+    re.IGNORECASE,
+)
+_RATIO_LABEL = re.compile(
+    r"^\s*(?:dscr\b|(?:(?:interest|debt\s+service)\s+)?coverage\s+ratio\b|"
+    r"коэффициент\s+покрытия\b|"
+    r"(?:(?:net\s+)?debt|(?:чистый\s+|общий\s+)?долг)\s*(?:/|[- ]to[- ])\s*"
+    r"(?:ebitda|equity|собственн\w+\s+(?:средств\w*|капитал\w*))\b)",
+    re.IGNORECASE,
+)
+
 
 def block_label_col(
     layout_row: LayoutRow, share_label: bool, label_col: int | None
@@ -158,21 +175,31 @@ def _resolved_hints(
     is only that row's unit cell. The label can still name the unit when the
     caption does, and a percent format can replace a money caption.
     """
-    label_measure = _parse_text(layout_row.label or "")
+    label = layout_row.label or ""
+    label_measure = _parse_text(label)
     use_report_unit = (
         report_unit and label_measure == Measure() and not unit_from_cell and not unit_text
+        and not (_QUANTITY_LABEL.search(label) or _RATIO_LABEL.match(label))
     )
     samples = number_formats or []
     # Text-only rows still carry legacy format hints (e.g. a unit marker
     # in a percentage-styled series). Resolve sections only for numeric rows,
     # counting numeric caches without a format as numbers too.
-    if any(value is not None and parse_number(value) is not None for _fmt, value in samples):
+    numeric = any(value is not None and parse_number(value) is not None for _fmt, value in samples)
+    if numeric:
         formats = [
             section for fmt, value in samples if fmt
             for section in _observed_numeric_formats(fmt, value)
         ]
     else:
         formats = [fmt for fmt, _value in samples if fmt]
+    if numeric and any(map(_has_percent_operator, formats)) and any(
+        not _has_percent_operator(fmt) and _number_format_currencies(fmt) for fmt in formats
+    ):
+        # Different active sections describe different dimensions. Observations
+        # currently publish one unit and multiplier for the whole row, so neither
+        # dimension can stand in for the other (regardless of size or order).
+        return RowHints()
     hinted = _combine_measure(unit_text, label_measure, formats)
     if use_report_unit:
         report = parse_measure(report_unit)

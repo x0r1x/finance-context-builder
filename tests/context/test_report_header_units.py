@@ -359,3 +359,66 @@ def test_mixed_currency_report_rows_do_not_inherit_the_banner(tmp_path: Path, st
                 (item["unit"]["kind"], item["unit"]["currency"], item["scale_factor"])
                 for item in observed
             ] == [(kind, currency, factor)] * len(values)
+
+
+@pytest.mark.parametrize("caption", ["тыс. руб.", "RUBm", None])
+def test_report_scale_respects_dimensions_and_mixed_active_sections(
+    tmp_path: Path, caption: str | None,
+) -> None:
+    settings = Settings(data_dir=tmp_path, embedded_worker=False, _env_file=None)
+    dest = tmp_path / "sessions" / "local" / "jobs" / _JOB
+    cases = [
+        ("Продажи товара, ед.", None, ["2", "3", "4"], False),
+        ("Поставки (шт.)", None, ["2", "3", "4"], False),
+        ("Units sold", None, ["2", "3", "4"], False),
+        ("DSCR включая резерв", None, ["2", "3", "4"], False),
+        ("Interest coverage ratio", None, ["2", "3", "4"], False),
+        ("Чистый долг / EBITDA", None, ["2", "3", "4"], False),
+        ("Долг / Собственные средства", None, ["2", "3", "4"], False),
+        ("Доля В", 1, ["2", "2", "-2"], False),
+        ("Доля Б", 1, ["-2", "2", "2"], False),
+        ("Проценты к уплате", None, ["2", "3", "4"], True),
+        ("Резерв на обслуживание долга", None, ["2", "3", "4"], True),
+    ]
+    build_xlsx(
+        dest / "source" / "source.xlsx",
+        cell_xfs=[0, 164],
+        num_formats={164: '0.00" ₽";0.00%'},
+        sheets=[SheetSpec("Данные", [
+            *([_text("E3", caption)] if caption else []),
+            *_ruler(6, "B", "DEF"),
+            _text("C6", "Ед. изм."),
+            *[
+                cell
+                for row, (label, style, values, _) in enumerate(cases, 7)
+                for cell in [
+                    _text(f"B{row}", label),
+                    *[
+                        CellSpec(f"{col}{row}", value, style=style)
+                        for col, value in zip("DEF", values, strict=True)
+                    ],
+                ]
+            ],
+        ])],
+    )
+    Pipeline(settings).run(dest, job_id=_JOB, source_filename="dimensions.xlsx")
+    published = json.loads((dest / "context" / "context.json").read_text())
+    keys = {row["label"]: row["row_key"] for b in published["blocks"] for row in b["rows"]}
+    banner_factor = {"тыс. руб.": 1000, "RUBm": 1_000_000}.get(caption or "")
+    with TestClient(create_app(settings)) as client:
+        for label, _, values, monetary in cases:
+            response = client.get(
+                f"/v1/context-jobs/{_JOB}/observations", params={"row_key": keys[label]},
+            )
+            assert response.status_code == 200, response.text
+            observed = response.json()["observations"]
+            assert [item["value"] for item in observed] == values, label
+            factor = banner_factor if monetary else None
+            for item, value in zip(observed, values, strict=True):
+                assert (
+                    item["unit"]["kind"], item["unit"]["currency"],
+                    item["scale_factor"], item["normalized_value"],
+                ) == (
+                    "money" if factor else None, "RUB" if factor else None,
+                    factor, str(int(value) * factor) if factor else value,
+                ), label
