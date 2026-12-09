@@ -56,7 +56,9 @@ def copy_caches(path: Path, links: Sequence[FormulaLink]) -> tuple[dict, dict[st
     return by_cell, confirmed
 
 
-def _compatible(row: BlockRow, cache: dict, currency: str, scale: str, factor: int) -> bool:
+def _compatible(
+    row: BlockRow, cache: dict, currency: str, scale: str | None, factor: int | None,
+) -> bool:
     hints = row.hints
     if (
         hints.unit not in (None, "money")
@@ -117,10 +119,19 @@ def inherit_copy_unit(
     if len(units) != 1:
         return
     kind, currency, scale, factor = next(iter(units))
-    if (
-        kind != "money" or currency is None or scale is None
-        or factor is None or scale_factor_for(scale) != factor
-    ):
+    if kind != "money" or currency is None:
+        return
+    # Currency without a scale. Keep it and leave the multiplier unset.
+    # The source cell's own format is why the scale is missing, so only the
+    # copy's row is checked. Do not walk on and do not apply a factor.
+    if scale is None and factor is None:
+        if target.scale_factor is not None or target.unit.currency not in (None, currency):
+            return
+        if not _compatible(target_row, target_cache, currency, None, None):
+            return
+        target.unit = ObservationUnit(kind="money", currency=currency)
+        return
+    if scale is None or factor is None or scale_factor_for(scale) != factor:
         return
     if not (
         all(_compatible(row, source_cache, currency, scale, factor) for _, row in viewed)

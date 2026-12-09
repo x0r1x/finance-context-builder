@@ -151,6 +151,8 @@ def _money_context_origin(
 
     Scale is not written back onto the intermediate copy, so a second copy
     has to walk past a context row that has no measurement of its own.
+    A money currency with no scale is that unit: return it and stop, so a
+    later cell cannot supply a multiplier.
     """
     for cell in _proven_sources(start, proven):
         units = {
@@ -163,6 +165,8 @@ def _money_context_origin(
         if not units:
             continue
         kind, currency, scale, factor = next(iter(units))
+        if kind == "money" and currency is not None and scale is None and factor is None:
+            return cell
         if (
             kind == "money"
             and currency is not None

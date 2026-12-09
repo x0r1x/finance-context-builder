@@ -453,6 +453,16 @@ def _stream_one_block(
                 unit_text = own_unit or (
                     None if is_block_unit_caption(layout_row.label) else running_unit
                 )
+                # The named-scale check lives on report_unit. A fact row whose
+                # only caption is the header banner must use that path. A later
+                # section caption and a unit cell stay in unit_text.
+                header_banner = (
+                    layout_row.kind == "fact"
+                    and own_unit is None
+                    and not body_unit
+                    and block_unit is not None
+                    and unit_text == block_unit
+                )
                 formats = _row_number_formats(
                     sheet_name=sheet.name,
                     row_num=layout_row.row,
@@ -470,11 +480,13 @@ def _stream_one_block(
                 )
                 hints = _resolved_hints(
                     layout_row,
-                    unit_text,
+                    None if header_banner else unit_text,
                     unit_from_cell=unit_from_cell,
                     number_formats=formats,
                     report_unit=(
-                        report_unit if not unit_text and layout_row.kind == "fact" else None
+                        block_unit if header_banner
+                        else report_unit if not unit_text and layout_row.kind == "fact"
+                        else None
                     ),
                 )
                 series_unit = hints.unit

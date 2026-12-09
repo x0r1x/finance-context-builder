@@ -232,6 +232,81 @@ def test_corner_caption_reaches_a_copied_ruler(tmp_path: Path) -> None:
     assert (note["unit"], note["hints"]["currency"], note["scale_factor"]) == (None, None, None)
 
 
+def test_corner_banner_conflict_and_unscaled_currency_copy(tmp_path: Path) -> None:
+    """A corner banner yields to a named format scale, and a copy keeps bare currency."""
+    settings = Settings(data_dir=tmp_path, embedded_worker=False, _env_file=None)
+    dest = tmp_path / "sessions" / "local" / "jobs" / _JOB
+    build_xlsx(
+        dest / "source" / "source.xlsx",
+        cell_xfs=[0, 164, 165],
+        num_formats={164: '0.00"млн руб."', 165: '0.00"тыс. руб."'},
+        sheets=[
+            SheetSpec("Отчёт", [
+                _text("B8", "тыс. руб."),
+                *[CellSpec(f"{col}8", str(year)) for year, col in enumerate("DEF", start=2023)],
+                _text("B9", "Долг"),
+                CellSpec("D9", "2", style=1),
+                CellSpec("E9", "3"),
+                CellSpec("F9", "4"),
+                _text("B11", "млн руб."),
+                _text("B12", "Выручка секции"),
+                CellSpec("D12", "2", style=2),
+                CellSpec("E12", "3"),
+                CellSpec("F12", "4"),
+            ]),
+            SheetSpec("Раскрытия", [
+                *_ruler(8, "B", "DEF"),
+                _text("B9", "Прямая"),
+                CellSpec("D9", "2", style=1),
+                CellSpec("E9", "3"),
+                CellSpec("F9", "4"),
+                _text("B10", "Копия"),
+                CellSpec("D10", "2", formula="=D9"),
+                CellSpec("E10", "3"),
+                CellSpec("F10", "4"),
+            ]),
+        ],
+    )
+    Pipeline(settings).run(dest, job_id=_JOB, source_filename="corner-scale.xlsx")
+    published = json.loads((dest / "context" / "context.json").read_text())
+    rows = {
+        (row["sheet"], row["label"]): row
+        for block in published["blocks"]
+        for row in block["rows"]
+    }
+    debt = rows["Отчёт", "Долг"]
+    assert (
+        debt["unit"], debt["hints"]["currency"], debt["hints"]["scale"], debt["scale_factor"],
+    ) == ("money", "RUB", None, None)
+    assert debt["normalized_values"] == ["2", "3", "4"]
+    section = rows["Отчёт", "Выручка секции"]
+    assert (
+        section["unit"], section["hints"]["currency"], section["hints"]["scale"],
+        section["scale_factor"],
+    ) == ("money", "RUB", "m", 1_000_000)
+    assert section["normalized_values"][0] == "2000000"
+    direct = rows["Раскрытия", "Прямая"]
+    copy = rows["Раскрытия", "Копия"]
+    assert (direct["unit"], direct["hints"]["currency"], direct["scale_factor"]) == (
+        "money", "RUB", None,
+    )
+    with TestClient(create_app(settings)) as client:
+        response = client.get(
+            f"/v1/context-jobs/{_JOB}/observations",
+            params={"row_key": [direct["row_key"], copy["row_key"]], "limit": 8},
+        )
+    assert response.status_code == 200, response.text
+    found = {
+        (item["source"]["sheet"], item["source"]["cell"]): item
+        for item in response.json()["observations"]
+    }
+    copied = found["Раскрытия", "D10"]
+    assert (
+        copied["value"], copied["unit"]["kind"], copied["unit"]["currency"],
+        copied["unit"]["scale"], copied["scale_factor"], copied["normalized_value"],
+    ) == ("2", "money", "RUB", None, None, "2")
+
+
 @pytest.mark.parametrize(
     ("copy_formulas", "copies"),
     [
@@ -1016,7 +1091,8 @@ def test_money_copy_inherits_per_physical_cell(
         "D19": ("2", None, None, "2"),
         "E19": ("3", "RUB", 1000, "3000"),
         "F19": ("4", None, None, "4"),
-        "D20": ("2", None, None, "2"),
+        # D13 is RUB with the banner scale unset. The copy keeps that currency.
+        "D20": ("2", "RUB", None, "2"),
         "E20": ("3", "RUB", 1000, "3000"),
         "D21": ("2", "RUB", 1000, "2000"),
         "E21": ("2", "RUB", 1, "2"),
