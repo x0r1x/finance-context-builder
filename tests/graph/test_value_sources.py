@@ -57,6 +57,12 @@ def test_graph_publishes_the_selected_value_source(tmp_path, stream):
             CellSpec('C32', '42', formula="+IF(A1=A2,D32,D26)"),
             CellSpec('D33', '#N/A', type='e', formula="D26"),
             CellSpec('C33', '42', formula="+IF(A1=A2,D33,K92)"),
+            CellSpec('D34', 'Closed', type='str'),
+            CellSpec('C34', '42', formula="IF(A1=A2,D34,K92)"),
+            CellSpec('C35', '42', formula="+IF(A1=A2,D34,K92)"),
+            CellSpec('C36', 'Closed', type='str', formula="IF(A1=A2,D34,K92)"),
+            CellSpec('C37', 'Open', type='str', formula="IF(A1=A2,D34,K92)"),
+            CellSpec('C38', 'Closed', type='str', formula="+IF(A1=A2,D34,K92)"),
         ]),
         SheetSpec(name='Отчёт|итог', cells=[CellSpec('B3', '42'), CellSpec('D7', '42')]),
     ])
@@ -104,6 +110,11 @@ def test_graph_publishes_the_selected_value_source(tmp_path, stream):
         "C31": "Раскрытия!K92",
         "C32": "Раскрытия!D32",
         "C33": None,
+        "C34": None,
+        "C35": None,
+        "C36": "Раскрытия!D34",
+        "C37": None,
+        "C38": "Раскрытия!D34",
     }
     assert {
         addr: links.get(f"Раскрытия!{addr}", {}).get("value_source_cell") for addr in expected

@@ -209,11 +209,18 @@ def _observations(
     if not (row_key or (q and q.strip())):
         raise ApiError(400, "selector_required")
     dest = context_path.parent
+    ctx = _ctx(request)
+    book = ctx.store.shared_dir(job_id)
+    cells = next(
+        (path for root in (book, dest.parent) if (path := root / "ir" / "cells.parquet").is_file()),
+        None,
+    )
     etag = strong_etag(
         _schema_id(ObservationDocument),
         _content_sha256(dest),
         context_path,
         graph_path,
+        *([cells] if cells is not None else []),
     )
     cached = _not_modified_or_none(request, etag)
     if cached is not None:
@@ -229,8 +236,7 @@ def _observations(
         for item in raw_links
         if isinstance(raw_links, list) and isinstance(item, dict)
     ]
-    ctx = _ctx(request)
-    lookup = _precedents(dest, ctx.store.shared_dir(job_id), ctx.settings.trace_range_members)
+    lookup = _precedents(dest, book, ctx.settings.trace_range_members)
     doc = build_observations(
         context,
         links,
@@ -240,6 +246,7 @@ def _observations(
         precedent_depth=precedent_depth,
         limit=limit,
         precedents=lookup if precedent_depth else None,
+        cell_cache=cells,
     )
     return cached_json(doc.model_dump(mode="json", by_alias=True), etag)
 

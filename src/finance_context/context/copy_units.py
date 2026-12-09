@@ -1,0 +1,136 @@
+"""Evidence for one observation that copies a monetary cell."""
+
+from collections.abc import Sequence
+from pathlib import Path
+
+from finance_context.context.assemble import _display_scales, _non_monetary_row_label
+from finance_context.context.measure import (
+    _format_has_dimension_marker,
+    _has_percent_operator,
+    _number_format_currencies,
+    _observed_numeric_formats,
+    format_named_scales,
+    is_physical_unit_caption,
+    parse_measure,
+)
+from finance_context.context.series import normalize_value, scale_factor_for
+from finance_context.graph.models import FormulaLink
+from finance_context.graph.value_sources import matching_numeric_caches, value_sources
+from finance_context.layout.units import annotated_unit_caption
+from finance_context.models.context import BlockRow
+from finance_context.models.observation import Observation, ObservationUnit
+from finance_context.store.fs import read_parquet_dicts
+
+
+def copy_caches(path: Path, links: Sequence[FormulaLink]) -> tuple[dict, dict[str, str]]:
+    """Fetch only required cache/format rows, then verify even older graph claims."""
+    wanted: dict[str, set[str]] = {}
+    for link in links:
+        for ref in (link.cell, *link.refs):
+            sheet, sep, addr = ref.rpartition("!")
+            if sep:
+                wanted.setdefault(sheet, set()).add(addr)
+    if not wanted:
+        return {}, {}
+    where = " OR ".join("(sheet = ? AND addr = ANY(?))" for _ in wanted)
+    params = [item for sheet, addrs in wanted.items() for item in (sheet, sorted(addrs))]
+    rows = read_parquet_dicts(
+        path,
+        ["sheet", "addr", "cached_value", "number_format", "formula_raw"],
+        where=where,
+        params=params,
+    )
+    by_cell = {f"{row['sheet']}!{row['addr']}": row for row in rows}
+    confirmed = value_sources(
+        path.parent.parent,
+        (
+            (link.cell, link.formula, link.refs)
+            for link in links
+            if (
+                link.formula is not None
+                and by_cell.get(link.cell, {}).get("formula_raw") == link.formula
+            )
+        ),
+        cells=rows,
+    )
+    return by_cell, confirmed
+
+
+def _compatible(row: BlockRow, cache: dict, currency: str, scale: str, factor: int) -> bool:
+    hints = row.hints
+    if (
+        hints.unit not in (None, "money")
+        or hints.currency not in (None, currency)
+        or row.scale_factor not in (None, factor)
+        or _non_monetary_row_label(row.label)
+    ):
+        return False
+    for cell in row.cells:
+        if cell.role != "unit" or not cell.cached_value:
+            continue
+        measure = parse_measure(cell.cached_value)
+        if (
+            is_physical_unit_caption(annotated_unit_caption(cell.cached_value) or cell.cached_value)
+            or measure.unit not in (None, "money")
+            or measure.currency not in (None, currency)
+            or scale_factor_for(measure.scale) not in (None, factor)
+        ):
+            return False
+    number_format = cache.get("number_format") or "General"
+    for fmt in _observed_numeric_formats(number_format, cache["cached_value"]):
+        codes = _number_format_currencies(fmt)
+        scales = format_named_scales(fmt, currency)
+        if (
+            (codes and codes != {currency})
+            or (scales and scales != {scale})
+            or _has_percent_operator(fmt)
+            or _format_has_dimension_marker(fmt) or _display_scales(fmt)
+        ):
+            return False
+    return True
+
+
+def inherit_copy_unit(
+    target: Observation,
+    target_row: BlockRow,
+    target_cache: dict,
+    sources: Sequence[tuple[Observation, BlockRow]],
+    source_cache: dict,
+) -> None:
+    """Apply one checked source measurement, leaving the raw observation intact."""
+    raw = target_cache.get("cached_value")
+    original = source_cache.get("cached_value")
+    if not (
+        raw and original and matching_numeric_caches(raw, original)
+        and target.value and matching_numeric_caches(raw, target.value)
+    ):
+        return
+    # Multiple layout views of one physical cell must agree. Never choose the
+    # first match when one view is unscaled or identifies a different unit.
+    viewed = [(source, row) for source, row in sources if source.value is not None]
+    if any(not matching_numeric_caches(source.value or "", original) for source, _ in viewed):
+        return
+    units = {
+        (source.unit.kind, source.unit.currency, source.unit.scale, source.scale_factor)
+        for source, _ in viewed
+    }
+    if len(units) != 1:
+        return
+    kind, currency, scale, factor = next(iter(units))
+    if (
+        kind != "money" or currency is None or scale is None
+        or factor is None or scale_factor_for(scale) != factor
+    ):
+        return
+    if not (
+        all(_compatible(row, source_cache, currency, scale, factor) for _, row in viewed)
+        and _compatible(target_row, target_cache, currency, scale, factor)
+    ):
+        return
+    if target.scale_factor is not None and target.unit.currency is not None:
+        return  # Its own confirmed measurement already wins.
+    normalized = normalize_value(raw, factor)
+    if normalized is not None:
+        target.unit = ObservationUnit(kind="money", currency=currency, scale=scale)
+        target.scale_factor = factor
+        target.normalized_value = normalized

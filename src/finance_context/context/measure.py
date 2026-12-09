@@ -261,6 +261,7 @@ def currency_code_from_text(text: str | None) -> str | None:
 
 
 # Section separators, @ and % count only outside literals, tags and padding.
+_FORMAT_PLACEHOLDERS = re.compile(r"[#0?.,]+")
 _FORMAT_TOKEN = re.compile(r'"[^"]*"|\[[^\]]*\]|[\\_*].|[;@%]')
 _CONDITION = re.compile(
     r"\[(<=|>=|<>|<|>|=)\s*([+-]?(?:[0-9]+(?:\.[0-9]*)?|\.[0-9]+)"
@@ -427,29 +428,68 @@ def _iso_scale(text: str) -> str | None:
     return None
 
 
-def _scale_from(text: str, currency: str | None) -> str | None:
+def _named_scales(
+    text: str, currency: str | None, *, is_amount_format: bool = False,
+) -> tuple[str, ...]:
     blob = text.casefold().strip()
-    # The row *is* the multiplier (`Thousand` = 1000), not an amount in thousands.
-    if _MULTIPLIER_WORD.fullmatch(blob):
-        return None
-    if re.search(r"\bbn\b|\bbillion", blob) or "bn£" in blob or "£bn" in blob:
-        return "bn"
-    if _RU_BILLIONS.search(blob):
-        return "bn"
-    if re.search(r"\bmillion", blob) or re.search(r"m[£$€₽]|[£$€₽]m\b", blob):
-        return "m"
-    if _RU_MILLIONS.search(blob):
-        return "m"
-    # `currency` is the code `_parse_text` already read from this same string.
-    if currency and _MILLIONS.search(text):
-        return "m"
-    if re.search(r"\bthousands?\b", blob) or re.search(r"(^|[^a-z])k[£$€₽]|[£$€₽]k\b", blob):
-        return "k"
-    if currency and _THOUSANDS.search(text):
-        return "k"
-    if _RU_THOUSANDS.search(blob):
-        return "k"
-    return _iso_scale(text)
+    # The row *is* the multiplier (`Thousand` = 1000), not a scaled amount.
+    if not is_amount_format and _MULTIPLIER_WORD.fullmatch(blob):
+        return ()
+    scales = []
+    if (
+        re.search(r"\bbn\b|\bbillion", blob) or "bn£" in blob or "£bn" in blob
+        or _RU_BILLIONS.search(blob)
+    ):
+        scales.append("bn")
+    if (
+        re.search(r"\bmillion", blob) or re.search(r"m[£$€₽]|[£$€₽]m\b", blob)
+        or _RU_MILLIONS.search(blob) or (currency and _MILLIONS.search(text))
+    ):
+        scales.append("m")
+    if (
+        re.search(r"\bthousands?\b|(^|[^a-z])k[£$€₽]|[£$€₽]k\b", blob)
+        or _RU_THOUSANDS.search(blob) or (currency and _THOUSANDS.search(text))
+    ):
+        scales.append("k")
+    if (iso_scale := _iso_scale(text)) and iso_scale not in scales:
+        scales.append(iso_scale)
+    return tuple(scales)
+
+
+def _scale_from(text: str, currency: str | None) -> str | None:
+    return next(iter(_named_scales(text, currency)), None)
+
+
+@lru_cache(maxsize=1024)
+def format_named_scales(section: str, currency: str) -> frozenset[str]:
+    """Denominations explicitly displayed in one active monetary format section.
+
+    A visible "млн руб." can contradict a report banner. Bare currency symbols
+    say nothing about the scale, and a padding/fill token or condition is not
+    displayed denomination evidence. An explicit nominal such as "млн"
+    need not repeat the independently confirmed monetary currency.
+    """
+
+    def visible(match: re.Match[str]) -> str:
+        token = match[0]
+        if tag := _FORMAT_CURRENCY_TAG.fullmatch(token):
+            return tag[1]
+        if token.startswith(("[", "_", "*")):
+            return " "
+        if token.startswith('"'):
+            return token[1:-1]
+        if token.startswith("\\"):
+            return token[1:]
+        return token
+
+    parts = []
+    start = 0
+    for token in _FORMAT_TOKEN.finditer(section):
+        parts.extend((_FORMAT_PLACEHOLDERS.sub(" ", section[start:token.start()]), visible(token)))
+        start = token.end()
+    parts.append(_FORMAT_PLACEHOLDERS.sub(" ", section[start:]))
+    text = "".join(parts)
+    return frozenset(_named_scales(text, currency, is_amount_format=True))
 
 
 def _unit_from(text: str, currency: str | None) -> str | None:

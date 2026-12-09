@@ -212,6 +212,20 @@ def _relations_for_block(relations: list[RowRelation], block_id: str) -> list[di
     return out
 
 
+def _non_monetary_row_label(label: str) -> bool:
+    maturity = _MATURITY_LABEL.match(label)
+    return bool(
+        _label_has_dimension_marker(label) or _QUANTITY_LABEL.match(label)
+        or (maturity and not _MATURITY_BUCKET.fullmatch(label[maturity.end():]))
+        or _RATIO_LABEL.match(label) or _RATIO_SUFFIX.search(label)
+        or _PROFITABILITY_LABEL.fullmatch(label)
+    )
+
+
+def _display_scales(fmt: str) -> bool:
+    return bool(_DISPLAY_SCALE.search(_FORMAT_LITERAL.sub("", fmt)))
+
+
 def _resolved_hints(
     layout_row: LayoutRow,
     unit_text: str | None = None,
@@ -244,12 +258,7 @@ def _resolved_hints(
         label_measure = Measure()
     use_report_unit = (
         report_unit and label_measure == Measure() and not unit_from_cell and not unit_text
-        and not (
-            _label_has_dimension_marker(label) or _QUANTITY_LABEL.match(label)
-            or (maturity and not maturity_bucket) or _RATIO_LABEL.match(label)
-            or _RATIO_SUFFIX.search(label)
-            or _PROFITABILITY_LABEL.fullmatch(label)
-        )
+        and not _non_monetary_row_label(label)
     )
     samples = number_formats or []
     # Text-only rows still carry legacy format hints (e.g. a unit marker
@@ -294,8 +303,7 @@ def _resolved_hints(
             # Excel display-only thousands may explain the banner without
             # changing the stored numbers. Do not apply the scale twice.
             and not any(
-                _DISPLAY_SCALE.search(_FORMAT_LITERAL.sub("", fmt))
-                for fmt in formats
+                _display_scales(fmt) for fmt in formats
             )
         ):
             hinted = report

@@ -55,17 +55,24 @@ def _is_error_cache(value: str) -> bool:
 _NUMERIC_CACHE = re.compile(r"[+-]?(?:[0-9]+(?:\.[0-9]*)?|\.[0-9]+)(?:[Ee][+-]?[0-9]+)?")
 
 
+def matching_numeric_caches(left: str, right: str) -> bool:
+    """Equal finite decimal caches, without display conversion or tolerance."""
+    if not (_NUMERIC_CACHE.fullmatch(left) and _NUMERIC_CACHE.fullmatch(right)):
+        return False
+    try:
+        return Decimal(left) == Decimal(right)
+    except InvalidOperation:
+        return False
+
+
 def _cache_conflicts(result: str, source: str) -> bool:
     if _is_error_cache(source):
         return True
-    # A chosen source must not contradict the saved result. Compare only
-    # numeric-looking caches, exactly and without coercing other Excel values.
-    if _NUMERIC_CACHE.fullmatch(result) and _NUMERIC_CACHE.fullmatch(source):
-        try:
-            return Decimal(result) != Decimal(source)
-        except InvalidOperation:
-            return True
-    return False
+    # A missing cache is not contrary evidence for the graph. But two
+    # populated caches must agree, including across the text/number boundary.
+    return bool(
+        result and source and result != source and not matching_numeric_caches(result, source)
+    )
 
 
 _SIMPLE_TEXT = (re.compile(r"[A-Za-z]+"), re.compile(r"[А-Яа-яЁё]+"))

@@ -5,6 +5,8 @@ from __future__ import annotations
 import json
 from pathlib import Path
 
+import pyarrow as pa
+import pyarrow.parquet as pq
 import pytest
 from fastapi.testclient import TestClient
 from tests.helpers.xlsx import CellSpec, SheetSpec, build_xlsx
@@ -803,3 +805,183 @@ def test_report_money_does_not_override_general_format_noncurrency_dimensions(
                 ) == expected[label], label
                 factor = expected[label][2] or 1
                 assert item["normalized_value"] == str(int(item["value"]) * factor), label
+
+
+@pytest.mark.parametrize("stream", [False, True])
+def test_money_copy_inherits_per_physical_cell(tmp_path: Path, stream: bool) -> None:
+    settings = Settings(
+        data_dir=tmp_path, embedded_worker=False, graph_stream=stream, json_stream=stream,
+        _env_file=None,
+    )
+    dest = tmp_path / "sessions" / "local" / "jobs" / _JOB
+    build_xlsx(
+        dest / "source" / "source.xlsx",
+        cell_xfs=[0, 9, 164, 165, 166, 167, 168, 169, 170, 171, 172, 173],
+        num_formats={
+            164: '0.00 $', 165: '0.00 "м²"',
+            166: '0.00"млн руб."', 167: '0.00 "RUB million"',
+            168: '0.00 "RUB\'000"',
+            169: '0.00 "тыс. руб.";0.00 "млн руб."',
+            170: '0.00 "RUB million / RUB thousand"',
+            171: '0.00"млн"',
+            172: '0.00 "thousand"',
+            173: '0.00 "million"',
+        },
+        sheets=[
+            SheetSpec("Отчёт", [
+                _text("E3", "тыс. руб."),
+                *_ruler(8, "B", "DEF"),
+                _text("C8", "Ед. изм."),
+                *_amount(9, "B", "DEF", "Долг"),
+                _text("B10", "Другой долг"),
+                _text("C10", "руб."),
+                *[CellSpec(f"{col}10", "2") for col in "DEF"],
+                _text("B11", "Источник текста"),
+                _text("D11", "Closed"),
+                _text("B12", "Отчёт с форматом другого масштаба"),
+                CellSpec("D12", "2", style=5),
+                CellSpec("E12", "3"),
+                CellSpec("F12", "4"),
+                _text("B13", "Номинал источника без валюты"),
+                CellSpec("D13", "2", style=9),
+                CellSpec("E13", "3"),
+                CellSpec("F13", "4"),
+            ]),
+            SheetSpec("Раскрытия", [
+                *_ruler(8, "B", "DEF"),
+                _text("C8", "Ед. изм."),
+                _text("B9", "Заём"),
+                CellSpec("D9", "2", formula="'Отчёт'!D9"),
+                CellSpec("E9", "2", formula="'Отчёт'!E10"),
+                CellSpec("F9", "5", formula="'Отчёт'!F9"),
+                _text("B10", "Валюта раскрытия"),
+                CellSpec("D10", "2", formula="'Отчёт'!D9", style=2),
+                CellSpec("E10", "3", formula="'Отчёт'!E9"),
+                CellSpec("F10", "4"),
+                _text("B11", "Ставка"),
+                CellSpec("D11", "2", formula="'Отчёт'!D9", style=1),
+                CellSpec("E11", "3", formula="'Отчёт'!E9"),
+                CellSpec("F11", "4", style=2),
+                _text("B12", "Единица раскрытия"),
+                _text("C12", "млн руб."),
+                CellSpec("D12", "2", formula="'Отчёт'!D9"),
+                CellSpec("E12", "3"),
+                CellSpec("F12", "4"),
+                _text("B13", "Площадь раскрытия"),
+                _text("C13", "м²"),
+                CellSpec("D13", "2", formula="'Отчёт'!D9", style=3),
+                CellSpec("E13", "3"),
+                CellSpec("F13", "4"),
+                _text("B14", "Параметр хранилища"),
+                _text("B15", "Статус"),
+                _text("D14", "Closed"),
+                _text("D15", "Closed"),
+                _text("B16", "Условная копия"),
+                CellSpec("D16", "2", formula="IF(D14=D15,'Отчёт'!D9,'Отчёт'!D10)"),
+                CellSpec("E16", "3", formula="+IF(D14=D15,'Отчёт'!D11,'Отчёт'!E9)"),
+                CellSpec("F16", "4", formula="'Отчёт'!F9+0"),
+                _text("B17", "Номинал из активного формата"),
+                CellSpec("D17", "2", formula="'Отчёт'!D9", style=4),
+                CellSpec("E17", "3", formula="'Отчёт'!E9", style=6),
+                CellSpec("F17", "4", formula="'Отчёт'!F9", style=7),
+                _text("B18", "Номинал в источнике"),
+                CellSpec("D18", "2", formula="'Отчёт'!D12"),
+                CellSpec("E18", "3", formula="'Отчёт'!E9", style=8),
+                CellSpec("F18", "4", formula="'Отчёт'!F9", style=5),
+                _text("B19", "Номинал копии без валюты"),
+                CellSpec("D19", "2", formula="'Отчёт'!D9", style=9),
+                CellSpec("E19", "3", formula="'Отчёт'!E9", style=10),
+                CellSpec("F19", "4", formula="'Отчёт'!F9", style=11),
+                _text("B20", "Копия источника без валюты"),
+                CellSpec("D20", "2", formula="'Отчёт'!D13"),
+                CellSpec("E20", "3", formula="'Отчёт'!E9"),
+                CellSpec("F20", "4", formula="'Отчёт'!F9"),
+            ]),
+        ],
+    )
+    Pipeline(settings).run(dest, job_id=_JOB, source_filename="synthetic.xlsx")
+    context = json.loads((dest / "context" / "context.json").read_text())
+    rows = [
+        r["row_key"] for block in context["blocks"] for r in block["rows"]
+        if r["sheet"] == "Раскрытия" and r["row"] in {9, 10, 11, 12, 13, 16, 17, 18, 19, 20}
+    ]
+    assert len(rows) == 10
+    uri = f"/v1/context-jobs/{_JOB}/observations"
+    params = {"row_key": rows, "limit": 48}
+    with TestClient(create_app(settings)) as client:
+        response = client.get(uri, params=params)
+        head = client.head(uri, params=params)
+        cached = client.get(
+            uri, params=params, headers={"If-None-Match": head.headers["etag"]}
+        )
+        source = client.get(uri, params={"q": "Отчёт с форматом другого масштаба"})
+    assert source.status_code == 200, source.text
+    original = next(
+        item for item in source.json()["observations"] if item["source"]["cell"] == "D12"
+    )
+    assert original["scale_factor"] == 1000  # Existing row hint conflicts with the cell format.
+    assert response.status_code == 200, response.text
+    assert head.headers["etag"] == response.headers["etag"]
+    assert cached.status_code == 304
+    values = {item["source"]["cell"]: item for item in response.json()["observations"]}
+    expected = {
+        "D9": ("2", "RUB", 1000, "2000"),
+        "E9": ("2", "RUB", 1, "2"),
+        "F9": ("5", None, None, "5"),
+        "D10": ("2", "USD", None, "2"),
+        "E10": ("3", "USD", None, "3"),
+        "D11": ("2", None, None, "2"),
+        "E11": ("3", "RUB", 1000, "3000"),
+        "D12": ("2", "RUB", 1000000, "2000000"),
+        "D13": ("2", None, None, "2"),
+        "D16": ("2", "RUB", 1000, "2000"),
+        "E16": ("3", None, None, "3"),
+        "F16": ("4", None, None, "4"),
+        "D17": ("2", "RUB", None, "2"),
+        "E17": ("3", "RUB", 1000, "3000"),
+        "F17": ("4", "RUB", 1000, "4000"),
+        "D18": ("2", "RUB", None, "2"),
+        "E18": ("3", "RUB", None, "3"),
+        "F18": ("4", "RUB", None, "4"),
+        "D19": ("2", None, None, "2"),
+        "E19": ("3", "RUB", 1000, "3000"),
+        "F19": ("4", None, None, "4"),
+        "D20": ("2", None, None, "2"),
+        "E20": ("3", "RUB", 1000, "3000"),
+    }
+    assert {
+        addr: (
+            values[addr]["value"], values[addr]["unit"]["currency"],
+            values[addr]["scale_factor"], values[addr]["normalized_value"],
+        )
+        for addr in expected
+    } == expected
+    graph = json.loads((dest / "graph/graph.json").read_text())
+    links = {item["cell"]: item for item in graph["links"]}
+    assert links["Раскрытия!D9"]["value_source_cell"] == "Отчёт!D9"
+    assert links["Раскрытия!D16"]["value_source_cell"] == "Отчёт!D9"
+    assert "value_source_cell" not in links["Раскрытия!E16"]
+
+    # A changed IR cache invalidates the old HTTP representation, even at
+    # precedent_depth=0 and without changing the graph or context stamp.
+    cells = dest / "ir/cells.parquet"
+    original = pq.read_table(cells)
+    changed = original.to_pylist()
+    for cell in changed:
+        if (cell["sheet"], cell["addr"]) == ("Отчёт", "D9"):
+            cell["cached_value"] = "8"
+        elif (cell["sheet"], cell["addr"]) == ("Раскрытия", "E9"):
+            cell["formula_raw"] = "'Отчёт'!D10"
+    pq.write_table(pa.Table.from_pylist(changed, schema=original.schema), cells)
+    with TestClient(create_app(settings)) as client:
+        after = client.get(
+            uri, params=params, headers={"If-None-Match": response.headers["etag"]}
+        )
+        after_head = client.head(uri, params=params)
+    assert after.status_code == 200
+    assert after.headers["etag"] == after_head.headers["etag"] != response.headers["etag"]
+    copies = {item["source"]["cell"]: item for item in after.json()["observations"]}
+    assert copies["D9"]["normalized_value"] == "2"
+    assert copies["D9"]["scale_factor"] is None
+    assert copies["D9"]["unit"]["currency"] is None
+    assert copies["E9"]["scale_factor"] is None  # Old graph still points to E10.
