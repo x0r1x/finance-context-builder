@@ -98,10 +98,11 @@ _PROFITABILITY_LABEL = re.compile(
     r")(?:\s*\([^)]*\))?\s*",
     re.IGNORECASE,
 )
-# Day counts and basic EPS are not a money stock. "Прибыль на акцию" without
-# the basic/diluted qualifier stays monetary: the existing banner tests lock it.
+# Day counts and basic EPS are not a money stock. A trailing day word counts
+# only after a comma, so "Выручка за 30 дней" stays monetary. "Прибыль на акцию"
+# without the basic/diluted qualifier stays monetary: the banner tests lock it.
 _DAY_COUNT_LABEL = re.compile(
-    r"^\s*(?:дни\b|.*(?:,\s*)?дн(?:ей|я|\.)\s*$)",
+    r"^\s*(?:дни\b|.*,\s*дн(?:ей|я|\.)\s*$)",
     re.IGNORECASE,
 )
 _PER_SHARE_LABEL = re.compile(
