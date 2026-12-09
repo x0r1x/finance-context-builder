@@ -12,6 +12,12 @@ def _ref(node: dict, sheet: str) -> str | None:
     return f"{node.get('sheet') or sheet}!{format_addr(node['col'], node['row'])}"
 
 
+def _copy_ref(node: dict, sheet: str) -> str | None:
+    if node["op"] == "unary" and node["kind"] == "+":
+        node = node["expr"]
+    return _ref(node, sheet)
+
+
 def _cached_text(rows: Iterable[dict], wanted: set[str]) -> dict[str, str]:
     # IR stores the cache as text and does not distinguish numbers from text
     # that looks numeric. Restrict equality to unambiguous alphabetic labels.
@@ -28,7 +34,7 @@ def _cached_text(rows: Iterable[dict], wanted: set[str]) -> dict[str, str]:
     return found
 
 
-_SIMPLE_TEXT = (re.compile(r"[A-Za-z]+"), re.compile(r"[А-Яа-я]+"))
+_SIMPLE_TEXT = (re.compile(r"[A-Za-z]+"), re.compile(r"[А-Яа-яЁё]+"))
 
 
 def _condition_equals(left: str, right: str) -> bool | None:
@@ -65,7 +71,7 @@ def value_sources(
         ast = engine.parse(formula, sheet=sheet, addr=addr).ast
         if ast is None:
             continue
-        if (target := _ref(ast, sheet)) in refs and target != cell:
+        if (target := _copy_ref(ast, sheet)) in refs and target != cell:
             direct[cell] = target
             continue
         if ast['op'] != 'func' or ast['name'].upper() != 'IF' or len(ast['args']) != 3:
@@ -77,8 +83,11 @@ def value_sources(
         right = _ref(condition['right'], sheet)
         if left is None or right is None:
             continue
-        targets = (_ref(yes, sheet), _ref(no, sheet))
+        targets = (_copy_ref(yes, sheet), _copy_ref(no, sheet))
         choices = tuple(target if target in refs and target != cell else None for target in targets)
+        if choices[0] is not None and choices[0] == choices[1]:
+            direct[cell] = choices[0]
+            continue
         if any(choices):
             conditional[cell] = (left, right, choices)
             wanted.update((left, right))
@@ -87,11 +96,6 @@ def value_sources(
     cached = _cached_text(cells if cells is not None else _cache_rows(book), wanted)
     for cell, (left, right, (yes, no)) in conditional.items():
         if left not in cached or right not in cached:
-            continue
-        # With two known text operands the comparison can choose either branch,
-        # but its collation does not matter when both branches copy the same cell.
-        if yes is not None and yes == no:
-            direct[cell] = yes
             continue
         equal = _condition_equals(cached[left], cached[right])
         if equal is None:

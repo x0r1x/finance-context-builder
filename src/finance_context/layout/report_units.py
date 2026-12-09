@@ -160,7 +160,7 @@ def _copies_ruler(axis: TimeAxis, other: TimeAxis, by_row: dict[int, list[dict]]
     for col in local:
         cell = _cell_at(row, col)
         raw = str((cell or {}).get("formula_raw") or "")
-        ref = raw.strip().removeprefix("=").strip().replace("$", "").upper()
-        if ref != f"{index_to_col(col)}{other.header_row}":
+        ref = raw.strip().removeprefix("=").strip().removeprefix("+").strip()
+        if not re.fullmatch(rf"\$?{index_to_col(col)}\$?{other.header_row}", ref, re.I):
             return False
     return True

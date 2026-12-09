@@ -39,7 +39,7 @@ def _amount(
     ]
 
 
-def _workbook(path: Path) -> Path:
+def _workbook(path: Path, copy_formulas: tuple[str | None, ...] = ("D8", "E8", "F8")) -> Path:
     return build_xlsx(
         path,
         cell_xfs=[0, 9, 164, 165, 166, 167, 168, 169, 170],
@@ -70,7 +70,13 @@ def _workbook(path: Path) -> Path:
                 *_amount(14, "B", "DEF", "Резерв"),
                 _text("C14", "%"),
                 *_amount(15, "B", "DEF", "Масштаб только в формате", style=2),
-                *_ruler(18, "B", "DEF", from_row=8),
+                _text("B18", "Показатель"),
+                *[
+                    CellSpec(f"{col}18", str(year), formula=formula)
+                    for col, year, formula in zip(
+                        "DEF", range(2023, 2026), copy_formulas, strict=True
+                    )
+                ],
                 *_amount(19, "B", "DEF", "Обязательства"),
                 *_amount(20, "B", "DEF", "Другой заём"),
                 _text("E23", "млн руб."),
@@ -168,12 +174,24 @@ def _workbook(path: Path) -> Path:
     )
 
 
-def test_report_header_money_scope_is_published_by_pipeline(tmp_path: Path) -> None:
+@pytest.mark.parametrize(
+    ("copy_formulas", "copies"),
+    [
+        (("D8", "E8", "F8"), True),
+        (("+D8", "+$E$8", "+F8"), True),
+        ((None, None, None), False),
+        (("+D7", "+E8", "+F8"), False),
+        (("+E8", "+E8", "+F8"), False),
+    ],
+)
+def test_report_header_money_scope_is_published_by_pipeline(
+    tmp_path: Path, copy_formulas: tuple[str | None, ...], copies: bool,
+) -> None:
     data = tmp_path / "data"
     settings = Settings(data_dir=data, embedded_worker=False, _env_file=None)
     dest = data / "sessions" / "local" / "jobs" / _JOB
     source = dest / "source" / "source.xlsx"
-    _workbook(source)
+    _workbook(source, copy_formulas)
     Pipeline(settings).run(dest, job_id=_JOB, source_filename="synthetic.xlsx")
     published = json.loads((dest / "context" / "context.json").read_text())
     rows = {
@@ -187,7 +205,8 @@ def test_report_header_money_scope_is_published_by_pipeline(tmp_path: Path) -> N
         ("Second loan", "money", "RUB", 1000000, "2000000"),
         ("English loan", "money", "RUB", 1000, "2000"),
         ("Миллионы", "money", "RUB", 1000000, "2000000"),
-        ("Обязательства", "money", "RUB", 1000, "2000"),
+        ("Обязательства", "money", "RUB", 1000, "2000") if copies
+        else ("Обязательства", None, None, None, "2"),
         ("Раскрытие с единицей", "money", "RUB", 1000000, "2000000"),
         ("Прямые расходы, руб.", "money", "RUB", 1, "2"),
         ("Сумма", None, None, None, "2"),
@@ -687,16 +706,20 @@ def test_report_money_does_not_override_general_format_noncurrency_dimensions(
         "Площадь торговых помещений, м2", "Площадь, кв. м", "Площадь, м^2",
         "Retail area (m²)", "Retail area, sq. m", "Retail area, sqm",
         "Объём продаж, куб. м", "Продажи, м3", "Volume (m³)", "Storage, cu. m",
+        "Срок погашения", "Срок погашения кредита",
+        "Time to maturity", "Time to maturity of the notes",
     ]
     money = [
         "Сумма маржи по контрактам", "Gross margin amount", "EBITDA margin contribution",
         "Затраты на 1 м2", "Стоимость площади", "Выручка", "Borrowing balance",
+        "Сумма к погашению", "Amount due at maturity",
     ]
     cases = [
         *[(label, None, 0) for label in dimensionless],
         *[(label, None, 0) for label in money],
         ("Gross margin, USD bn", None, 0),
         ("Operating margin, standalone", "тыс. руб.", 0),
+        ("Срок погашения займа", "тыс. руб.", 0),
         ("Рентабельность продаж, %", None, 0),
         ("Другой показатель", None, 1),
         ("Отгрузка", None, 2),
@@ -715,7 +738,8 @@ def test_report_money_does_not_override_general_format_noncurrency_dimensions(
                 for cell in [
                     _text(f"B{row}", label),
                     *([_text(f"C{row}", own_unit)] if own_unit else []),
-                    *[CellSpec(f"{c}{row}", "0.2", style=style) for c in "DEF"],
+                    *[CellSpec(f"{c}{row}", value, style=style)
+                      for c, value in zip("DEF", ("3", "5", "7"), strict=True)],
                 ]
             ],
         ])],
@@ -730,6 +754,7 @@ def test_report_money_does_not_override_general_format_noncurrency_dimensions(
         **{label: ("money", currency, factor) for label in money},
         "Gross margin, USD bn": ("money", "USD", 1_000_000_000),
         "Operating margin, standalone": ("money", "RUB", 1000),
+        "Срок погашения займа": ("money", "RUB", 1000),
         "Рентабельность продаж, %": ("rate", None, None),
         "Другой показатель": (None, None, None),
         "Отгрузка": (None, None, None),
@@ -741,11 +766,10 @@ def test_report_money_does_not_override_general_format_noncurrency_dimensions(
             )
             assert response.status_code == 200, response.text
             observations = response.json()["observations"]
-            assert [item["value"] for item in observations] == ["0.2"] * 3
+            assert [item["value"] for item in observations] == ["3", "5", "7"]
             for item in observations:
                 assert (
                     item["unit"]["kind"], item["unit"]["currency"], item["scale_factor"],
                 ) == expected[label], label
-                assert item["normalized_value"] == {
-                    None: "0.2", 1000: "200", 1_000_000: "200000", 1_000_000_000: "200000000",
-                }[expected[label][2]], label
+                factor = expected[label][2] or 1
+                assert item["normalized_value"] == str(int(item["value"]) * factor), label

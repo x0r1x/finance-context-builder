@@ -20,6 +20,8 @@ The input is a workbook whose formulas are already calculated. `.xlsb` and encry
 
 A job writes two trees. `raw/`, formula IR (`ir/cells.parquet`, `ir/edges.parquet`, `ir/cell_edges.parquet`, `ir/compile.json`), and `layout/layout.json` live in `shared/books/{job_id}/` and are the same for every session. `context/`, `graph/` (`graph.json`, `graph.md`, `edges.parquet`, `index.parquet`), and `meta/meta.json` live in `sessions/{session}/jobs/{job_id}/`. `job_id` is the SHA-256 of the string `context:` plus the workbook `content_sha256`, so the directory name is not the file hash.
 
+A formula link can include an optional `value_source_cell` address when its expression and any necessary cached operands prove which single cell it copies. The address appears in `graph.json` and in the Value source cell column of `graph.md`.
+
 | Artifact | Contents |
 | --- | --- |
 | `raw/` | Cells, formulas, cache, formats, `cell_presence.parquet` (`populated` / `styled_blank`) |

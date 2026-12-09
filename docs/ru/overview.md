@@ -20,6 +20,8 @@
 
 На выход джоба. `raw/`, formula IR (`ir/cells.parquet`, `ir/edges.parquet`, `ir/cell_edges.parquet`, `ir/compile.json`) и `layout/layout.json` лежат в `shared/books/{job_id}/` и одинаковы для любой сессии. `context/`, `graph/` (`graph.json`, `graph.md`, `edges.parquet`, `index.parquet`) и `meta/meta.json` лежат в `sessions/{session}/jobs/{job_id}/`. `job_id` — это SHA-256 строки `context:` и `content_sha256` книги, поэтому имя каталога не совпадает с хэшем файла.
 
+У формульной связи есть необязательное поле `value_source_cell`. Оно содержит адрес ячейки, которую копирует формула, если это подтверждают выражение и нужные сохранённые операнды. Адрес доступен в `graph.json` и в колонке Value source cell файла `graph.md`.
+
 | Артефакт | Содержимое |
 | --- | --- |
 | `raw/` | Ячейки, формулы, кэш, форматы, `cell_presence.parquet` (`populated` / `styled_blank`) |

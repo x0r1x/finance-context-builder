@@ -48,8 +48,8 @@ def render_graph_markdown(doc: GraphDocument) -> str:
         [
             "## Links",
             "",
-            "| Cell | Row | Period | Class | Formula | Refs |",
-            "| --- | --- | --- | --- | --- | --- |",
+            "| Cell | Row | Period | Class | Formula | Refs | Value source cell |",
+            "| --- | --- | --- | --- | --- | --- | --- |",
         ]
     )
     for link in doc.links:
@@ -63,6 +63,7 @@ def render_graph_markdown(doc: GraphDocument) -> str:
                     _cell(link.formula_class or ""),
                     _cell(link.formula or ""),
                     _cell(", ".join(link.refs)),
+                    _cell(link.value_source_cell or ""),
                 ]
             )
             + " |"

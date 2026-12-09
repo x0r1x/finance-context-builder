@@ -1874,6 +1874,7 @@ def _stream_graph_files(
                                 _cell(formula_class or ""),
                                 _cell(rec.formula or ""),
                                 _cell(", ".join(rec.refs)),
+                                _cell(sources.get(cell, "")),
                             ]
                         )
                         + " |\n"

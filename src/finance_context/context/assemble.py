@@ -41,8 +41,7 @@ _QUANTITY_LABEL = re.compile(
     r"средневзвешенное\s+(?:число|количество)\s+(?:[а-яё]+\s+)*акций\b|"
     r"(?:(?:обыкновенные|привилегированные)\s+)?акции\s+в\s+обращении\b|"
     r"days\s+in\s+(?:the\s+)?period\b|"
-    r"(?:срок\s+погашения|time\s+to\s+maturity)"
-    r"(?:\s*[,;]\s*(?:дней|дн\.|месяцев|лет|days?|months?|years?))?\s*$|"
+    r"(?:срок\s+погашения|time\s+to\s+maturity)\b|"
     r"(?:weighted\s+average\s+(?:number\s+of\s+)?"
     r"(?:(?:ordinary|common|preferred|preference)\s+)?shares|"
     r"(?:(?:ordinary|common|preferred|preference)\s+)?shares\s+outstanding)\b)",
