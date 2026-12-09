@@ -5,7 +5,7 @@ from __future__ import annotations
 import zipfile
 from dataclasses import dataclass, field
 from pathlib import Path
-from xml.sax.saxutils import escape
+from xml.sax.saxutils import escape, quoteattr
 
 NS_MAIN = "http://schemas.openxmlformats.org/spreadsheetml/2006/main"
 NS_PKG_REL = "http://schemas.openxmlformats.org/package/2006/relationships"
@@ -418,7 +418,7 @@ def _styles_xml(
     nf = ""
     if num_formats:
         body = "".join(
-            f'<numFmt numFmtId="{fid}" formatCode="{escape(code)}"/>'
+            f'<numFmt numFmtId="{fid}" formatCode={quoteattr(code)}/>'
             for fid, code in num_formats.items()
         )
         nf = f'<numFmts count="{len(num_formats)}">{body}</numFmts>'

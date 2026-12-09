@@ -1,8 +1,11 @@
 from __future__ import annotations
 
+import operator
 import re
 from dataclasses import dataclass
+from functools import lru_cache
 
+from finance_context.layout.cells import parse_number
 from finance_context.layout.units import annotated_unit_caption
 
 _CURRENCY_SYM = {"GBP": "£", "EUR": "€", "USD": "$", "RUB": "₽"}
@@ -82,6 +85,40 @@ _PER_ANNUM_SUFFIX = re.compile(
     r"(?:\s+(?:p\.?\s*a\.?|pa|per\s+annum)|(?<=\S)p\.a\.)\s*$",
     re.IGNORECASE,
 )
+
+
+# An explicit displayed dimension is a veto for a monetary banner, not a
+# published unit on its own. Keep this vocabulary shared by captions and
+# numeric formats so a marker does not depend on the language of the label.
+# Area and volume share the same grammar across Latin/Cyrillic and
+# plain, superscript and caret exponents, as used in ordinary Excel cells.
+_METRIC_AREA_VOLUME = (
+    r"(?:[mм]\s*(?:[²³]|\^?\s*[23])|"
+    r"(?:кв|куб)\.?\s*м|(?:sq|cu)\.?\s*m|"
+    r"(?:square|cubic)\s+met(?:er|re)s?)"
+)
+_PHYSICAL_UNIT = (
+    r"(?:ед\.?|единиц[ауы]?|шт\.?|штук[аи]?|"
+    rf"units?|pieces?|pcs\.?|count|fte|чел\.?|kg|tonnes?|кг|тонн[аыу]?|{_METRIC_AREA_VOLUME})"
+)
+_DIMENSION_MARKER = rf"(?:x|×|х|раз(?:а|ов)?|times|ratio|{_PHYSICAL_UNIT})"
+_MAGNITUDE_PREFIX = (
+    r"(?:(?:тыс\.?|млн\.?|млрд\.?|thousands?|millions?|billions?)\s+)?"
+)
+_DIMENSION_WITH_MAGNITUDE = rf"{_MAGNITUDE_PREFIX}{_DIMENSION_MARKER}"
+_DIMENSION_UNIT = re.compile(_DIMENSION_WITH_MAGNITUDE, re.IGNORECASE)
+_PHYSICAL_UNIT_CELL = re.compile(rf"{_MAGNITUDE_PREFIX}{_PHYSICAL_UNIT}", re.IGNORECASE)
+_DIMENSION_SUFFIX = re.compile(
+    rf"(?:^|[,;]\s*|\(\s*){_DIMENSION_WITH_MAGNITUDE}\s*\)?\s*$", re.IGNORECASE,
+)
+
+
+def is_physical_unit_caption(text: str) -> bool:
+    return _PHYSICAL_UNIT_CELL.fullmatch(text.strip()) is not None
+
+
+def _label_has_dimension_marker(text: str) -> bool:
+    return _DIMENSION_SUFFIX.search(text) is not None
 
 
 @dataclass(frozen=True)
@@ -187,9 +224,9 @@ def _per_label(token: str) -> str:
 def _parse_format(fmt: str) -> Measure:
     if not fmt:
         return Measure()
-    if "%" in fmt:
+    if _has_percent_operator(fmt):
         return Measure(unit="rate")
-    currency = currency_code_from_text(fmt)
+    currency = currency_code_from_text(_without_format_spacing(fmt))
     if currency:
         return Measure(unit="money", currency=currency)
     return Measure()
@@ -221,6 +258,130 @@ def currency_code_from_text(text: str | None) -> str | None:
         if code:
             return code
     return _currency_code(_FORMAT_CURRENCY_TAG.sub(" ", text))
+
+
+# Section separators, @ and % count only outside literals, tags and padding.
+_FORMAT_PLACEHOLDERS = re.compile(r"[#0?.,]+")
+_FORMAT_TOKEN = re.compile(r'"[^"]*"|\[[^\]]*\]|[\\_*].|[;@%]')
+_CONDITION = re.compile(
+    r"\[(<=|>=|<>|<|>|=)\s*([+-]?(?:[0-9]+(?:\.[0-9]*)?|\.[0-9]+)"
+    r"(?:[Ee][+-]?[0-9]+)?)\s*\]"
+)
+_COMPARISON = {
+    "<=": operator.le, ">=": operator.ge, "<>": operator.ne,
+    "<": operator.lt, ">": operator.gt, "=": operator.eq,
+}
+
+
+def _without_format_spacing(fmt: str) -> str:
+    """Skip Excel padding/fill tokens, not visible escaped or quoted symbols."""
+    if "_" not in fmt and "*" not in fmt:
+        return fmt
+    return _FORMAT_TOKEN.sub(
+        lambda match: " " if match[0].startswith(("_", "*")) else match[0], fmt,
+    )
+
+
+@lru_cache(maxsize=1024)
+def _has_percent_operator(section: str) -> bool:
+    return any(token[0] == "%" for token in _FORMAT_TOKEN.finditer(section))
+
+
+@lru_cache(maxsize=1024)
+def _numeric_format_sections(fmt: str) -> tuple[tuple[str, ...], tuple[str | None, ...]]:
+    sections = []
+    conditions = []
+    start = 0
+    condition = None
+    is_text = False
+    for token in _FORMAT_TOKEN.finditer(fmt):
+        text = token[0]
+        if text == ";":
+            sections.append(fmt[start:token.start()])
+            conditions.append(condition)
+            start = token.end()
+            condition = None
+            is_text = False
+        elif text == "@":
+            is_text = True
+        elif text.startswith(("[<", "[>", "[=")):
+            # Excel allows at most one condition per section.
+            condition = text if condition is None else ""
+    # Fourth section is text. An explicitly marked final text section can
+    # also follow fewer than three numeric sections.
+    if len(sections) < 3 and not is_text:
+        sections.append(fmt[start:])
+        conditions.append(condition)
+    return tuple(sections[:3]), tuple(conditions[:3])
+
+
+def _observed_numeric_formats(fmt: str, cached: str | None) -> tuple[str, ...]:
+    """Format evidence for the numeric cache, not for other signs or text."""
+    value = parse_number(cached) if cached is not None else None
+    if value is None:
+        return ()
+    sections, conditions = _numeric_format_sections(fmt)
+    if not sections:
+        return ()
+    if all(condition is None for condition in conditions):
+        index = 1 if value < 0 and len(sections) >= 2 else (
+            2 if value == 0 and len(sections) == 3 else 0
+        )
+        return (sections[index],)
+    # Conditional sections precede at most one unconditional fallback.
+    # When we cannot interpret the sequence, keep numeric evidence rather
+    # than guessing that a potentially incompatible currency is inactive.
+    if None in conditions[:-1] or conditions[2:3] not in ((), (None,)):
+        return sections
+    rules = []
+    for condition in conditions:
+        if condition is None:
+            rules.append(None)
+        else:
+            match = _CONDITION.fullmatch(condition)
+            if match is None or (limit := parse_number(match[2])) is None:
+                return sections
+            rules.append((_COMPARISON[match[1]], limit))
+    for section, rule in zip(sections, rules, strict=True):
+        if rule is None or rule[0](value, rule[1]):
+            return (section,)
+    return ()
+
+
+@lru_cache(maxsize=1024)
+def _number_format_currencies(fmt: str) -> frozenset[str]:
+    """All currencies named by a number format, ignoring locale-only tags."""
+    if fmt == "General":
+        return frozenset()
+    fmt = _without_format_spacing(fmt)
+    codes = {
+        code
+        for symbol in _FORMAT_CURRENCY_TAG.findall(fmt)
+        if (code := _currency_code(symbol)) is not None
+    }
+    text = _FORMAT_CURRENCY_TAG.sub(" ", fmt)
+    codes.update(code for code, pattern in _CURRENCY_PATTERNS if pattern.search(text))
+    codes.update(
+        _normalize_iso(match.group("code") or match.group("code2"))
+        for match in _ISO_SCALED.finditer(text)
+    )
+    codes.update(_normalize_iso(match.group("code")) for match in _ISO_BARE.finditer(text))
+    return frozenset(codes)
+
+
+@lru_cache(maxsize=1024)
+def _format_has_dimension_marker(section: str) -> bool:
+    """Read visible unit literals, excluding padding, fill and currency tags."""
+    has_marker = any(
+        token[0].startswith(('"', "\\"))
+        and _DIMENSION_UNIT.fullmatch(
+            (token[0][1:-1] if token[0][0] == '"' else token[0][1:]).strip()
+        )
+        for token in _FORMAT_TOKEN.finditer(section)
+    )
+    # Currency plus a dimension literal can express a price per unit. That is
+    # not evidence that the numbers in this section are dimensionless.
+    return has_marker and not _number_format_currencies(section)
 
 
 def _currency_code(text: str) -> str | None:
@@ -267,29 +428,68 @@ def _iso_scale(text: str) -> str | None:
     return None
 
 
-def _scale_from(text: str, currency: str | None) -> str | None:
+def _named_scales(
+    text: str, currency: str | None, *, is_amount_format: bool = False,
+) -> tuple[str, ...]:
     blob = text.casefold().strip()
-    # The row *is* the multiplier (`Thousand` = 1000), not an amount in thousands.
-    if _MULTIPLIER_WORD.fullmatch(blob):
-        return None
-    if re.search(r"\bbn\b|\bbillion", blob) or "bn£" in blob or "£bn" in blob:
-        return "bn"
-    if _RU_BILLIONS.search(blob):
-        return "bn"
-    if re.search(r"\bmillion", blob) or re.search(r"m[£$€₽]|[£$€₽]m\b", blob):
-        return "m"
-    if _RU_MILLIONS.search(blob):
-        return "m"
-    # `currency` is the code `_parse_text` already read from this same string.
-    if currency and _MILLIONS.search(text):
-        return "m"
-    if re.search(r"\bthousands?\b", blob) or re.search(r"(^|[^a-z])k[£$€₽]|[£$€₽]k\b", blob):
-        return "k"
-    if currency and _THOUSANDS.search(text):
-        return "k"
-    if _RU_THOUSANDS.search(blob):
-        return "k"
-    return _iso_scale(text)
+    # The row *is* the multiplier (`Thousand` = 1000), not a scaled amount.
+    if not is_amount_format and _MULTIPLIER_WORD.fullmatch(blob):
+        return ()
+    scales = []
+    if (
+        re.search(r"\bbn\b|\bbillion", blob) or "bn£" in blob or "£bn" in blob
+        or _RU_BILLIONS.search(blob)
+    ):
+        scales.append("bn")
+    if (
+        re.search(r"\bmillion", blob) or re.search(r"m[£$€₽]|[£$€₽]m\b", blob)
+        or _RU_MILLIONS.search(blob) or (currency and _MILLIONS.search(text))
+    ):
+        scales.append("m")
+    if (
+        re.search(r"\bthousands?\b|(^|[^a-z])k[£$€₽]|[£$€₽]k\b", blob)
+        or _RU_THOUSANDS.search(blob) or (currency and _THOUSANDS.search(text))
+    ):
+        scales.append("k")
+    if (iso_scale := _iso_scale(text)) and iso_scale not in scales:
+        scales.append(iso_scale)
+    return tuple(scales)
+
+
+def _scale_from(text: str, currency: str | None) -> str | None:
+    return next(iter(_named_scales(text, currency)), None)
+
+
+@lru_cache(maxsize=1024)
+def format_named_scales(section: str, currency: str) -> frozenset[str]:
+    """Denominations explicitly displayed in one active monetary format section.
+
+    A visible "млн руб." can contradict a report banner. Bare currency symbols
+    say nothing about the scale, and a padding/fill token or condition is not
+    displayed denomination evidence. An explicit nominal such as "млн"
+    need not repeat the independently confirmed monetary currency.
+    """
+
+    def visible(match: re.Match[str]) -> str:
+        token = match[0]
+        if tag := _FORMAT_CURRENCY_TAG.fullmatch(token):
+            return tag[1]
+        if token.startswith(("[", "_", "*")):
+            return " "
+        if token.startswith('"'):
+            return token[1:-1]
+        if token.startswith("\\"):
+            return token[1:]
+        return token
+
+    parts = []
+    start = 0
+    for token in _FORMAT_TOKEN.finditer(section):
+        parts.extend((_FORMAT_PLACEHOLDERS.sub(" ", section[start:token.start()]), visible(token)))
+        start = token.end()
+    parts.append(_FORMAT_PLACEHOLDERS.sub(" ", section[start:]))
+    text = "".join(parts)
+    return frozenset(_named_scales(text, currency, is_amount_format=True))
 
 
 def _unit_from(text: str, currency: str | None) -> str | None:

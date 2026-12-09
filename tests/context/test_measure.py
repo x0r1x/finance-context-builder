@@ -2,7 +2,11 @@ from __future__ import annotations
 
 import pytest
 
-from finance_context.context.measure import currency_code_from_text, parse_measure
+from finance_context.context.measure import (
+    _observed_numeric_formats,
+    currency_code_from_text,
+    parse_measure,
+)
 from finance_context.layout.params import unit_kind_from_text
 
 
@@ -39,6 +43,12 @@ def test_percent_is_rate_not_years() -> None:
     measure = parse_measure(unit_text="%", label="Inflation per year")
     assert measure.unit == "rate"
     assert measure.display() == "%"
+
+
+@pytest.mark.parametrize("text", ['Доля, "%"', r"Доля, \%", "Margin, %"])
+def test_percent_in_text_labels_remains_a_rate(text: str) -> None:
+    assert parse_measure(unit_text=text).unit == "rate"
+    assert parse_measure(label=text).unit == "rate"
 
 
 def test_years_duration() -> None:
@@ -321,3 +331,24 @@ def test_iso_unit_caption_is_unit_text() -> None:
     assert not is_unit_text("Cash Flow Summary")
     assert not is_unit_text("% Margin")
     assert not is_unit_text("try again")
+
+
+@pytest.mark.parametrize(
+    ("code", "cached", "expected"),
+    [
+        (r'0.00 ₽\;;0.00 $;@" USD"', "0", (r"0.00 ₽\;",)),
+        ('0.00 ₽" @ ";"0.00 $";0.00 €', "-1", ('"0.00 $"',)),
+        ('0.00 ₽;@" USD"', "-1", ("0.00 ₽",)),
+        ('0.00 ₽;@', "текст", ()),
+        ('@', "1", ()),
+        ('0.00 ₽;0.00 $;', "0", ("",)),
+        ('[>=1E3]0.00 $;[<0]0.00 €;0.00 ₽', "1000", ("[>=1E3]0.00 $",)),
+        ('[>=1E3]0.00 $;[<0]0.00 €;0.00 ₽', "999", ("0.00 ₽",)),
+        ('[>100]0.00 $;0.00 ₽', "2", ("0.00 ₽",)),
+        ('[$₽-419]0.00', None, ()),
+    ],
+)
+def test_only_applicable_numeric_format_sections_are_evidence(
+    code: str, cached: str | None, expected: tuple[str, ...]
+) -> None:
+    assert _observed_numeric_formats(code, cached) == expected

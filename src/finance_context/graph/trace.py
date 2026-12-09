@@ -90,15 +90,60 @@ class TraceInputs:
         rather than FileNotFoundError. Only retry errors explained by a changed
         snapshot; a stable read error is not an artifact-publishing race.
         """
-        try:
-            result = read()
-        except Exception as exc:
-            if self != self.capture(dest, book):
-                raise TraceInputsChanged from exc
-            raise
-        if self != self.capture(dest, book):
-            raise TraceInputsChanged
-        return result
+        return _read_consistently(lambda: self != self.capture(dest, book), read)
+
+
+@dataclass(frozen=True, slots=True)
+class ObservationInputs:
+    """Metadata for the observation projection and, optionally, its trace."""
+
+    context: _TraceFile
+    graph_json: _TraceFile
+    copy_cells: _TraceFile
+    trace: TraceInputs | None
+
+    @classmethod
+    def capture(cls, dest: Path, book: Path, *, with_trace: bool) -> ObservationInputs:
+        trace = TraceInputs.capture(dest, book) if with_trace else None
+        copy_cells = trace.cells if trace else _TraceFile.capture(book / "ir" / "cells.parquet")
+        if copy_cells.identity is None and dest != book:
+            # Keep compatibility with a report whose IR is colocated with the report.
+            copy_cells = _TraceFile.capture(dest / "ir" / "cells.parquet")
+        return cls(
+            context=(
+                trace.context if trace else _TraceFile.capture(dest / "context" / "context.json")
+            ),
+            graph_json=(
+                trace.graph_json if trace else _TraceFile.capture(dest / "graph" / "graph.json")
+            ),
+            copy_cells=copy_cells,
+            trace=trace,
+        )
+
+    def cache_key(self) -> tuple[object, ...]:
+        return (
+            self.context.identity,
+            self.graph_json.identity,
+            self.copy_cells.identity,
+            self.trace.cache_key() if self.trace else None,
+        )
+
+    def read_consistently[T](self, dest: Path, book: Path, read: Callable[[], T]) -> T:
+        return _read_consistently(
+            lambda: self != self.capture(dest, book, with_trace=self.trace is not None), read,
+        )
+
+
+def _read_consistently[T](changed: Callable[[], bool], read: Callable[[], T]) -> T:
+    try:
+        result = read()
+    except Exception as exc:
+        if changed():
+            raise TraceInputsChanged from exc
+        raise
+    if changed():
+        raise TraceInputsChanged
+    return result
 
 
 def trace_graph(

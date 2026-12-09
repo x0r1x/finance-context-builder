@@ -12,6 +12,7 @@ from finance_context.context.assemble import (
     _resolved_hints,
     _row_for_layout,
 )
+from finance_context.context.measure import parse_measure
 from finance_context.context.series import (
     format_number,
     normalize_series,
@@ -398,7 +399,12 @@ def _stream_one_block(
         yield skeleton.model_dump(mode="json")
         return
     parent_by_row = {row.row: row.label for row in block.rows}
-    block_unit = _header_unit(sheet, block, header_by_addr, date1904)
+    report_units = block.report_units
+    block_unit = None if report_units else _header_unit(sheet, block, header_by_addr, date1904)
+    # Only a money caption uses the report-unit scale check. A units or percent
+    # corner stays on unit_text; that check would publish it as money.
+    money_header = bool(block_unit) and parse_measure(block_unit).unit == "money"
+    report_unit = report_units[0] if len(report_units) == 1 else None
     block_rows = {int(row.row) for row in block.rows}
     for axis in axes_for(sheet, block):
         for period in axis.periods:
@@ -451,6 +457,17 @@ def _stream_one_block(
                 unit_text = own_unit or (
                     None if is_block_unit_caption(layout_row.label) else running_unit
                 )
+                # The named-scale check lives on report_unit. A fact row whose
+                # only caption is a money header must use that path. A later
+                # section caption, a unit cell, and a non-money corner stay
+                # in unit_text.
+                header_banner = (
+                    money_header
+                    and layout_row.kind == "fact"
+                    and own_unit is None
+                    and not body_unit
+                    and unit_text == block_unit
+                )
                 formats = _row_number_formats(
                     sheet_name=sheet.name,
                     row_num=layout_row.row,
@@ -468,9 +485,14 @@ def _stream_one_block(
                 )
                 hints = _resolved_hints(
                     layout_row,
-                    unit_text,
+                    None if header_banner else unit_text,
                     unit_from_cell=unit_from_cell,
                     number_formats=formats,
+                    report_unit=(
+                        block_unit if header_banner
+                        else report_unit if not unit_text and layout_row.kind == "fact"
+                        else None
+                    ),
                 )
                 series_unit = hints.unit
                 series: list[RowSeries] = []
@@ -766,13 +788,13 @@ def _row_number_formats(
     layout_row: LayoutRow,
     headers: list,
     by_addr: dict[tuple[str, int, int], dict],
-) -> list[str]:
-    out: list[str] = []
+) -> list[tuple[str | None, str | None]]:
+    out = []
     for header in headers:
         cell = _value_cell(sheet_name, layout_row, header, by_addr, row_num)
-        fmt = None if cell is None else cell.get("number_format")
-        if fmt:
-            out.append(str(fmt))
+        if cell is not None:
+            fmt = cell.get("number_format")
+            out.append((str(fmt) if fmt else None, cell.get("cached_value")))
     return out
 
 

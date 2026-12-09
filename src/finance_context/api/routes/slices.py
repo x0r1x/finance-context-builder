@@ -29,7 +29,7 @@ from finance_context.context.catalog import build_catalog
 from finance_context.context.observations import build_observations
 from finance_context.context.summary import build_summary
 from finance_context.graph.models import FormulaLink
-from finance_context.graph.trace import TRACE_READ_ATTEMPTS, TraceInputs, TraceInputsChanged
+from finance_context.graph.trace import TRACE_READ_ATTEMPTS, ObservationInputs, TraceInputsChanged
 from finance_context.models.catalog import CatalogDocument
 from finance_context.models.context import ContextDocument
 from finance_context.models.observation import ObservationDocument
@@ -203,16 +203,17 @@ def _observations(
     limit: int,
     head: bool,
 ) -> Response:
-    context_path = _require_artifact(request, job_id, "context/context.json")
-    graph_path = _require_artifact(request, job_id, "graph/graph.json")
+    _require_artifact(request, job_id, "context/context.json")
+    _require_artifact(request, job_id, "graph/graph.json")
     if not (row_key or (q and q.strip())):
         raise ApiError(400, "selector_required")
     ctx = _ctx(request)
     dest = ctx.store.dest_dir(job_id)
+    book = ctx.store.shared_dir(job_id)
 
-    def read(inputs: TraceInputs | None) -> dict:
-        context_payload = _read_json(context_path)
-        graph_payload = _read_json(graph_path)
+    def read(inputs: ObservationInputs) -> dict:
+        context_payload = _read_json(inputs.context.path)
+        graph_payload = _read_json(inputs.graph_json.path)
         context = ContextDocument.model_validate(context_payload)
         raw_links = graph_payload.get("links") or []
         links = [
@@ -221,8 +222,8 @@ def _observations(
             if isinstance(raw_links, list) and isinstance(item, dict)
         ]
         lookup = (
-            _precedents(dest, inputs, ctx.settings.trace_range_members)
-            if inputs is not None else None
+            _precedents(dest, inputs.trace, ctx.settings.trace_range_members)
+            if inputs.trace is not None else None
         )
         doc = build_observations(
             context,
@@ -233,25 +234,13 @@ def _observations(
             precedent_depth=precedent_depth,
             limit=limit,
             precedents=lookup,
+            cell_cache=inputs.copy_cells.path if inputs.copy_cells.identity is not None else None,
         )
         return doc.model_dump(mode="json", by_alias=True)
 
-    def respond(etag: str, inputs: TraceInputs | None) -> Response:
-        cached = _not_modified_or_none(request, etag)
-        if cached is not None:
-            return cached
-        if head:
-            return _stat_head(etag)
-        return cached_json(read(inputs), etag)
-
     schema = _schema_id(ObservationDocument)
-    if not precedent_depth:
-        etag = strong_etag(schema, _content_sha256(dest), context_path, graph_path)
-        return respond(etag, None)
 
-    book = ctx.store.shared_dir(job_id)
-
-    def respond_with_trace(inputs: TraceInputs) -> Response:
+    def respond(inputs: ObservationInputs) -> Response:
         if inputs.context.identity is None or inputs.graph_json.identity is None:
             raise ApiError(409, "report_not_ready")
         key = (
@@ -263,17 +252,21 @@ def _observations(
             ctx.settings.trace_range_members,
             inputs.cache_key(),
         )
-        # Both JSON and Parquet identities are already captured. Do not stat the
-        # JSON files again to construct a validator for a different snapshot.
+        # Compute the validator and body from the same captured artifacts.
         variant = sha256(json_bytes(key)).hexdigest()
         etag = strong_etag(schema, _content_sha256(dest), variant=variant)
-        return respond(etag, inputs)
+        cached = _not_modified_or_none(request, etag)
+        if cached is not None:
+            return cached
+        if head:
+            return _stat_head(etag)
+        return cached_json(read(inputs), etag)
 
     for _ in range(TRACE_READ_ATTEMPTS):
-        inputs = TraceInputs.capture(dest, book)
+        inputs = ObservationInputs.capture(dest, book, with_trace=bool(precedent_depth))
         try:
             return inputs.read_consistently(
-                dest, book, lambda inputs=inputs: respond_with_trace(inputs)
+                dest, book, lambda inputs=inputs: respond(inputs)
             )
         except TraceInputsChanged:
             continue

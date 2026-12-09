@@ -3,9 +3,13 @@
 from __future__ import annotations
 
 from collections.abc import Callable, Sequence
+from pathlib import Path
 
-from finance_context.excel.a1 import format_addr, value_coord
+from finance_context.context.copy_units import copy_caches, copy_cell_accepts, inherit_copy_unit
+from finance_context.context.series import scale_factor_for
+from finance_context.excel.a1 import format_addr, parse_addr, value_coord
 from finance_context.graph.models import FormulaLink
+from finance_context.graph.value_sources import populated_caches_agree
 from finance_context.labels import own_label_contains
 from finance_context.models.context import BlockRow, ContextDocument, ContextPeriod, FinancialBlock
 from finance_context.models.observation import (
@@ -33,6 +37,7 @@ def build_observations(
     precedent_depth: int = 0,
     limit: int = 24,
     precedents: PrecedentLookup | None = None,
+    cell_cache: Path | None = None,
 ) -> ObservationDocument:
     """One observation per selected row × period. Raises ValueError without a selector."""
     needle = (q or "").strip()
@@ -42,31 +47,17 @@ def build_observations(
     periods = set(period_ids or [])
     by_pair = _links_by_pair(links)
     axes = {axis.id: axis for axis in context.axes}
-    found: list[Observation] = []
+    found: list[tuple[Observation, BlockRow]] = []
     for block in context.blocks:
         for row in block.rows:
-            if not _selected(row, keys, needle):
-                continue
-            if block.kind in {"params", "key_value", "matrix"}:
+            if _selected(row, keys, needle):
                 found.extend(
-                    _params_row(
-                        block,
-                        row,
-                        by_pair,
-                        periods=periods,
-                    )
+                    (item, row) for item in _row_observations(block, row, axes, by_pair, periods)
                 )
-            else:
-                found.extend(
-                    _timeline_row(
-                        block,
-                        row,
-                        axes,
-                        by_pair,
-                        periods=periods,
-                    )
-                )
-    kept = found[:limit]
+    selected = found[:limit]
+    if cell_cache is not None:
+        _inherit_copy_units(context, axes, selected, links, cell_cache)
+    kept = [item for item, _row in selected]
     if precedent_depth > 0 and precedents is not None:
         labels = _row_labels(context)
         for item in kept:
@@ -77,6 +68,187 @@ def build_observations(
             item.formula.precedents_total = len(walked)
             item.formula.precedents = [_with_label(node, labels) for node in walked]
     return ObservationDocument(truncated=len(found) > limit, observations=kept)
+
+
+def _row_observations(
+    block: FinancialBlock,
+    row: BlockRow,
+    axes: dict,
+    by_pair: dict[tuple[str, str], list[FormulaLink]],
+    periods: set[str],
+) -> list[Observation]:
+    if block.kind in {"params", "key_value", "matrix"}:
+        return _params_row(block, row, by_pair, periods=periods)
+    return _timeline_row(block, row, axes, by_pair, periods=periods)
+
+
+def _cell_id(item: Observation) -> str:
+    return f"{item.source.sheet}!{item.source.cell}"
+
+
+def _inherit_copy_units(
+    context: ContextDocument,
+    axes: dict,
+    selected: Sequence[tuple[Observation, BlockRow]],
+    links: Sequence[FormulaLink],
+    cell_cache: Path,
+) -> None:
+    targets = {
+        _cell_id(item) for item, _row in selected
+        if item.value is not None and item.unit.kind in (None, "money")
+        and (item.scale_factor is None or item.unit.currency is None)
+    }
+    if not targets:
+        return
+    source_of = {
+        link.cell: link.value_source_cell for link in links if link.value_source_cell
+    }
+    needed = set(targets)
+    pending = list(targets)
+    while pending:
+        parent = source_of.get(pending.pop())
+        if parent and parent not in needed:
+            needed.add(parent)
+            pending.append(parent)
+    copies = [link for link in links if link.cell in needed and link.value_source_cell]
+    cells, confirmed = copy_caches(cell_cache, copies)
+    proven = {
+        link.cell: link.value_source_cell for link in copies
+        if link.value_source_cell is not None
+        and confirmed.get(link.cell) == link.value_source_cell
+        and populated_caches_agree(
+            str(cells.get(link.cell, {}).get("cached_value") or ""),
+            str(cells.get(link.value_source_cell, {}).get("cached_value") or ""),
+        )
+    }
+    if not proven:
+        return
+    origins = {
+        cell for target in targets for cell in _proven_sources(target, proven)
+    }
+    source_views = _copy_source_views(context, axes, origins)
+    for item, row in selected:
+        target_id = _cell_id(item)
+        origin = _money_context_origin(target_id, proven, source_views, cells)
+        if origin is not None and origin in cells and target_id in cells:
+            inherit_copy_unit(
+                item, row, cells[target_id], source_views.get(origin, ()), cells[origin]
+            )
+
+
+def _proven_sources(start: str, proven: dict[str, str]) -> list[str]:
+    """Follow confirmed copies. A visited set stops a cycle."""
+    seen: set[str] = set()
+    chain: list[str] = []
+    current = proven.get(start)
+    while current and current not in seen:
+        seen.add(current)
+        chain.append(current)
+        current = proven.get(current)
+    return chain
+
+
+def _published_unit(
+    views: dict[str, list[tuple[Observation, BlockRow]]], cell: str,
+) -> tuple | None:
+    """One published measurement, or an empty tuple when the row has none.
+
+    ``None`` means the views disagree, so the chain cannot choose a unit.
+    """
+    units = {
+        (source.unit.kind, source.unit.currency, source.unit.scale, source.scale_factor)
+        for source, _row in views.get(cell, ())
+        if source.value is not None
+    }
+    if len(units) > 1:
+        return None
+    if not units:
+        return ()
+    return next(iter(units))
+
+
+def _money_context_origin(
+    start: str,
+    proven: dict[str, str],
+    views: dict[str, list[tuple[Observation, BlockRow]]],
+    cells: dict,
+) -> str | None:
+    """Context cell whose money unit a copy may use.
+
+    A currency with no scale does not hide a later cell that has the same
+    currency and a scale, when every cell in front of it accepts that scale.
+    Two different explicit units, or a format that rejects the scale, block
+    the chain. When nothing further has a scale, the currency is copied and
+    the multiplier stays unset.
+    """
+    chain = _proven_sources(start, proven)
+    candidate: str | None = None
+    partial: str | None = None
+    spec: tuple[str, str, int] | None = None
+    for cell in chain:
+        unit = _published_unit(views, cell)
+        if unit is None:
+            return None
+        if unit == ():
+            continue
+        kind, currency, scale, factor = unit
+        complete = (
+            kind == "money" and currency is not None and scale is not None
+            and factor is not None and scale_factor_for(scale) == factor
+        )
+        if complete:
+            found = (currency, scale, factor)
+            if spec is None:
+                spec = found
+                candidate = cell
+            elif spec != found:
+                return None
+            continue
+        bare_currency = (
+            kind == "money" and currency is not None and scale is None and factor is None
+        )
+        if bare_currency:
+            if spec is not None and currency != spec[0]:
+                return None
+            partial = partial or cell
+            continue
+        if (kind, currency, scale, factor) != (None, None, None, None):
+            return None
+    if candidate is None or spec is None:
+        return partial
+    currency, scale, factor = spec
+    for cell in chain:
+        if cell == candidate:
+            break
+        cache = cells.get(cell) or {}
+        rows = [row for _source, row in views.get(cell, ())]
+        if not copy_cell_accepts(rows, cache, currency, scale, factor):
+            return None
+    return candidate
+
+
+def _copy_source_views(
+    context: ContextDocument, axes: dict, origins: set[str],
+) -> dict[str, list[tuple[Observation, BlockRow]]]:
+    # Build physical views only for row/column coordinates implicated by the
+    # selected copies, not every observation in the workbook.
+    coordinates: dict[str, list[tuple[int, int]]] = {}
+    for ref in origins:
+        sheet, addr = ref.rsplit("!", 1)
+        coordinates.setdefault(sheet, []).append(parse_addr(addr))
+    found: dict[str, list[tuple[Observation, BlockRow]]] = {}
+    for block in context.blocks:
+        for row in block.rows:
+            if not any(
+                row.value_col == col if row.value_col else row.row == line
+                for col, line in coordinates.get(row.sheet, ())
+            ):
+                continue
+            for item in _row_observations(block, row, axes, {}, set()):
+                ref = _cell_id(item)
+                if ref in origins:
+                    found.setdefault(ref, []).append((item, row))
+    return found
 
 
 def _row_labels(context: ContextDocument) -> dict[str, str]:

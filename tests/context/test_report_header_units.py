@@ -1,0 +1,1372 @@
+"""Report-unit scope, from XLSX to published row and observation metadata."""
+
+from __future__ import annotations
+
+import json
+from pathlib import Path
+
+import pyarrow as pa
+import pyarrow.parquet as pq
+import pytest
+from fastapi.testclient import TestClient
+from tests.helpers.xlsx import CellSpec, SheetSpec, build_xlsx
+
+from finance_context.api.app import create_app
+from finance_context.app.pipeline import Pipeline
+from finance_context.context import observations
+from finance_context.settings import Settings
+from finance_context.store.paths import shared_book_dir
+
+_JOB = "a" * 64
+
+
+def _text(address: str, text: str, **kwargs) -> CellSpec:
+    return CellSpec(address, text, type="inlineStr", **kwargs)
+
+
+def _ruler(row: int, label: str, values: str, *, from_row: int | None = None) -> list[CellSpec]:
+    return [
+        _text(f"{label}{row}", "Показатель"),
+        *[
+            CellSpec(f"{col}{row}", str(year), formula=f"{col}{from_row}" if from_row else None)
+            for year, col in enumerate(values, start=2023)
+        ],
+    ]
+
+
+def _amount(
+    row: int, label: str, values: str, name: str, *, style: int | None = None
+) -> list[CellSpec]:
+    return [
+        _text(f"{label}{row}", name),
+        *[CellSpec(f"{col}{row}", str(i), style=style) for i, col in enumerate(values, 2)],
+    ]
+
+
+def _workbook(path: Path, copy_formulas: tuple[str | None, ...] = ("D8", "E8", "F8")) -> Path:
+    return build_xlsx(
+        path,
+        cell_xfs=[0, 9, 164, 165, 166, 167, 168, 169, 170],
+        num_formats={
+            164: '#,##0,',
+            165: '0.00 ₽',
+            166: '0.00 $',
+            167: '0.00 ₽;0.00 $',
+            168: '[$₽-419]#,##0.00;[Red]-[$₽-419]#,##0.00;[$₽-419]0.00;@" USD"',
+            169: '0.00 ₽" ;";0.00 €;0.00 $',
+            170: '[>=1000]0.00 $;[<0]0.00 €;0.00 ₽;@" USD"',
+        },
+        sheets=[
+            SheetSpec("Отчёт", [
+                _text("B2", "Ввод финансовой отчётности"),
+                _text("E4", "тыс. руб."),
+                _text("M4", "RUBm"),
+                *_ruler(8, "B", "DEF"),
+                _text("C8", "Ед. изм."),
+                *_ruler(8, "J", "LMN"),
+                *_amount(9, "B", "DEF", "Заём"),
+                *_amount(9, "J", "LMN", "Second loan"),
+                *_amount(10, "B", "DEF", "Раскрытие с единицей"),
+                _text("C10", "млн руб."),
+                *_amount(11, "B", "DEF", "Прямые расходы, руб."),
+                *_amount(12, "B", "DEF", "Темп роста", style=1),
+                *_amount(13, "B", "DEF", "Доля, %"),
+                *_amount(14, "B", "DEF", "Резерв"),
+                _text("C14", "%"),
+                *_amount(15, "B", "DEF", "Масштаб только в формате", style=2),
+                _text("B18", "Показатель"),
+                *[
+                    CellSpec(f"{col}18", str(year), formula=formula)
+                    for col, year, formula in zip(
+                        "DEF", range(2023, 2026), copy_formulas, strict=True
+                    )
+                ],
+                *_amount(19, "B", "DEF", "Обязательства"),
+                *_amount(20, "B", "DEF", "Другой заём"),
+                _text("E23", "млн руб."),
+                *_ruler(26, "B", "DEF", from_row=8),
+                *_amount(27, "B", "DEF", "Миллионы"),
+                *_amount(28, "B", "DEF", "Итого"),
+                _text("E30", "руб."),
+                *_ruler(32, "B", "DEF", from_row=26),
+                *_amount(33, "B", "DEF", "Рубли"),
+                *_amount(34, "B", "DEF", "Запас"),
+            ]),
+            SheetSpec("Смешанные валюты", [
+                _text("E3", "тыс. руб."),
+                *_ruler(6, "B", "DEF"),
+                *_ruler(6, "J", "LMN"),
+                _text("M3", "USDm"),
+                _text("C6", "Ед. изм."),
+                _text("B7", "Раскрытие А"),
+                CellSpec("D7", "2", style=3), CellSpec("E7", "3", style=4),
+                CellSpec("F7", "4"),
+                _text("B8", "Раскрытие Б"),
+                CellSpec("D8", "3", style=4), CellSpec("E8", "2", style=3),
+                CellSpec("F8", "4"),
+                _text("B9", "Раскрытие В"),
+                CellSpec("D9", "2", style=3), CellSpec("E9", "3"),
+                CellSpec("F9", "4"),
+                *_amount(10, "B", "DEF", "Единица ряда", style=4),
+                _text("C10", "млн долл."),
+                *_amount(11, "B", "DEF", "Доля рынка", style=1),
+                *_amount(12, "B", "DEF", "Масштаб отображения", style=2),
+                _text("B13", "Две валюты в формате"),
+                CellSpec("D13", "2", style=5), CellSpec("E13", "-3", style=5),
+                CellSpec("F13", "4", style=5),
+                _text("B14", "Валюта только в текстовой секции"),
+                CellSpec("D14", "2", style=6), CellSpec("E14", "3"), CellSpec("F14", "4"),
+                *_amount(15, "B", "DEF", "Иная валюта в неактивных секциях", style=7),
+                _text("B16", "Активные секции разных валют"),
+                CellSpec("D16", "2", style=7), CellSpec("E16", "-3", style=7),
+                CellSpec("F16", "0", style=7),
+                *_amount(17, "B", "DEF", "Условная секция", style=8),
+                _text("B18", "Условный валютный конфликт"),
+                CellSpec("D18", "1000", style=8), CellSpec("E18", "-3", style=8),
+                CellSpec("F18", "4", style=8),
+                _text("B19", "Текстовый ряд"),
+                CellSpec("D19", "RUR", type="str", formula="D20", style=1),
+                CellSpec("E19", style=1), CellSpec("F19", style=1),
+                _text("B20", "Числа без числового формата"),
+                _text("D20", "RUR", style=1),
+                CellSpec("E20", "3"), CellSpec("F20", "4"),
+                *_amount(7, "J", "LMN", "Neighbor loan", style=4),
+                *_amount(8, "J", "LMN", "Neighbor reserve"),
+            ]),
+            SheetSpec("Противоречие", [
+                _text("E1", "тыс. руб."),
+                _text("F2", "млн руб."),
+                *_ruler(4, "C", "DEF"),
+                *_amount(5, "C", "DEF", "Сумма"),
+                *_amount(6, "C", "DEF", "Вторая сумма"),
+                _text("E8", "тыс. руб."),
+                _text("F9", "руб."),
+                *_ruler(11, "C", "DEF", from_row=4),
+                *_amount(12, "C", "DEF", "Займы с противоречием"),
+            ]),
+            SheetSpec("English", [
+                _text("F3", "RUB'000"),
+                *_ruler(6, "B", "DEF"),
+                *_amount(7, "B", "DEF", "English loan"),
+            ]),
+            SheetSpec("Копии оси", [
+                _text("F3", "тыс. руб."),
+                *_ruler(6, "B", "DEFGH"),
+                *_amount(7, "B", "DEFGH", "Первый ряд"),
+                *_amount(8, "B", "DEFGH", "Второй ряд"),
+                *_ruler(12, "B", "DEFG", from_row=6),
+                CellSpec("H12", "2027"),
+                *_amount(13, "B", "DEFGH", "Независимое начало"),
+                *_amount(14, "B", "DEFGH", "Независимый ряд"),
+                _text("B18", "Показатель"),
+                *[
+                    CellSpec(f"{col}18", str(year), formula=f"English!{col}6")
+                    for year, col in enumerate("DEFGH", start=2023)
+                ],
+                *_amount(19, "B", "DEFGH", "Календарь другого листа"),
+                *_amount(20, "B", "DEFGH", "Ещё строка"),
+            ]),
+            SheetSpec("Нет подписи", [
+                *_ruler(7, "B", "DEF"),
+                *_amount(8, "B", "DEF", "Соседняя форма"),
+                *_amount(9, "B", "DEF", "Другая строка"),
+                _text("H3", "млн руб."),
+                _text("E4", "RUR"),
+                CellSpec("F4", "200000"),
+            ]),
+        ],
+    )
+
+
+def test_corner_caption_reaches_a_copied_ruler(tmp_path: Path) -> None:
+    settings = Settings(data_dir=tmp_path, embedded_worker=False, _env_file=None)
+    dest = tmp_path / "sessions" / "local" / "jobs" / _JOB
+    build_xlsx(
+        dest / "source" / "source.xlsx",
+        sheets=[SheetSpec("Отчёт", [
+            _text("B8", "тыс. руб."),
+            *[CellSpec(f"{col}8", str(year)) for year, col in enumerate("DEF", start=2023)],
+            _text("B9", "Раздел"),
+            _text("B10", "Заём"),
+            *[CellSpec(f"{col}10", "2") for col in "DEF"],
+            _text("B18", "Показатель"),
+            *[
+                CellSpec(f"{col}18", str(year), formula=f"={col}8")
+                for year, col in enumerate("DEF", start=2023)
+            ],
+            _text("B19", "Обязательства"),
+            *[CellSpec(f"{col}19", "2") for col in "DEF"],
+            _text("B20", "Примечание"),
+        ])],
+    )
+    Pipeline(settings).run(dest, job_id=_JOB, source_filename="corner.xlsx")
+    layout = json.loads((dest / "layout" / "layout.json").read_text())
+    units_for = {
+        row["label"]: block.get("report_units")
+        for sheet in layout["sheets"]
+        for block in sheet["blocks"]
+        for row in block["rows"]
+    }
+    assert units_for["Заём"] is None
+    assert units_for["Раздел"] is None
+    assert units_for["Обязательства"] == ["тыс. руб."]
+    published = json.loads((dest / "context" / "context.json").read_text())
+    rows = {
+        row["label"]: row
+        for block in published["blocks"]
+        for row in block["rows"]
+    }
+    for label in ("Заём", "Обязательства"):
+        row = rows[label]
+        assert (row["values"][0], row["normalized_values"][0]) == ("2", "2000"), label
+        assert (row["unit"], row["hints"]["currency"], row["scale_factor"]) == (
+            "money", "RUB", 1000,
+        ), label
+    section = rows["Раздел"]
+    assert section["kind"] != "fact"
+    assert (section["unit"], section["hints"]["currency"], section["scale_factor"]) == (
+        "money", "RUB", 1000,
+    )
+    note = rows["Примечание"]
+    assert note["kind"] != "fact"
+    assert (note["unit"], note["hints"]["currency"], note["scale_factor"]) == (None, None, None)
+
+
+def test_corner_banner_conflict_and_unscaled_currency_copy(tmp_path: Path) -> None:
+    """A corner banner yields to a named format scale, and a copy keeps bare currency."""
+    settings = Settings(data_dir=tmp_path, embedded_worker=False, _env_file=None)
+    dest = tmp_path / "sessions" / "local" / "jobs" / _JOB
+    build_xlsx(
+        dest / "source" / "source.xlsx",
+        cell_xfs=[0, 164, 165],
+        num_formats={164: '0.00"млн руб."', 165: '0.00"тыс. руб."'},
+        sheets=[
+            SheetSpec("Отчёт", [
+                _text("B8", "тыс. руб."),
+                *[CellSpec(f"{col}8", str(year)) for year, col in enumerate("DEF", start=2023)],
+                _text("B9", "Долг"),
+                CellSpec("D9", "2", style=1),
+                CellSpec("E9", "3"),
+                CellSpec("F9", "4"),
+                _text("B11", "млн руб."),
+                _text("B12", "Выручка секции"),
+                CellSpec("D12", "2", style=2),
+                CellSpec("E12", "3"),
+                CellSpec("F12", "4"),
+            ]),
+            SheetSpec("Раскрытия", [
+                *_ruler(8, "B", "DEF"),
+                _text("B9", "Прямая"),
+                CellSpec("D9", "2", style=1),
+                CellSpec("E9", "3"),
+                CellSpec("F9", "4"),
+                _text("B10", "Копия"),
+                CellSpec("D10", "2", formula="=D9"),
+                CellSpec("E10", "3"),
+                CellSpec("F10", "4"),
+            ]),
+        ],
+    )
+    Pipeline(settings).run(dest, job_id=_JOB, source_filename="corner-scale.xlsx")
+    published = json.loads((dest / "context" / "context.json").read_text())
+    rows = {
+        (row["sheet"], row["label"]): row
+        for block in published["blocks"]
+        for row in block["rows"]
+    }
+    debt = rows["Отчёт", "Долг"]
+    assert (
+        debt["unit"], debt["hints"]["currency"], debt["hints"]["scale"], debt["scale_factor"],
+    ) == ("money", "RUB", None, None)
+    assert debt["normalized_values"] == ["2", "3", "4"]
+    section = rows["Отчёт", "Выручка секции"]
+    assert (
+        section["unit"], section["hints"]["currency"], section["hints"]["scale"],
+        section["scale_factor"],
+    ) == ("money", "RUB", "m", 1_000_000)
+    assert section["normalized_values"][0] == "2000000"
+    direct = rows["Раскрытия", "Прямая"]
+    copy = rows["Раскрытия", "Копия"]
+    assert (direct["unit"], direct["hints"]["currency"], direct["scale_factor"]) == (
+        "money", "RUB", None,
+    )
+    with TestClient(create_app(settings)) as client:
+        response = client.get(
+            f"/v1/context-jobs/{_JOB}/observations",
+            params={"row_key": [direct["row_key"], copy["row_key"]], "limit": 8},
+        )
+    assert response.status_code == 200, response.text
+    found = {
+        (item["source"]["sheet"], item["source"]["cell"]): item
+        for item in response.json()["observations"]
+    }
+    copied = found["Раскрытия", "D10"]
+    assert (
+        copied["value"], copied["unit"]["kind"], copied["unit"]["currency"],
+        copied["unit"]["scale"], copied["scale_factor"], copied["normalized_value"],
+    ) == ("2", "money", "RUB", None, None, "2")
+
+
+def test_non_money_corner_keeps_its_unit_when_a_format_names_money(tmp_path: Path) -> None:
+    """A units or percent corner is not rewritten as money by a named format."""
+    settings = Settings(data_dir=tmp_path, embedded_worker=False, _env_file=None)
+    dest = tmp_path / "sessions" / "local" / "jobs" / _JOB
+    build_xlsx(
+        dest / "source" / "source.xlsx",
+        cell_xfs=[0, 164, 165],
+        num_formats={164: '0.00"млн"', 165: '0.00"млн руб."'},
+        sheets=[
+            SheetSpec("Единицы", [
+                _text("B8", "тыс. ед."),
+                *[CellSpec(f"{col}8", str(year)) for year, col in enumerate("DEF", start=2023)],
+                _text("B9", "Запас"),
+                CellSpec("D9", "2", style=1),
+                CellSpec("E9", "3"),
+                CellSpec("F9", "4"),
+            ]),
+            SheetSpec("Доли", [
+                _text("B8", "%"),
+                *[CellSpec(f"{col}8", str(year)) for year, col in enumerate("DEF", start=2023)],
+                _text("B9", "Доля"),
+                CellSpec("D9", "2", style=2),
+                CellSpec("E9", "3"),
+                CellSpec("F9", "4"),
+            ]),
+        ],
+    )
+    Pipeline(settings).run(dest, job_id=_JOB, source_filename="corner-kind.xlsx")
+    published = json.loads((dest / "context" / "context.json").read_text())
+    rows = {
+        (row["sheet"], row["label"]): row
+        for block in published["blocks"]
+        for row in block["rows"]
+    }
+    stock = rows["Единицы", "Запас"]
+    assert (stock["unit"], stock["hints"]["scale"], stock["scale_factor"]) == (None, "k", 1000)
+    assert stock["normalized_values"] == ["2000", "3000", "4000"]
+    share = rows["Доли", "Доля"]
+    assert (share["unit"], share["hints"]["currency"], share["scale_factor"]) == (
+        "rate", "RUB", None,
+    )
+    assert share["normalized_values"][0] == "2"
+
+
+@pytest.mark.parametrize(
+    ("copy_formulas", "copies"),
+    [
+        (("D8", "E8", "F8"), True),
+        (("+D8", "+$E$8", "+F8"), True),
+        ((None, None, None), False),
+        (("+D7", "+E8", "+F8"), False),
+        (("+E8", "+E8", "+F8"), False),
+    ],
+)
+def test_report_header_money_scope_is_published_by_pipeline(
+    tmp_path: Path, copy_formulas: tuple[str | None, ...], copies: bool,
+) -> None:
+    data = tmp_path / "data"
+    settings = Settings(data_dir=data, embedded_worker=False, _env_file=None)
+    dest = data / "sessions" / "local" / "jobs" / _JOB
+    source = dest / "source" / "source.xlsx"
+    _workbook(source, copy_formulas)
+    Pipeline(settings).run(dest, job_id=_JOB, source_filename="synthetic.xlsx")
+    published = json.loads((dest / "context" / "context.json").read_text())
+    rows = {
+        row["label"]: row
+        for block in published["blocks"] if block["kind"] == "timeline"
+        for row in block["rows"] if row["kind"] == "fact"
+    }
+
+    for label, unit, currency, factor, value in [
+        ("Заём", "money", "RUB", 1000, "2000"),
+        ("Second loan", "money", "RUB", 1000000, "2000000"),
+        ("English loan", "money", "RUB", 1000, "2000"),
+        ("Миллионы", "money", "RUB", 1000000, "2000000"),
+        ("Обязательства", "money", "RUB", 1000, "2000") if copies
+        else ("Обязательства", None, None, None, "2"),
+        ("Раскрытие с единицей", "money", "RUB", 1000000, "2000000"),
+        ("Прямые расходы, руб.", "money", "RUB", 1, "2"),
+        ("Сумма", None, None, None, "2"),
+        ("Рубли", "money", "RUB", 1, "2"),
+        ("Займы с противоречием", None, None, None, "2"),
+        ("Масштаб только в формате", None, None, None, "2"),
+        ("Первый ряд", "money", "RUB", 1000, "2000"),
+        ("Независимое начало", None, None, None, "2"),
+        ("Календарь другого листа", None, None, None, "2"),
+        ("Соседняя форма", None, None, None, "2"),
+    ]:
+        row = rows[label]
+        assert (row["values"][0], row["normalized_values"][0]) == ("2", value), label
+        assert (row["unit"], row["hints"]["currency"], row["scale_factor"]) == (
+            unit, currency, factor,
+        ), label
+
+    for label in ("Темп роста", "Доля, %", "Резерв"):
+        row = rows[label]
+        assert (row["unit"], row["hints"]["currency"], row["scale_factor"]) == (
+            "rate", None, None,
+        ), label
+
+    with TestClient(create_app(settings)) as client:
+        response = client.get(
+            f"/v1/context-jobs/{_JOB}/observations",
+            params={"row_key": rows["Заём"]["row_key"], "period_id": "2023"},
+        )
+    assert response.status_code == 200, response.text
+    [observation] = response.json()["observations"]
+    assert observation["source"]["cell"] == "D9"
+    assert observation["unit"]["currency"] == "RUB"
+    assert observation["scale_factor"] == 1000
+    assert observation["normalized_value"] == "2000"
+
+
+@pytest.mark.parametrize(
+    ("number_format", "raw_value", "expected"),
+    [
+        pytest.param('0.00 ₽" 100%"', "2", ("money", "RUB", 1000, "2000"), id="quoted-percent"),
+        pytest.param(r"0.00 ₽\%", "2", ("money", "RUB", 1000, "2000"), id="escaped-percent"),
+        pytest.param('0.00" ₽"', "2", ("money", "RUB", 1000, "2000"), id="quoted-currency"),
+        pytest.param("0.00 ₽_%", "2", ("money", "RUB", 1000, "2000"), id="spacing"),
+        pytest.param("0.00 ₽*%", "2", ("money", "RUB", 1000, "2000"), id="fill"),
+        pytest.param("0.00_%*%%", "2", ("rate", None, None, "2"), id="operator-after-decoration"),
+        pytest.param("0.00%", "2", ("rate", None, None, "2"), id="operator"),
+        pytest.param("0.00 ₽;0.00%", "2", ("money", "RUB", 1000, "2000"), id="positive-money"),
+        pytest.param("0.00 ₽;0.00%", "-2", ("rate", None, None, "-2"), id="negative-rate"),
+        pytest.param("0.00%;0.00 ₽", "-2", ("money", "RUB", 1000, "-2000"), id="negative-money"),
+        pytest.param("0.00%;0.00 ₽", "2", ("rate", None, None, "2"), id="positive-rate"),
+        pytest.param("0.00 ₽;0.00 ₽;0.00%;@", "0", ("rate", None, None, "0"), id="zero-rate"),
+        pytest.param("0.00 ₽;@%", "2", ("money", "RUB", 1000, "2000"), id="text-section"),
+    ],
+)
+def test_percent_operator_in_published_report_observations(
+    tmp_path: Path,
+    number_format: str,
+    raw_value: str,
+    expected: tuple[str, str | None, int | None, str],
+) -> None:
+    settings = Settings(data_dir=tmp_path, embedded_worker=False, _env_file=None)
+    dest = tmp_path / "sessions" / "local" / "jobs" / _JOB
+    build_xlsx(
+        dest / "source" / "source.xlsx",
+        cell_xfs=[0, 164],
+        num_formats={164: number_format},
+        sheets=[SheetSpec("Отчёт", [
+            _text("E3", "тыс. руб."),
+            *_ruler(6, "B", "DEF"),
+            _text("C6", "Ед. изм."),
+            _text("B7", "Заём"),
+            *[CellSpec(f"{col}7", raw_value, style=1) for col in "DEF"],
+            _text("B8", "Резерв"),
+            _text("C8", "тыс. руб."),
+            *[CellSpec(f"{col}8", raw_value, style=1) for col in "DEF"],
+        ])],
+    )
+    Pipeline(settings).run(dest, job_id=_JOB, source_filename="synthetic.xlsx")
+    published = json.loads((dest / "context" / "context.json").read_text())
+    row_keys = [
+        row["row_key"]
+        for block in published["blocks"]
+        for row in block["rows"]
+        if row["label"] in {"Заём", "Резерв"}
+    ]
+    with TestClient(create_app(settings)) as client:
+        response = client.get(
+            f"/v1/context-jobs/{_JOB}/observations",
+            params={"row_key": row_keys, "period_id": "2023"},
+        )
+    assert response.status_code == 200, response.text
+    observations = {item["source"]["cell"]: item for item in response.json()["observations"]}
+    assert set(observations) == {"D7", "D8"}
+    for cell, item in observations.items():
+        assert item["value"] == raw_value
+        assert (
+            item["unit"]["kind"],
+            item["unit"]["currency"],
+            item["scale_factor"],
+            item["normalized_value"],
+        ) == expected, cell
+
+
+@pytest.mark.parametrize("stream", [False, True])
+def test_mixed_currency_report_rows_do_not_inherit_the_banner(tmp_path: Path, stream: bool) -> None:
+    data = tmp_path / "data"
+    settings = Settings(
+        data_dir=data, embedded_worker=False, graph_stream=stream, json_stream=stream,
+        _env_file=None,
+    )
+    dest = data / "sessions" / "local" / "jobs" / _JOB
+    _workbook(dest / "source" / "source.xlsx")
+    Pipeline(settings).run(dest, job_id=_JOB, source_filename="synthetic.xlsx")
+    published = json.loads((dest / "context" / "context.json").read_text())
+    rows = {
+        row["label"]: row
+        for block in published["blocks"] if block["sheet"] == "Смешанные валюты"
+        for row in block["rows"] if row["kind"] == "fact"
+    }
+    cases = [
+        ("Раскрытие А", ["D7", "E7", "F7"], "money", None, None, ["2", "3", "4"]),
+        ("Раскрытие Б", ["D8", "E8", "F8"], "money", None, None, ["3", "2", "4"]),
+        ("Раскрытие В", ["D9", "E9", "F9"], "money", "RUB", 1000, ["2", "3", "4"]),
+        ("Единица ряда", ["D10", "E10", "F10"], "money", "USD", 1000000, ["2", "3", "4"]),
+        ("Доля рынка", ["D11", "E11", "F11"], "rate", None, None, ["2", "3", "4"]),
+        ("Масштаб отображения", ["D12", "E12", "F12"], None, None, None, ["2", "3", "4"]),
+        ("Две валюты в формате", ["D13", "E13", "F13"], "money", None, None, ["2", "-3", "4"]),
+        ("Валюта только в текстовой секции", ["D14", "E14", "F14"],
+         "money", "RUB", 1000, ["2", "3", "4"]),
+        ("Иная валюта в неактивных секциях", ["D15", "E15", "F15"],
+         "money", "RUB", 1000, ["2", "3", "4"]),
+        ("Активные секции разных валют", ["D16", "E16", "F16"],
+         "money", None, None, ["2", "-3", "0"]),
+        ("Условная секция", ["D17", "E17", "F17"], "money", "RUB", 1000, ["2", "3", "4"]),
+        ("Условный валютный конфликт", ["D18", "E18", "F18"],
+         "money", None, None, ["1000", "-3", "4"]),
+        ("Neighbor loan", ["L7", "M7", "N7"], "money", "USD", 1000000, ["2", "3", "4"]),
+    ]
+    with TestClient(create_app(settings)) as client:
+        for label, cells, kind, currency, factor, values in cases:
+            response = client.get(
+                f"/v1/context-jobs/{_JOB}/observations",
+                params={"row_key": rows[label]["row_key"]},
+            )
+            assert response.status_code == 200, response.text
+            observed = {item["source"]["cell"]: item for item in response.json()["observations"]}
+            assert set(observed) == set(cells), label
+            for cell, value in zip(cells, values, strict=True):
+                item = observed[cell]
+                expected = str(int(value) * factor) if factor is not None else value
+                assert (item["value"], item["normalized_value"]) == (value, expected), (label, cell)
+                assert (item["unit"]["kind"], item["unit"]["currency"], item["scale_factor"]) == (
+                    kind, currency, factor,
+                ), (label, cell)
+
+        for label, kind, currency, factor, values in [
+            ("Текстовый ряд", "rate", None, None, [("RUR", None), (None, None), (None, None)]),
+            ("Числа без числового формата", "money", "RUB", 1000,
+             [("RUR", None), ("3", "3000"), ("4", "4000")]),
+        ]:
+            response = client.get(
+                f"/v1/context-jobs/{_JOB}/observations",
+                params={"row_key": rows[label]["row_key"]},
+            )
+            assert response.status_code == 200, response.text
+            observed = response.json()["observations"]
+            assert [(item["value"], item["normalized_value"]) for item in observed] == values
+            assert [
+                (item["unit"]["kind"], item["unit"]["currency"], item["scale_factor"])
+                for item in observed
+            ] == [(kind, currency, factor)] * len(values)
+
+
+@pytest.mark.parametrize("caption", ["тыс. руб.", "RUBm", None])
+def test_report_scale_respects_dimensions_and_mixed_active_sections(
+    tmp_path: Path, caption: str | None,
+) -> None:
+    settings = Settings(data_dir=tmp_path, embedded_worker=False, _env_file=None)
+    dest = tmp_path / "sessions" / "local" / "jobs" / _JOB
+    cases = [
+        ("Продажи товара, ед.", None, ["2", "3", "4"], False),
+        ("Поставки (шт.)", None, ["2", "3", "4"], False),
+        ("Units sold", None, ["2", "3", "4"], False),
+        ("DSCR включая резерв", None, ["2", "3", "4"], False),
+        ("Interest coverage ratio", None, ["2", "3", "4"], False),
+        ("Чистый долг / EBITDA", None, ["2", "3", "4"], False),
+        ("Долг / Собственные средства", None, ["2", "3", "4"], False),
+        ("Коэффициент оборачиваемости", None, ["2", "3", "4"], False),
+        ("Current ratio", None, ["2", "3", "4"], False),
+        ("Current ratio (x)", 2, ["2", "3", "4"], False),
+        ("Liquidity covenant", 2, ["2", "3", "4"], False),
+        ("Ликвидность, раз", 3, ["2", "3", "4"], False),
+        ("Покрытие долговой нагрузки", 3, ["2", "3", "4"], False),
+        ("Численность сотрудников", 4, ["2", "3", "4"], False),
+        ("Складские поставки", 4, ["2", "3", "4"], False),
+        ("Headcount", None, ["2", "3", "4"], False),
+        ("Количество выпущенных изделий", None, ["2", "3", "4"], False),
+        ("Объём отгрузки (units)", None, ["2", "3", "4"], False),
+        ("Число обыкновенных акций", None, ["2", "3", "4"], False),
+        ("Обыкновенные акции в обращении", None, ["2", "3", "4"], False),
+        ("Число акций, шт.", None, ["2", "3", "4"], False),
+        ("Средневзвешенное число обыкновенных акций", None, ["2", "3", "4"], False),
+        (
+            "Средневзвешенное количество обыкновенных акций в обращении",
+            None, ["2", "3", "4"], False,
+        ),
+        ("Weighted average shares outstanding", None, ["2", "3", "4"], False),
+        ("Number of ordinary shares issued", None, ["2", "3", "4"], False),
+        ("Число дней в периоде", None, ["2", "3", "4"], False),
+        ("Days in the period", None, ["2", "3", "4"], False),
+        ("Рентабельность продаж", None, ["2", "3", "4"], False),
+        ("Return on sales", None, ["2", "3", "4"], False),
+        ("Срок погашения", None, ["2", "3", "4"], False),
+        ("Срок погашения, дней", None, ["2", "3", "4"], False),
+        ("Time to maturity", None, ["2", "3", "4"], False),
+        ("Заемное финансирование", None, ["2", "3", "4"], True),
+        ("Валовая прибыль", None, ["2", "3", "4"], True),
+        ("Валовая маржа (факт)", None, ["2", "3", "4"], False),
+        ("Дни просрочки", None, ["2", "3", "4"], False),
+        ("Оборачиваемость запасов, дней", None, ["2", "3", "4"], False),
+        ("Выручка за 30 дней", None, ["2", "3", "4"], True),
+        ("Прибыль дня", None, ["2", "3", "4"], True),
+        ("Базовая прибыль на акцию", None, ["2", "3", "4"], False),
+        ("Сумма маржи", None, ["2", "3", "4"], True),
+        ("Валовая маржа, тыс. руб.", None, ["2", "3", "4"], True),
+        ("Погашение долга", None, ["2", "3", "4"], True),
+        ("Debt maturity repayments", None, ["2", "3", "4"], True),
+        ("Прибыль на акцию", None, ["2", "3", "4"], True),
+        ("Стоимость обыкновенных акций в обращении", None, ["2", "3", "4"], True),
+        ("Earnings per share", None, ["2", "3", "4"], True),
+        ("Shares issued", None, ["2", "3", "4"], True),
+        ("Fair value of weighted average shares outstanding", None, ["2", "3", "4"], True),
+        ("Costs of staffing", None, ["2", "3", "4"], True),
+        ("Экономия на оплате труда", 5, ["2", "3", "4"], True),
+        ("Доля В", 1, ["2", "2", "-2"], False),
+        ("Доля Б", 1, ["-2", "2", "2"], False),
+        ("Проценты к уплате", None, ["2", "3", "4"], True),
+        ("Резерв на обслуживание долга", None, ["2", "3", "4"], True),
+    ]
+    build_xlsx(
+        dest / "source" / "source.xlsx",
+        cell_xfs=[0, 164, 165, 166, 167, 168],
+        num_formats={
+            164: '0.00" ₽";0.00%',
+            165: '0.00"x"',
+            166: '0.00" раз"',
+            167: '0.00 "шт."',
+            168: '0.00_%',
+        },
+        sheets=[SheetSpec("Данные", [
+            *([_text("E3", caption)] if caption else []),
+            *_ruler(6, "B", "DEF"),
+            _text("C6", "Ед. изм."),
+            *[
+                cell
+                for row, (label, style, values, _) in enumerate(cases, 7)
+                for cell in [
+                    _text(f"B{row}", label),
+                    *[
+                        CellSpec(f"{col}{row}", value, style=style)
+                        for col, value in zip("DEF", values, strict=True)
+                    ],
+                ]
+            ],
+        ])],
+    )
+    Pipeline(settings).run(dest, job_id=_JOB, source_filename="dimensions.xlsx")
+    published = json.loads((dest / "context" / "context.json").read_text())
+    keys = {row["label"]: row["row_key"] for b in published["blocks"] for row in b["rows"]}
+    banner_factor = {"тыс. руб.": 1000, "RUBm": 1_000_000}.get(caption or "")
+    with TestClient(create_app(settings)) as client:
+        for label, _, values, monetary in cases:
+            response = client.get(
+                f"/v1/context-jobs/{_JOB}/observations", params={"row_key": keys[label]},
+            )
+            assert response.status_code == 200, response.text
+            observed = response.json()["observations"]
+            assert [item["value"] for item in observed] == values, label
+            factor = (
+                1000 if label == "Валовая маржа, тыс. руб."
+                else banner_factor if monetary else None
+            )
+            kind = "money" if factor else ("count" if label == "Days in the period" else None)
+            for item, value in zip(observed, values, strict=True):
+                assert (
+                    item["unit"]["kind"], item["unit"]["currency"],
+                    item["scale_factor"], item["normalized_value"],
+                ) == (
+                    kind, "RUB" if factor else None,
+                    factor, str(int(value) * factor) if factor else value,
+                ), label
+
+
+@pytest.mark.parametrize("caption", ["тыс. руб.", None])
+@pytest.mark.parametrize(
+    ("marker_format", "rate_label", "expected_kind"),
+    [
+        pytest.param('0.00_$"%"', "Доля проекта", "rate", id="layout-currency"),
+        pytest.param('0.00*₽"%"', "Доля проекта", "rate", id="fill-currency"),
+        pytest.param('0.00" ₽"', "Доля проекта, %", "rate", id="explicit-label"),
+        pytest.param('0.00" ₽"', "Доля проекта", None, id="unresolved-conflict"),
+    ],
+)
+def test_format_spacing_and_explicit_rate_in_published_observations(
+    tmp_path: Path, caption: str | None, marker_format: str,
+    rate_label: str, expected_kind: str | None,
+) -> None:
+    settings = Settings(data_dir=tmp_path, embedded_worker=False, _env_file=None)
+    dest = tmp_path / "sessions" / "local" / "jobs" / _JOB
+    build_xlsx(
+        dest / "source" / "source.xlsx",
+        cell_xfs=[0, 164, 165],
+        num_formats={164: "0.00%", 165: marker_format},
+        sheets=[SheetSpec("Модель", [
+            *([_text("E3", caption)] if caption else []),
+            *_ruler(6, "B", "DEF"),
+            _text("C6", "Ед. изм."),
+            _text("B7", rate_label),
+            CellSpec("D7", "2", style=1),
+            CellSpec("E7", "3", style=2),
+            CellSpec("F7", "4", style=1),
+        ])],
+    )
+    Pipeline(settings).run(dest, job_id=_JOB, source_filename="rate.xlsx")
+    published = json.loads((dest / "context" / "context.json").read_text())
+    [key] = [r["row_key"] for b in published["blocks"] for r in b["rows"]
+             if r["label"] == rate_label]
+    with TestClient(create_app(settings)) as client:
+        response = client.get(f"/v1/context-jobs/{_JOB}/observations", params={"row_key": key})
+    assert response.status_code == 200, response.text
+    observations = response.json()["observations"]
+    assert [item["value"] for item in observations] == ["2", "3", "4"]
+    for item in observations:
+        assert item["normalized_value"] == item["value"]
+        assert item["scale_factor"] is None
+        assert item["unit"]["kind"] == expected_kind
+        assert item["unit"]["currency"] is None
+
+
+@pytest.mark.parametrize("caption", ["тыс. руб.", None])
+def test_currency_conflicts_independent_of_report_scale_eligibility(
+    tmp_path: Path, caption: str | None,
+) -> None:
+    settings = Settings(data_dir=tmp_path, embedded_worker=False, _env_file=None)
+    dest = tmp_path / "sessions" / "local" / "jobs" / _JOB
+    cases = [
+        ("Раскрытие А", [1, 2, 3], None, None),
+        ("Раскрытие Б", [2, 1, 3], None, None),
+        ("Раскрытие В", [1, 3, 0], None, None),
+        ("Раскрытие Г", [1, 2, 0], "money", None),
+        ("Подтверждённый заём", [1, 0, 0], "money", "RUB"),
+    ]
+    build_xlsx(
+        dest / "source" / "source.xlsx",
+        cell_xfs=[0, 164, 165, 166],
+        num_formats={164: '0.00" ₽"', 165: '0.00" $"', 166: '0.00 "шт."'},
+        sheets=[SheetSpec("Модель", [
+            *([_text("E3", caption)] if caption else []),
+            *_ruler(6, "B", "DEF"),
+            _text("C6", "Ед. изм."),
+            *[
+                cell
+                for row, (label, styles, _, _) in enumerate(cases, 7)
+                for cell in [
+                    _text(f"B{row}", label),
+                    *[
+                        CellSpec(f"{col}{row}", "2", style=style)
+                        for col, style in zip("DEF", styles, strict=True)
+                    ],
+                ]
+            ],
+        ])],
+    )
+    Pipeline(settings).run(dest, job_id=_JOB, source_filename="mixed.xlsx")
+    published = json.loads((dest / "context" / "context.json").read_text())
+    keys = {row["label"]: row["row_key"] for b in published["blocks"] for row in b["rows"]}
+    with TestClient(create_app(settings)) as client:
+        for label, _, kind, currency in cases:
+            response = client.get(
+                f"/v1/context-jobs/{_JOB}/observations", params={"row_key": keys[label]},
+            )
+            assert response.status_code == 200, response.text
+            observations = response.json()["observations"]
+            assert [item["value"] for item in observations] == ["2"] * 3, label
+            factor = 1000 if currency == "RUB" and caption else None
+            for item in observations:
+                assert (
+                    item["unit"]["kind"], item["unit"]["currency"], item["scale_factor"],
+                    item["normalized_value"],
+                ) == (kind, currency, factor, "2000" if factor else "2"), label
+
+
+@pytest.mark.parametrize("caption", ["тыс. руб.", None])
+@pytest.mark.parametrize("stream", [False, True])
+def test_explicit_row_unit_survives_lower_priority_format_conflicts(
+    tmp_path: Path, caption: str | None, stream: bool,
+) -> None:
+    settings = Settings(
+        data_dir=tmp_path, embedded_worker=False, graph_stream=stream, json_stream=stream,
+        _env_file=None,
+    )
+    dest = tmp_path / "sessions" / "local" / "jobs" / _JOB
+    # Styles: RUB, USD, real %, physical quantity, literal %, conditional-currency sections.
+    cases = [
+        ("Долг с единицей слева", "млн руб.", (1, 2, 0), ("money", "RUB", 1_000_000)),
+        ("Раскрытие с обратным порядком", "млн руб.", (2, 1, 0), ("money", "RUB", 1_000_000)),
+        ("Итог заимствований (млн руб.)", None, (2, 1, 0), ("money", "RUB", 1_000_000)),
+        ("Outstanding loan, USDm", None, (1, 2, 0), ("money", "USD", 1_000_000)),
+        ("Прямые расходы, тыс. руб.", "млн руб.", (1, 2, 0), ("money", "RUB", 1_000_000)),
+        ("Valuation, USD bn", "руб.", (2, 1, 0), ("money", "RUB", 1)),
+        ("Плата в долларах, млрд долл.", "EUR", (1, 2, 0), ("money", "EUR", 1)),
+        ("Проектный заём", "млн руб.", (1, 3, 4), ("money", "RUB", 1_000_000)),
+        ("Резерв, млн руб.", None, (4, 3, 1), ("money", "RUB", 1_000_000)),
+        ("Доля заёмных средств", "%", (2, 4, 1), ("rate", None, None)),
+        ("Discount rate, %", None, (4, 1, 2), ("rate", None, None)),
+        ("Доля расходов (тыс. руб.), %", None, (1, 3, 2), ("rate", None, None)),
+        ("Мощность", "MWh", (1, 3, 2), ("count", None, None)),
+        ("Площадь объектов с арендой в USD", "м²", (1, 2, 0), (None, None, None)),
+        ("Количество заказов по договорам в USD", "шт.", (2, 1, 0), (None, None, None)),
+        ("Персонал проектов в USD", "чел.", (3, 3, 3), (None, None, None)),
+        ("Площадь объектов по контрактам в USD", "м²", (2, 2, 0), (None, None, None)),
+        ("Мощность проектов в USD", "MWh", (1, 2, 3), ("count", None, None)),
+        ("Годовая выработка, MWh", None, (2, 4, 1), ("count", None, None)),
+        ("Доля резерва, %", "млн руб.", (1, 2, 0), ("money", "RUB", 1_000_000)),
+        ("Прочие обязательства", None, (1, 2, 0), ("money", None, None)),
+        ("Прочие активы", None, (2, 1, 0), ("money", None, None)),
+        ("Оценка состава", None, (3, 4, 0), (None, None, None)),
+        ("Вспомогательный ряд", None, (4, 3, 0), (None, None, None)),
+        ("Оценка остатка", None, (3, 1, 4), (None, None, None)),
+        ("Корректировка расходов", None, (4, 1, 3), (None, None, None)),
+        ("Средства без конфликта", None, (5, 6, 1),
+         ("money", "RUB", 1_000 if caption else None)),
+        ("Доля с оформлением", "млн руб.", (3, 3, 3), ("rate", None, None)),
+    ]
+    build_xlsx(
+        dest / "source" / "source.xlsx",
+        cell_xfs=[0, 164, 165, 166, 167, 168, 169],
+        num_formats={
+            164: '0.00" ₽"',
+            165: '0.00" $"',
+            166: '0.00%',
+            167: '0.00" шт."',
+            168: '0.00 ₽" 100%"',
+            169: '0.00 ₽;0.00 $;0.00%;@" USD"',
+        },
+        sheets=[SheetSpec("Балансы", [
+            *([_text("E3", caption)] if caption else []),
+            _text("M3", "USDm"),
+            *_ruler(6, "B", "DEF"),
+            _text("C6", "Ед. изм."),
+            *_ruler(6, "J", "LMN"),
+            *[
+                cell
+                for row, (label, own_unit, styles, _) in enumerate(cases, 7)
+                for cell in [
+                    _text(f"B{row}", label),
+                    *([_text(f"C{row}", own_unit)] if own_unit else []),
+                    *[
+                        CellSpec(f"{col}{row}", str(i), style=style)
+                        for i, (col, style) in enumerate(zip("DEF", styles, strict=True), 2)
+                    ],
+                ]
+            ],
+            *_amount(7, "J", "LMN", "Neighbor borrowing", style=2),
+            *_amount(8, "J", "LMN", "Neighbor reserve", style=2),
+        ])],
+    )
+    Pipeline(settings).run(dest, job_id=_JOB, source_filename="precedence.xlsx")
+    published = json.loads((dest / "context" / "context.json").read_text())
+    keys = {
+        line["label"]: line["row_key"] for block in published["blocks"] for line in block["rows"]
+    }
+    with TestClient(create_app(settings)) as client:
+        for row, (label, _, _, (kind, currency, factor)) in enumerate(cases, 7):
+            response = client.get(
+                f"/v1/context-jobs/{_JOB}/observations", params={"row_key": keys[label]},
+            )
+            assert response.status_code == 200, response.text
+            observed = response.json()["observations"]
+            assert [item["source"]["cell"] for item in observed] == [f"{c}{row}" for c in "DEF"]
+            assert [item["period_id"] for item in observed] == ["2023", "2024", "2025"]
+            for i, item in enumerate(observed, 2):
+                assert item["value"] == str(i), label
+                assert item["normalized_value"] == str(i * (factor or 1)), label
+                assert (item["unit"]["kind"], item["unit"]["currency"], item["scale_factor"]) == (
+                    kind, currency, factor,
+                ), label
+        neighbor = client.get(
+            f"/v1/context-jobs/{_JOB}/observations", params={"row_key": keys["Neighbor borrowing"]},
+        )
+        assert neighbor.status_code == 200, neighbor.text
+        assert [
+            (item["source"]["cell"], item["unit"]["currency"], item["scale_factor"])
+            for item in neighbor.json()["observations"]
+        ] == [(f"{col}7", "USD", 1_000_000) for col in "LMN"]
+
+
+@pytest.mark.parametrize("caption", ["тыс. руб.", "USDm"])
+def test_report_money_does_not_override_general_format_noncurrency_dimensions(
+    tmp_path: Path, caption: str,
+) -> None:
+    settings = Settings(data_dir=tmp_path, embedded_worker=False, _env_file=None)
+    dest = tmp_path / "sessions" / "local" / "jobs" / _JOB
+    dimensionless = [
+        "Маржа EBITDA", "Валовая маржа", "EBITDA рентабельность",
+        "Рентабельность активов", "Рентабельность собственного капитала (ROE)",
+        "Gross margin", "EBITDA margin", "Operating profit margin", "ROA",
+        "Return on invested capital (ROIC)", "Число магазинов", "Number of outlets",
+        "Площадь торговых помещений, м2", "Площадь, кв. м", "Площадь, м^2",
+        "Retail area (m²)", "Retail area, sq. m", "Retail area, sqm",
+        "Объём продаж, куб. м", "Продажи, м3", "Volume (m³)", "Storage, cu. m",
+        "Срок погашения", "Срок погашения кредита",
+        "Time to maturity", "Time to maturity of the notes",
+        "Срок погашения, лет", "Time to maturity (in years)",
+        "Diluted weighted average number of shares",
+        "Basic weighted average number of ordinary shares",
+        "Weighted average number of diluted shares",
+        "Weighted average number of basic ordinary shares",
+    ]
+    money = [
+        "Сумма маржи по контрактам", "Gross margin amount", "EBITDA margin contribution",
+        "Затраты на 1 м2", "Стоимость площади", "Выручка", "Borrowing balance",
+        "Сумма к погашению", "Amount due at maturity",
+        "Срок погашения: свыше 5 лет", "Time to maturity: over 60 mo.",
+        "Time to maturity: more than 5 years", "Срок погашения: от 1 до 5 лет",
+        "Срок погашения: до одного года", "Срок погашения: до 1 года включительно",
+        "Срок погашения: 5 лет и более", "Time to maturity: within one year",
+        "Time to maturity: from one to five years",
+        "Срок погашения: от одного года до пяти лет",
+        "Time to maturity: 60 months or more", "Time to maturity: 12+ months",
+        "Fair value of diluted weighted average number of shares",
+        "Fair value of weighted average number of diluted shares",
+        "Earnings per weighted average number of diluted shares",
+    ]
+    cases = [
+        *[(label, None, 0) for label in dimensionless],
+        *[(label, None, 0) for label in money],
+        ("Gross margin, USD bn", None, 0),
+        ("Operating margin, standalone", "тыс. руб.", 0),
+        ("Срок погашения займа", "тыс. руб.", 0),
+        ("Рентабельность продаж, %", None, 0),
+        ("Другой показатель", None, 1),
+        ("Отгрузка", None, 2),
+        ("Объём отгрузки", None, 3),
+        ("Площадь", None, 4),
+        ("Storage volume", None, 5),
+    ]
+    build_xlsx(
+        dest / "source" / "source.xlsx",
+        cell_xfs=[0, 164, 165, 166, 167, 168],
+        num_formats={
+            164: '0.00"m2"', 165: '0.00" куб. м"', 166: '0.00" тыс. шт."',
+            167: '0.00" тыс. м²"', 168: '0.00" million cubic meters"',
+        },
+        sheets=[SheetSpec("Модель", [
+            _text("E3", caption),
+            *_ruler(6, "B", "DEF"),
+            _text("C6", "Ед. изм."),
+            *[
+                cell
+                for row, (label, own_unit, style) in enumerate(cases, 7)
+                for cell in [
+                    _text(f"B{row}", label),
+                    *([_text(f"C{row}", own_unit)] if own_unit else []),
+                    *[CellSpec(f"{c}{row}", value, style=style)
+                      for c, value in zip("DEF", ("3", "5", "7"), strict=True)],
+                ]
+            ],
+        ])],
+    )
+    Pipeline(settings).run(dest, job_id=_JOB, source_filename="dimensions.xlsx")
+    published = json.loads((dest / "context" / "context.json").read_text())
+    keys = {r["label"]: r["row_key"] for b in published["blocks"] for r in b["rows"]}
+    assert set(keys) == {label for label, _, _ in cases}
+    currency, factor = ("RUB", 1000) if caption.startswith("тыс.") else ("USD", 1_000_000)
+    expected = {
+        **{label: (None, None, None) for label in dimensionless},
+        **{label: ("money", currency, factor) for label in money},
+        "Gross margin, USD bn": ("money", "USD", 1_000_000_000),
+        "Operating margin, standalone": ("money", "RUB", 1000),
+        "Срок погашения займа": ("money", "RUB", 1000),
+        "Рентабельность продаж, %": ("rate", None, None),
+        "Time to maturity (in years)": ("years", None, None),
+        "Другой показатель": (None, None, None),
+        "Отгрузка": (None, None, None),
+        "Объём отгрузки": (None, None, None),
+        "Площадь": (None, None, None),
+        "Storage volume": (None, None, None),
+    }
+    with TestClient(create_app(settings)) as client:
+        for label, _, _ in cases:
+            response = client.get(
+                f"/v1/context-jobs/{_JOB}/observations", params={"row_key": keys[label]},
+            )
+            assert response.status_code == 200, response.text
+            observations = response.json()["observations"]
+            assert [item["value"] for item in observations] == ["3", "5", "7"]
+            for item in observations:
+                assert (
+                    item["unit"]["kind"], item["unit"]["currency"], item["scale_factor"],
+                ) == expected[label], label
+                factor = expected[label][2] or 1
+                assert item["normalized_value"] == str(int(item["value"]) * factor), label
+
+
+@pytest.mark.parametrize("stream", [False, True])
+@pytest.mark.parametrize("depth", [0, 1])
+def test_money_copy_inherits_per_physical_cell(
+    tmp_path: Path, stream: bool, depth: int, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    settings = Settings(
+        data_dir=tmp_path, embedded_worker=False, graph_stream=stream, json_stream=stream,
+        _env_file=None,
+    )
+    dest = tmp_path / "sessions" / "local" / "jobs" / _JOB
+    book = shared_book_dir(tmp_path, _JOB) if depth else dest
+    build_xlsx(
+        book / "source" / "source.xlsx",
+        cell_xfs=[0, 9, 164, 165, 166, 167, 168, 169, 170, 171, 172, 173],
+        num_formats={
+            164: '0.00 $', 165: '0.00 "м²"',
+            166: '0.00"млн руб."', 167: '0.00 "RUB million"',
+            168: '0.00 "RUB\'000"',
+            169: '0.00 "тыс. руб.";0.00 "млн руб."',
+            170: '0.00 "RUB million / RUB thousand"',
+            171: '0.00"млн"',
+            172: '0.00 "thousand"',
+            173: '0.00 "million"',
+        },
+        sheets=[
+            SheetSpec("Отчёт", [
+                _text("E3", "тыс. руб."),
+                *_ruler(8, "B", "DEF"),
+                _text("C8", "Ед. изм."),
+                *_amount(9, "B", "DEF", "Долг"),
+                _text("B10", "Другой долг"),
+                _text("C10", "руб."),
+                *[CellSpec(f"{col}10", "2") for col in "DEF"],
+                _text("B11", "Источник текста"),
+                _text("D11", "Closed"),
+                _text("B12", "Отчёт с форматом другого масштаба"),
+                CellSpec("D12", "2", style=5),
+                CellSpec("E12", "3"),
+                CellSpec("F12", "4"),
+                _text("B13", "Номинал источника без валюты"),
+                CellSpec("D13", "2", style=9),
+                CellSpec("E13", "3"),
+                CellSpec("F13", "4"),
+            ]),
+            SheetSpec("Раскрытия", [
+                *_ruler(8, "B", "DEF"),
+                _text("C8", "Ед. изм."),
+                _text("B9", "Заём"),
+                CellSpec("D9", "2", formula="'Отчёт'!D9"),
+                CellSpec("E9", "2", formula="'Отчёт'!E10"),
+                CellSpec("F9", "5", formula="'Отчёт'!F9"),
+                _text("B10", "Валюта раскрытия"),
+                CellSpec("D10", "2", formula="'Отчёт'!D9", style=2),
+                CellSpec("E10", "3", formula="'Отчёт'!E9"),
+                CellSpec("F10", "4"),
+                _text("B11", "Ставка"),
+                CellSpec("D11", "2", formula="'Отчёт'!D9", style=1),
+                CellSpec("E11", "3", formula="'Отчёт'!E9"),
+                CellSpec("F11", "4", style=2),
+                _text("B12", "Единица раскрытия"),
+                _text("C12", "млн руб."),
+                CellSpec("D12", "2", formula="'Отчёт'!D9"),
+                CellSpec("E12", "3"),
+                CellSpec("F12", "4"),
+                _text("B13", "Площадь раскрытия"),
+                _text("C13", "м²"),
+                CellSpec("D13", "2", formula="'Отчёт'!D9", style=3),
+                CellSpec("E13", "3"),
+                CellSpec("F13", "4"),
+                _text("B14", "Параметр хранилища"),
+                _text("B15", "Статус"),
+                _text("D14", "Closed"),
+                _text("D15", "Closed"),
+                _text("B16", "Условная копия"),
+                CellSpec("D16", "2", formula="IF(D14=D15,'Отчёт'!D9,'Отчёт'!D10)"),
+                CellSpec("E16", "3", formula="+IF(D14=D15,'Отчёт'!D11,'Отчёт'!E9)"),
+                CellSpec("F16", "4", formula="'Отчёт'!F9+0"),
+                _text("B17", "Номинал из активного формата"),
+                CellSpec("D17", "2", formula="'Отчёт'!D9", style=4),
+                CellSpec("E17", "3", formula="'Отчёт'!E9", style=6),
+                CellSpec("F17", "4", formula="'Отчёт'!F9", style=7),
+                _text("B18", "Номинал в источнике"),
+                CellSpec("D18", "2", formula="'Отчёт'!D12"),
+                CellSpec("E18", "3", formula="'Отчёт'!E9", style=8),
+                CellSpec("F18", "4", formula="'Отчёт'!F9", style=5),
+                _text("B19", "Номинал копии без валюты"),
+                CellSpec("D19", "2", formula="'Отчёт'!D9", style=9),
+                CellSpec("E19", "3", formula="'Отчёт'!E9", style=10),
+                CellSpec("F19", "4", formula="'Отчёт'!F9", style=11),
+                _text("B20", "Копия источника без валюты"),
+                CellSpec("D20", "2", formula="'Отчёт'!D13"),
+                CellSpec("E20", "3", formula="'Отчёт'!E9"),
+                CellSpec("F20", "4", formula="'Отчёт'!F9"),
+                _text("B21", "Вторая копия"),
+                CellSpec("D21", "2", formula="D9"),
+                CellSpec("E21", "2", formula="E9"),
+                CellSpec("F21", "4"),
+            ]),
+        ],
+    )
+    Pipeline(settings).run(dest, job_id=_JOB, source_filename="synthetic.xlsx", shared_dir=book)
+    context = json.loads((dest / "context" / "context.json").read_text())
+    rows = [
+        r["row_key"] for block in context["blocks"] for r in block["rows"]
+        if r["sheet"] == "Раскрытия" and r["row"] in {9, 10, 11, 12, 13, 16, 17, 18, 19, 20, 21}
+    ]
+    assert len(rows) == 11
+    uri = f"/v1/context-jobs/{_JOB}/observations"
+    params = {"row_key": rows, "limit": 48, "precedent_depth": depth}
+    with TestClient(create_app(settings)) as client:
+        response = client.get(uri, params=params)
+        head = client.head(uri, params=params)
+        cached = client.get(
+            uri, params=params, headers={"If-None-Match": head.headers["etag"]}
+        )
+        source = client.get(uri, params={"q": "Отчёт с форматом другого масштаба"})
+    assert source.status_code == 200, source.text
+    original = next(
+        item for item in source.json()["observations"] if item["source"]["cell"] == "D12"
+    )
+    # The active format names millions and the banner names thousands.
+    assert (
+        original["unit"]["kind"], original["unit"]["currency"], original["unit"]["scale"],
+        original["scale_factor"], original["normalized_value"],
+    ) == ("money", "RUB", None, None, "2")
+    assert response.status_code == 200, response.text
+    assert head.headers["etag"] == response.headers["etag"]
+    assert cached.status_code == 304
+    values = {item["source"]["cell"]: item for item in response.json()["observations"]}
+    if depth:
+        assert [item["cell"] for item in values["D9"]["formula"]["precedents"]] == ["D9"]
+    expected = {
+        "D9": ("2", "RUB", 1000, "2000"),
+        "E9": ("2", "RUB", 1, "2"),
+        "F9": ("5", None, None, "5"),
+        "D10": ("2", "USD", None, "2"),
+        "E10": ("3", "USD", None, "3"),
+        "D11": ("2", None, None, "2"),
+        "E11": ("3", "RUB", 1000, "3000"),
+        "D12": ("2", "RUB", 1000000, "2000000"),
+        "D13": ("2", None, None, "2"),
+        "D16": ("2", "RUB", 1000, "2000"),
+        "E16": ("3", None, None, "3"),
+        "F16": ("4", None, None, "4"),
+        "D17": ("2", "RUB", None, "2"),
+        "E17": ("3", "RUB", 1000, "3000"),
+        "F17": ("4", "RUB", 1000, "4000"),
+        "D18": ("2", "RUB", None, "2"),
+        "E18": ("3", "RUB", None, "3"),
+        "F18": ("4", "RUB", None, "4"),
+        "D19": ("2", None, None, "2"),
+        "E19": ("3", "RUB", 1000, "3000"),
+        "F19": ("4", None, None, "4"),
+        # D13 is RUB with the banner scale unset. The copy keeps that currency.
+        "D20": ("2", "RUB", None, "2"),
+        "E20": ("3", "RUB", 1000, "3000"),
+        "D21": ("2", "RUB", 1000, "2000"),
+        "E21": ("2", "RUB", 1, "2"),
+    }
+    assert {
+        addr: (
+            values[addr]["value"], values[addr]["unit"]["currency"],
+            values[addr]["scale_factor"], values[addr]["normalized_value"],
+        )
+        for addr in expected
+    } == expected
+    graph = json.loads((dest / "graph/graph.json").read_text())
+    links = {item["cell"]: item for item in graph["links"]}
+    assert links["Раскрытия!D9"]["value_source_cell"] == "Отчёт!D9"
+    assert links["Раскрытия!D16"]["value_source_cell"] == "Отчёт!D9"
+    assert links["Раскрытия!D21"]["value_source_cell"] == "Раскрытия!D9"
+    assert "value_source_cell" not in links["Раскрытия!E16"]
+
+    # A changed IR cache invalidates the old HTTP representation, even at
+    # precedent_depth=0 and without changing the graph or context stamp.
+    cells = book / "ir/cells.parquet"
+    original = pq.read_table(cells)
+    changed = original.to_pylist()
+    for cell in changed:
+        if (cell["sheet"], cell["addr"]) == ("Отчёт", "D9"):
+            cell["cached_value"] = "8"
+        elif (cell["sheet"], cell["addr"]) == ("Раскрытия", "E9"):
+            cell["formula_raw"] = "'Отчёт'!D10"
+    replacement = cells.with_name("next-cells.parquet")
+    pq.write_table(pa.Table.from_pylist(changed, schema=original.schema), replacement)
+    copy_caches = observations.copy_caches
+    reads = 0
+
+    def replace_during_projection(path, links):
+        nonlocal reads
+        found = copy_caches(path, links)
+        reads += 1
+        if reads == 1:
+            replacement.replace(cells)
+        return found
+
+    monkeypatch.setattr(observations, "copy_caches", replace_during_projection)
+    with TestClient(create_app(settings)) as client:
+        raced = client.get(uri, params=params)
+        assert reads == 2  # First body was discarded, then rebuilt from the new snapshot.
+        # An old validator must miss; a new one and HEAD need only file metadata.
+        after = client.get(
+            uri, params=params, headers={"If-None-Match": response.headers["etag"]}
+        )
+        after_head = client.head(uri, params=params)
+        refreshed = client.get(uri, params=params, headers={"If-None-Match": after.headers["etag"]})
+    assert reads == 3
+    assert refreshed.status_code == 304 and not refreshed.content
+    assert raced.headers["etag"] == after.headers["etag"] and raced.content == after.content
+    assert after.status_code == 200
+    assert after.headers["etag"] == after_head.headers["etag"] != response.headers["etag"]
+    copies = {item["source"]["cell"]: item for item in after.json()["observations"]}
+    assert copies["D9"]["normalized_value"] == "2"
+    assert copies["D9"]["scale_factor"] is None
+    assert copies["D9"]["unit"]["currency"] is None
+    assert copies["E9"]["scale_factor"] is None  # Old graph still points to E10.
+    assert copies["D21"]["scale_factor"] is None
+    assert copies["D21"]["normalized_value"] == "2"
+
+
+def _chain_cell(
+    row: int,
+    cache: str | None,
+    formula: str,
+    *,
+    style: int | None = None,
+    empty: bool = False,
+    error: bool = False,
+    text: bool = False,
+) -> CellSpec:
+    if empty:
+        return CellSpec(f"D{row}", formula=formula, empty_cache=True)
+    if error:
+        return CellSpec(f"D{row}", "#N/A", type="e", formula=formula)
+    if text:
+        return CellSpec(f"D{row}", cache, type="str", formula=formula)
+    return CellSpec(f"D{row}", cache, formula=formula, style=style)
+
+
+@pytest.mark.parametrize("stream", [False, True])
+def test_second_copy_keeps_a_compatible_scale_and_stops_on_conflict(
+    tmp_path: Path, stream: bool,
+) -> None:
+    """A currency-only middle cell can see the banner. A conflict cannot."""
+    settings = Settings(
+        data_dir=tmp_path, embedded_worker=False, graph_stream=stream, json_stream=stream,
+        _env_file=None,
+    )
+    dest = tmp_path / "sessions" / "local" / "jobs" / _JOB
+    hops = [
+        (9, "Совместимая", "2", "'Отчёт'!D9", 1, False, False, False),
+        (10, "Конфликт кэша", "7", "'Отчёт'!D9", None, False, False, False),
+        (11, "Миллионы", "2", "'Отчёт'!D9", 2, False, False, False),
+        (12, "Отображение", "2", "'Отчёт'!D9", 3, False, False, False),
+        (13, "Своя единица", "2", "'Отчёт'!D9", None, False, False, False),
+        (14, "Группировка", "2", "'Отчёт'!D9", 4, False, False, False),
+        (15, "Общая", "2", "'Отчёт'!D9", None, False, False, False),
+        (16, "Пустой кэш", None, "'Отчёт'!D9", None, True, False, False),
+        (17, "Ошибка", None, "'Отчёт'!D9", None, False, True, False),
+        (18, "Текст", "2,00", "'Отчёт'!D9", None, False, False, True),
+        (19, "Десятичный кэш", "2.00", "'Отчёт'!D9", None, False, False, False),
+        (20, "Европейская копия", "2", "'Отчёт'!D10", 5, False, False, False),
+        (21, "Американская копия", "2", "'Отчёт'!D11", 6, False, False, False),
+    ]
+    build_xlsx(
+        dest / "source" / "source.xlsx",
+        cell_xfs=[0, 164, 165, 166, 167, 168, 169],
+        num_formats={
+            164: '0.00 "RUB"',
+            165: '0.00"млн"',
+            166: "0.0,",
+            167: "#,##0.00",
+            168: '0.00 "EUR"',
+            169: '0.00 "USD"',
+        },
+        sheets=[
+            SheetSpec("Отчёт", [
+                _text("E3", "тыс. руб."),
+                *_ruler(8, "B", "D"),
+                _text("C8", "Ед. изм."),
+                _text("B9", "Долг"),
+                CellSpec("D9", "2"),
+                _text("B10", "Долг EUR"),
+                _text("C10", "EURk"),
+                CellSpec("D10", "2"),
+                _text("B11", "Долг USD"),
+                _text("C11", "USDk"),
+                CellSpec("D11", "2"),
+            ]),
+            SheetSpec("Раскрытие", [
+                *_ruler(8, "B", "D"),
+                _text("C8", "Ед. изм."),
+                *[
+                    cell
+                    for row, label, cache, formula, style, empty, error, text in hops
+                    for cell in [
+                        _text(f"B{row}", label),
+                        *([_text(f"C{row}", "EURm")] if label == "Своя единица" else []),
+                        _chain_cell(
+                            row, cache, formula, style=style, empty=empty, error=error, text=text,
+                        ),
+                    ]
+                ],
+            ]),
+            SheetSpec("Сверка", [
+                *_ruler(8, "B", "D"),
+                *[
+                    cell
+                    for row, label, *_rest in hops
+                    for cell in [
+                        _text(f"B{row}", label),
+                        CellSpec(f"D{row}", "2", formula=f"Раскрытие!D{row}"),
+                    ]
+                ],
+            ]),
+        ],
+    )
+    Pipeline(settings).run(dest, job_id=_JOB, source_filename="copy-chain.xlsx")
+    published = json.loads((dest / "context" / "context.json").read_text())
+    rows = {
+        (row["sheet"], row["label"]): row
+        for block in published["blocks"]
+        for row in block["rows"]
+    }
+    own = rows["Раскрытие", "Своя единица"]
+    assert (own["unit"], own["hints"]["currency"], own["scale_factor"]) == (
+        "money", "EUR", 1_000_000,
+    )
+    # The inherited multiplier stays off context.json.
+    assert rows["Сверка", "Общая"]["scale_factor"] is None
+    keys = [row["row_key"] for row in rows.values() if row["label"] in {hop[1] for hop in hops}]
+    with TestClient(create_app(settings)) as client:
+        response = client.get(
+            f"/v1/context-jobs/{_JOB}/observations",
+            params={"row_key": keys, "limit": 48},
+        )
+    assert response.status_code == 200, response.text
+    found = {
+        (item["source"]["sheet"], item["label"]): (
+            item["value"], item["unit"]["currency"], item["scale_factor"], item["normalized_value"],
+        )
+        for item in response.json()["observations"]
+    }
+    inherited = ("2", "RUB", 1000, "2000")
+    raw = ("2", None, None, "2")
+    expected = {
+        ("Раскрытие", "Совместимая"): inherited,
+        ("Сверка", "Совместимая"): inherited,
+        ("Раскрытие", "Конфликт кэша"): ("7", None, None, "7"),
+        ("Сверка", "Конфликт кэша"): raw,
+        ("Сверка", "Миллионы"): raw,
+        ("Сверка", "Отображение"): raw,
+        ("Сверка", "Своя единица"): raw,
+        ("Раскрытие", "Группировка"): inherited,
+        ("Сверка", "Группировка"): inherited,
+        ("Раскрытие", "Общая"): inherited,
+        ("Сверка", "Общая"): inherited,
+        ("Сверка", "Пустой кэш"): raw,
+        ("Сверка", "Ошибка"): raw,
+        ("Сверка", "Текст"): raw,
+        ("Раскрытие", "Десятичный кэш"): ("2.00", "RUB", 1000, "2000"),
+        ("Сверка", "Десятичный кэш"): inherited,
+        ("Раскрытие", "Европейская копия"): ("2", "EUR", 1000, "2000"),
+        ("Сверка", "Европейская копия"): ("2", "EUR", 1000, "2000"),
+        ("Раскрытие", "Американская копия"): ("2", "USD", 1000, "2000"),
+        ("Сверка", "Американская копия"): ("2", "USD", 1000, "2000"),
+    }
+    assert {key: found[key] for key in expected} == expected
+    middle_millions = found["Раскрытие", "Миллионы"]
+    assert middle_millions[2] != 1000 and middle_millions[3] != "2000"
+    assert found["Раскрытие", "Своя единица"][1:] == ("EUR", 1_000_000, "2000000")
+    graph = json.loads((dest / "graph" / "graph.json").read_text())
+    links = {item["cell"]: item for item in graph["links"]}
+    assert links["Раскрытие!D9"]["value_source_cell"] == "Отчёт!D9"
+    assert links["Раскрытие!D19"]["value_source_cell"] == "Отчёт!D9"
+    assert links["Раскрытие!D16"]["value_source_cell"] == "Отчёт!D9"
+    assert "Отчёт!D9" in links["Раскрытие!D10"]["refs"]
+    assert "value_source_cell" not in links["Раскрытие!D10"]
+    assert "value_source_cell" not in links["Сверка!D10"]
+    assert "value_source_cell" not in links["Раскрытие!D17"]
+    assert "value_source_cell" not in links["Раскрытие!D18"]

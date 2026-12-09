@@ -372,6 +372,13 @@ def test_observation_precedents_match_graph_trace(
     restored = refresh(raw, reads=published)
     assert inputs(restored) == inputs(changed_edge)
 
+    # At depth zero, trace-only index/edge changes do not invalidate the response.
+    parquet_reads.clear()
+    for method in (client.get, client.head):
+        cached = method(path, params=selector, headers={"If-None-Match": plain.headers["etag"]})
+        assert cached.status_code == 304 and cached.headers["etag"] == plain.headers["etag"]
+    assert not parquet_reads
+
     replace(
         cells, "cached_value",
         predicate=lambda row: row["sheet"] == "Assumptions" and row["addr"] == "E6",
@@ -380,11 +387,14 @@ def test_observation_precedents_match_graph_trace(
     changed_cell = refresh(restored, reads=published)
     assert any(item["cell"] == "E6" and item["value"] == "4" for item in inputs(changed_cell))
 
-    # A conditional depth-0 request and the passport ignore all Parquet changes.
+    # The non-trace projection can now verify monetary copies against IR cells.
     parquet_reads.clear()
+    new_plain = client.get(path, params=selector, headers={"If-None-Match": plain.headers["etag"]})
+    assert new_plain.status_code == 200 and new_plain.headers["etag"] != plain.headers["etag"]
+    assert new_plain.content == plain.content
     for method in (client.get, client.head):
-        cached = method(path, params=selector, headers={"If-None-Match": plain.headers["etag"]})
-        assert cached.status_code == 304 and cached.headers["etag"] == plain.headers["etag"]
+        cached = method(path, params=selector, headers={"If-None-Match": new_plain.headers["etag"]})
+        assert cached.status_code == 304 and cached.headers["etag"] == new_plain.headers["etag"]
     current_summary = client.get(f"{job}/summary")
     assert current_summary.content == summary.content
     assert current_summary.headers["etag"] == summary.headers["etag"]
