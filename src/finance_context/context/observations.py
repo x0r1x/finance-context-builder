@@ -6,6 +6,7 @@ from collections.abc import Callable, Sequence
 from pathlib import Path
 
 from finance_context.context.copy_units import copy_caches, inherit_copy_unit
+from finance_context.context.series import scale_factor_for
 from finance_context.excel.a1 import format_addr, parse_addr, value_coord
 from finance_context.graph.models import FormulaLink
 from finance_context.labels import own_label_contains
@@ -98,7 +99,17 @@ def _inherit_copy_units(
     }
     if not targets:
         return
-    copies = [link for link in links if link.cell in targets and link.value_source_cell]
+    source_of = {
+        link.cell: link.value_source_cell for link in links if link.value_source_cell
+    }
+    needed = set(targets)
+    pending = list(targets)
+    while pending:
+        parent = source_of.get(pending.pop())
+        if parent and parent not in needed:
+            needed.add(parent)
+            pending.append(parent)
+    copies = [link for link in links if link.cell in needed and link.value_source_cell]
     cells, confirmed = copy_caches(cell_cache, copies)
     proven = {
         link.cell: link.value_source_cell for link in copies
@@ -106,14 +117,63 @@ def _inherit_copy_units(
     }
     if not proven:
         return
-    source_views = _copy_source_views(context, axes, set(proven.values()))
+    origins = {
+        cell for target in targets for cell in _proven_sources(target, proven)
+    }
+    source_views = _copy_source_views(context, axes, origins)
     for item, row in selected:
         target_id = _cell_id(item)
-        origin = proven.get(target_id)
+        origin = _money_context_origin(target_id, proven, source_views)
         if origin is not None and origin in cells and target_id in cells:
             inherit_copy_unit(
                 item, row, cells[target_id], source_views.get(origin, ()), cells[origin]
             )
+
+
+def _proven_sources(start: str, proven: dict[str, str]) -> list[str]:
+    """Follow confirmed copies. A visited set stops a cycle."""
+    seen: set[str] = set()
+    chain: list[str] = []
+    current = proven.get(start)
+    while current and current not in seen:
+        seen.add(current)
+        chain.append(current)
+        current = proven.get(current)
+    return chain
+
+
+def _money_context_origin(
+    start: str,
+    proven: dict[str, str],
+    views: dict[str, list[tuple[Observation, BlockRow]]],
+) -> str | None:
+    """First context cell on the copy chain that already publishes one money unit.
+
+    Scale is not written back onto the intermediate copy, so a second copy
+    has to walk past a context row that has no measurement of its own.
+    """
+    for cell in _proven_sources(start, proven):
+        units = {
+            (source.unit.kind, source.unit.currency, source.unit.scale, source.scale_factor)
+            for source, _row in views.get(cell, ())
+            if source.value is not None
+        }
+        if len(units) > 1:
+            return None
+        if not units:
+            continue
+        kind, currency, scale, factor = next(iter(units))
+        if (
+            kind == "money"
+            and currency is not None
+            and scale is not None
+            and factor is not None
+            and scale_factor_for(scale) == factor
+        ):
+            return cell
+        if (kind, currency, scale, factor) != (None, None, None, None):
+            return None
+    return None
 
 
 def _copy_source_views(

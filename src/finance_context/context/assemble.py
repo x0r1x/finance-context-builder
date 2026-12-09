@@ -11,6 +11,7 @@ from finance_context.context.measure import (
     _number_format_currencies,
     _observed_numeric_formats,
     _parse_text,
+    format_named_scales,
     is_physical_unit_caption,
     parse_measure,
 )
@@ -239,7 +240,9 @@ def _resolved_hints(
     unit_text may be inherited, while unit_from_cell is strictly local.
     Conflicting formats cannot author a row-wide measurement. Keep
     the established percent-format override for a monetary caption when
-    the active formats do not disagree on dimension.
+    the active formats do not disagree on dimension. A named scale in
+    those sections blocks the banner multiplier unless it is exactly
+    the banner's own scale.
     """
     # A dedicated dimension marker is stronger evidence than a currency
     # mentioned in the caption or inherited from styles. Do not use the
@@ -297,6 +300,14 @@ def _resolved_hints(
         return RowHints(unit="money")
     if use_report_unit and not dimension_marker:
         report = parse_measure(report_unit)
+        named_scales = frozenset(
+            scale
+            for fmt in formats
+            for scale in format_named_scales(fmt, report.currency or "")
+        )
+        # One row has one scale. A displayed denomination that is not the
+        # banner's scale leaves the multiplier unset instead of picking either.
+        scale_conflict = bool(named_scales) and named_scales != {report.scale}
         if (
             hinted.unit in (None, "money")
             and (not currencies or currencies == {report.currency})
@@ -306,7 +317,11 @@ def _resolved_hints(
                 _display_scales(fmt) for fmt in formats
             )
         ):
-            hinted = report
+            hinted = (
+                Measure(unit="money", currency=report.currency, per=hinted.per)
+                if scale_conflict
+                else report
+            )
     if hinted.unit == "money" and _percent_formatted(formats):
         hinted = Measure(unit="rate")
     # Preserve the existing composition when styles agree. It can combine

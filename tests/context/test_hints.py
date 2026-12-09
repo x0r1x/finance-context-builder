@@ -34,6 +34,28 @@ def test_percent_format_replaces_only_a_money_caption() -> None:
     assert money.unit == "rate"
 
 
+def test_named_format_scale_blocks_a_different_report_banner() -> None:
+    row = LayoutRow(row=12, label="Отчёт с форматом другого масштаба", kind="fact")
+    conflict = _resolved_hints(
+        row,
+        number_formats=[('0.00"млн руб."', "2"), ("General", "3")],
+        report_unit="тыс. руб.",
+    )
+    assert (conflict.unit, conflict.currency, conflict.scale) == ("money", "RUB", None)
+    same = _resolved_hints(
+        LayoutRow(row=9, label="Долг", kind="fact"),
+        number_formats=[('0.00 "тыс. руб."', "2")],
+        report_unit="тыс. руб.",
+    )
+    assert (same.unit, same.currency, same.scale) == ("money", "RUB", "k")
+    bare = _resolved_hints(
+        LayoutRow(row=9, label="Долг", kind="fact"),
+        number_formats=[("General", "2")],
+        report_unit="тыс. руб.",
+    )
+    assert (bare.unit, bare.currency, bare.scale) == ("money", "RUB", "k")
+
+
 def test_k_pound_in_label_sets_money_gbp() -> None:
     row = LayoutRow(row=10, label="Revenue k£", kind="fact")
     hints = _resolved_hints(row, unit_from_cell=None)

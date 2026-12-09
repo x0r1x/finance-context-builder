@@ -37,6 +37,8 @@ def report_units(
     occupied data. Repeated period *labels* aren't evidence of shared units.
     A ruler that links back to another can inherit from it, but a local
     declaration wins and contradictory local declarations stop inheritance.
+    A corner caption on the header row stays on that ruler's own path and
+    is still what a copied ruler inherits.
     """
     from finance_context.context.measure import Measure, parse_measure
 
@@ -113,14 +115,19 @@ def report_units(
                 continue
             found[owner.block.block_id].append((measure, caption, on_axis))
 
+    # On-axis corners stay off the first block's report_units so its
+    # non-fact rows keep the header-unit path. A copied ruler still reads them.
+    inheritable: dict[str, list[str]] = {}
     for band in sorted(bands, key=lambda item: item.header):
         local = found.get(band.block.block_id, [])
         if local:
             by_measure = {measure: text for measure, text, _on_axis in local}
+            texts = list(by_measure.values())
+            inheritable[band.block.block_id] = texts
             # A lone caption at the legacy position continues to take its
             # original path; an on-axis caption can still contradict a banner.
             if any(not on_axis for _measure, _text, on_axis in local):
-                band.block.report_units = list(by_measure.values())
+                band.block.report_units = texts
             continue
         if len(band.axes) != 1:
             continue
@@ -132,7 +139,10 @@ def report_units(
             and _copies_ruler(band.axes[0], other.axes[0], by_row)
         ]
         if len(predecessors) == 1:
-            band.block.report_units = predecessors[0].block.report_units
+            source = predecessors[0].block
+            band.block.report_units = list(
+                inheritable.get(source.block_id, source.report_units)
+            )
 
 
 def _has_data_value(cells: list[dict], band: _HeaderBand, date1904: bool) -> bool:

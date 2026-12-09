@@ -178,6 +178,60 @@ def _workbook(path: Path, copy_formulas: tuple[str | None, ...] = ("D8", "E8", "
     )
 
 
+def test_corner_caption_reaches_a_copied_ruler(tmp_path: Path) -> None:
+    settings = Settings(data_dir=tmp_path, embedded_worker=False, _env_file=None)
+    dest = tmp_path / "sessions" / "local" / "jobs" / _JOB
+    build_xlsx(
+        dest / "source" / "source.xlsx",
+        sheets=[SheetSpec("Отчёт", [
+            _text("B8", "тыс. руб."),
+            *[CellSpec(f"{col}8", str(year)) for year, col in enumerate("DEF", start=2023)],
+            _text("B9", "Раздел"),
+            _text("B10", "Заём"),
+            *[CellSpec(f"{col}10", "2") for col in "DEF"],
+            _text("B18", "Показатель"),
+            *[
+                CellSpec(f"{col}18", str(year), formula=f"={col}8")
+                for year, col in enumerate("DEF", start=2023)
+            ],
+            _text("B19", "Обязательства"),
+            *[CellSpec(f"{col}19", "2") for col in "DEF"],
+            _text("B20", "Примечание"),
+        ])],
+    )
+    Pipeline(settings).run(dest, job_id=_JOB, source_filename="corner.xlsx")
+    layout = json.loads((dest / "layout" / "layout.json").read_text())
+    units_for = {
+        row["label"]: block.get("report_units")
+        for sheet in layout["sheets"]
+        for block in sheet["blocks"]
+        for row in block["rows"]
+    }
+    assert units_for["Заём"] is None
+    assert units_for["Раздел"] is None
+    assert units_for["Обязательства"] == ["тыс. руб."]
+    published = json.loads((dest / "context" / "context.json").read_text())
+    rows = {
+        row["label"]: row
+        for block in published["blocks"]
+        for row in block["rows"]
+    }
+    for label in ("Заём", "Обязательства"):
+        row = rows[label]
+        assert (row["values"][0], row["normalized_values"][0]) == ("2", "2000"), label
+        assert (row["unit"], row["hints"]["currency"], row["scale_factor"]) == (
+            "money", "RUB", 1000,
+        ), label
+    section = rows["Раздел"]
+    assert section["kind"] != "fact"
+    assert (section["unit"], section["hints"]["currency"], section["scale_factor"]) == (
+        "money", "RUB", 1000,
+    )
+    note = rows["Примечание"]
+    assert note["kind"] != "fact"
+    assert (note["unit"], note["hints"]["currency"], note["scale_factor"]) == (None, None, None)
+
+
 @pytest.mark.parametrize(
     ("copy_formulas", "copies"),
     [
@@ -902,6 +956,10 @@ def test_money_copy_inherits_per_physical_cell(
                 CellSpec("D20", "2", formula="'Отчёт'!D13"),
                 CellSpec("E20", "3", formula="'Отчёт'!E9"),
                 CellSpec("F20", "4", formula="'Отчёт'!F9"),
+                _text("B21", "Вторая копия"),
+                CellSpec("D21", "2", formula="D9"),
+                CellSpec("E21", "2", formula="E9"),
+                CellSpec("F21", "4"),
             ]),
         ],
     )
@@ -909,9 +967,9 @@ def test_money_copy_inherits_per_physical_cell(
     context = json.loads((dest / "context" / "context.json").read_text())
     rows = [
         r["row_key"] for block in context["blocks"] for r in block["rows"]
-        if r["sheet"] == "Раскрытия" and r["row"] in {9, 10, 11, 12, 13, 16, 17, 18, 19, 20}
+        if r["sheet"] == "Раскрытия" and r["row"] in {9, 10, 11, 12, 13, 16, 17, 18, 19, 20, 21}
     ]
-    assert len(rows) == 10
+    assert len(rows) == 11
     uri = f"/v1/context-jobs/{_JOB}/observations"
     params = {"row_key": rows, "limit": 48, "precedent_depth": depth}
     with TestClient(create_app(settings)) as client:
@@ -925,7 +983,11 @@ def test_money_copy_inherits_per_physical_cell(
     original = next(
         item for item in source.json()["observations"] if item["source"]["cell"] == "D12"
     )
-    assert original["scale_factor"] == 1000  # Existing row hint conflicts with the cell format.
+    # The active format names millions and the banner names thousands.
+    assert (
+        original["unit"]["kind"], original["unit"]["currency"], original["unit"]["scale"],
+        original["scale_factor"], original["normalized_value"],
+    ) == ("money", "RUB", None, None, "2")
     assert response.status_code == 200, response.text
     assert head.headers["etag"] == response.headers["etag"]
     assert cached.status_code == 304
@@ -956,6 +1018,8 @@ def test_money_copy_inherits_per_physical_cell(
         "F19": ("4", None, None, "4"),
         "D20": ("2", None, None, "2"),
         "E20": ("3", "RUB", 1000, "3000"),
+        "D21": ("2", "RUB", 1000, "2000"),
+        "E21": ("2", "RUB", 1, "2"),
     }
     assert {
         addr: (
@@ -968,6 +1032,7 @@ def test_money_copy_inherits_per_physical_cell(
     links = {item["cell"]: item for item in graph["links"]}
     assert links["Раскрытия!D9"]["value_source_cell"] == "Отчёт!D9"
     assert links["Раскрытия!D16"]["value_source_cell"] == "Отчёт!D9"
+    assert links["Раскрытия!D21"]["value_source_cell"] == "Раскрытия!D9"
     assert "value_source_cell" not in links["Раскрытия!E16"]
 
     # A changed IR cache invalidates the old HTTP representation, even at
@@ -1013,3 +1078,5 @@ def test_money_copy_inherits_per_physical_cell(
     assert copies["D9"]["scale_factor"] is None
     assert copies["D9"]["unit"]["currency"] is None
     assert copies["E9"]["scale_factor"] is None  # Old graph still points to E10.
+    assert copies["D21"]["scale_factor"] is None
+    assert copies["D21"]["normalized_value"] == "2"
