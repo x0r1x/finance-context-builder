@@ -1,5 +1,6 @@
 import re
 from collections.abc import Iterable, Iterator
+from decimal import Decimal, InvalidOperation
 from pathlib import Path
 
 from finance_context.excel.a1 import format_addr
@@ -18,20 +19,53 @@ def _copy_ref(node: dict, sheet: str) -> str | None:
     return _ref(node, sheet)
 
 
-def _cached_text(rows: Iterable[dict], wanted: set[str]) -> dict[str, str]:
-    # IR stores the cache as text and does not distinguish numbers from text
-    # that looks numeric. Restrict equality to unambiguous alphabetic labels.
+# Cell IR stores caches as text without their Excel types. Conservatively
+# exclude error-like values from confirmation, even for identical branches.
+_EXCEL_ERROR_CACHE = {
+    "#NULL!", "#DIV/0!", "#VALUE!", "#REF!", "#NAME?", "#NUM!", "#N/A",
+    "#GETTING_DATA", "#GETTING_DATA!", "#SPILL!", "#CALC!", "#FIELD!", "#BLOCKED!",
+    "#UNKNOWN!", "#CONNECT!", "#BUSY!", "#PYTHON!",
+}
+
+
+def _cached_values(rows: Iterable[dict], wanted: set[str]) -> dict[str, str]:
     found = {}
     for row in rows:
-        value = row.get('cached_value')
-        if not isinstance(value, str) or not value.isalpha():
-            continue
-        if value.casefold() in {'true', 'false', 'inf', 'infinity', 'nan', 'snan'}:
+        value = row.get("cached_value")
+        if not isinstance(value, str):
             continue
         cell = f"{row['sheet']}!{row['addr']}"
         if cell in wanted:
             found[cell] = value
     return found
+
+
+def _is_condition_text(value: str) -> bool:
+    # IR does not distinguish a number from text that looks numeric. Restrict
+    # equality to unambiguous alphabetic labels.
+    return value.isalpha() and value.casefold() not in {
+        "true", "false", "inf", "infinity", "nan", "snan",
+    }
+
+
+def _is_error_cache(value: str) -> bool:
+    return value.strip().upper() in _EXCEL_ERROR_CACHE
+
+
+_NUMERIC_CACHE = re.compile(r"[+-]?(?:[0-9]+(?:\.[0-9]*)?|\.[0-9]+)(?:[Ee][+-]?[0-9]+)?")
+
+
+def _cache_conflicts(result: str, source: str) -> bool:
+    if _is_error_cache(source):
+        return True
+    # A chosen source must not contradict the saved result. Compare only
+    # numeric-looking caches, exactly and without coercing other Excel values.
+    if _NUMERIC_CACHE.fullmatch(result) and _NUMERIC_CACHE.fullmatch(source):
+        try:
+            return Decimal(result) != Decimal(source)
+        except InvalidOperation:
+            return True
+    return False
 
 
 _SIMPLE_TEXT = (re.compile(r"[A-Za-z]+"), re.compile(r"[А-Яа-яЁё]+"))
@@ -65,7 +99,9 @@ def value_sources(
     conditional = {}
     wanted = set()
     for cell, formula, refs in formulas:
-        if not refs or (len(refs) != 1 and not formula.lstrip('= ').upper().startswith('IF')):
+        if not refs or (
+            len(refs) != 1 and not formula.lstrip('=+ (\t\r\n').upper().startswith('IF')
+        ):
             continue
         sheet, addr = cell.rsplit('!', 1)
         ast = engine.parse(formula, sheet=sheet, addr=addr).ast
@@ -74,6 +110,8 @@ def value_sources(
         if (target := _copy_ref(ast, sheet)) in refs and target != cell:
             direct[cell] = target
             continue
+        while ast['op'] == 'unary' and ast['kind'] == '+':
+            ast = ast['expr']
         if ast['op'] != 'func' or ast['name'].upper() != 'IF' or len(ast['args']) != 3:
             continue
         condition, yes, no = ast['args']
@@ -85,22 +123,27 @@ def value_sources(
             continue
         targets = (_copy_ref(yes, sheet), _copy_ref(no, sheet))
         choices = tuple(target if target in refs and target != cell else None for target in targets)
-        if choices[0] is not None and choices[0] == choices[1]:
-            direct[cell] = choices[0]
-            continue
         if any(choices):
             conditional[cell] = (left, right, choices)
-            wanted.update((left, right))
+            wanted.update((cell, left, right))
+            wanted.update(target for target in choices if target is not None)
     if not wanted:
         return direct
-    cached = _cached_text(cells if cells is not None else _cache_rows(book), wanted)
+    cached = _cached_values(cells if cells is not None else _cache_rows(book), wanted)
     for cell, (left, right, (yes, no)) in conditional.items():
-        if left not in cached or right not in cached:
+        a, b = cached.get(left, ""), cached.get(right, "")
+        result = cached.get(cell, "")
+        if any(_is_error_cache(value) for value in (result, a, b)):
             continue
-        equal = _condition_equals(cached[left], cached[right])
-        if equal is None:
-            continue
-        target = yes if equal else no
-        if target is not None:
+        if yes is not None and yes == no:
+            target = yes
+        else:
+            if not (_is_condition_text(a) and _is_condition_text(b)):
+                continue
+            equal = _condition_equals(a, b)
+            if equal is None:
+                continue
+            target = yes if equal else no
+        if target is not None and not _cache_conflicts(result, cached.get(target, "")):
             direct[cell] = target
     return direct

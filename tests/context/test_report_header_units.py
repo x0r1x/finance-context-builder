@@ -617,6 +617,11 @@ def test_explicit_row_unit_survives_lower_priority_format_conflicts(
         ("Discount rate, %", None, (4, 1, 2), ("rate", None, None)),
         ("Доля расходов (тыс. руб.), %", None, (1, 3, 2), ("rate", None, None)),
         ("Мощность", "MWh", (1, 3, 2), ("count", None, None)),
+        ("Площадь объектов с арендой в USD", "м²", (1, 2, 0), (None, None, None)),
+        ("Количество заказов по договорам в USD", "шт.", (2, 1, 0), (None, None, None)),
+        ("Персонал проектов в USD", "чел.", (3, 3, 3), (None, None, None)),
+        ("Площадь объектов по контрактам в USD", "м²", (2, 2, 0), (None, None, None)),
+        ("Мощность проектов в USD", "MWh", (1, 2, 3), ("count", None, None)),
         ("Годовая выработка, MWh", None, (2, 4, 1), ("count", None, None)),
         ("Доля резерва, %", "млн руб.", (1, 2, 0), ("money", "RUB", 1_000_000)),
         ("Прочие обязательства", None, (1, 2, 0), ("money", None, None)),
@@ -708,11 +713,26 @@ def test_report_money_does_not_override_general_format_noncurrency_dimensions(
         "Объём продаж, куб. м", "Продажи, м3", "Volume (m³)", "Storage, cu. m",
         "Срок погашения", "Срок погашения кредита",
         "Time to maturity", "Time to maturity of the notes",
+        "Срок погашения, лет", "Time to maturity (in years)",
+        "Diluted weighted average number of shares",
+        "Basic weighted average number of ordinary shares",
+        "Weighted average number of diluted shares",
+        "Weighted average number of basic ordinary shares",
     ]
     money = [
         "Сумма маржи по контрактам", "Gross margin amount", "EBITDA margin contribution",
         "Затраты на 1 м2", "Стоимость площади", "Выручка", "Borrowing balance",
         "Сумма к погашению", "Amount due at maturity",
+        "Срок погашения: свыше 5 лет", "Time to maturity: over 60 mo.",
+        "Time to maturity: more than 5 years", "Срок погашения: от 1 до 5 лет",
+        "Срок погашения: до одного года", "Срок погашения: до 1 года включительно",
+        "Срок погашения: 5 лет и более", "Time to maturity: within one year",
+        "Time to maturity: from one to five years",
+        "Срок погашения: от одного года до пяти лет",
+        "Time to maturity: 60 months or more", "Time to maturity: 12+ months",
+        "Fair value of diluted weighted average number of shares",
+        "Fair value of weighted average number of diluted shares",
+        "Earnings per weighted average number of diluted shares",
     ]
     cases = [
         *[(label, None, 0) for label in dimensionless],
@@ -723,11 +743,17 @@ def test_report_money_does_not_override_general_format_noncurrency_dimensions(
         ("Рентабельность продаж, %", None, 0),
         ("Другой показатель", None, 1),
         ("Отгрузка", None, 2),
+        ("Объём отгрузки", None, 3),
+        ("Площадь", None, 4),
+        ("Storage volume", None, 5),
     ]
     build_xlsx(
         dest / "source" / "source.xlsx",
-        cell_xfs=[0, 164, 165],
-        num_formats={164: '0.00"m2"', 165: '0.00" куб. м"'},
+        cell_xfs=[0, 164, 165, 166, 167, 168],
+        num_formats={
+            164: '0.00"m2"', 165: '0.00" куб. м"', 166: '0.00" тыс. шт."',
+            167: '0.00" тыс. м²"', 168: '0.00" million cubic meters"',
+        },
         sheets=[SheetSpec("Модель", [
             _text("E3", caption),
             *_ruler(6, "B", "DEF"),
@@ -756,8 +782,12 @@ def test_report_money_does_not_override_general_format_noncurrency_dimensions(
         "Operating margin, standalone": ("money", "RUB", 1000),
         "Срок погашения займа": ("money", "RUB", 1000),
         "Рентабельность продаж, %": ("rate", None, None),
+        "Time to maturity (in years)": ("years", None, None),
         "Другой показатель": (None, None, None),
         "Отгрузка": (None, None, None),
+        "Объём отгрузки": (None, None, None),
+        "Площадь": (None, None, None),
+        "Storage volume": (None, None, None),
     }
     with TestClient(create_app(settings)) as client:
         for label, _, _ in cases:

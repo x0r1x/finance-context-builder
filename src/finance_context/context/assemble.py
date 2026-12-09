@@ -11,6 +11,7 @@ from finance_context.context.measure import (
     _number_format_currencies,
     _observed_numeric_formats,
     _parse_text,
+    is_physical_unit_caption,
     parse_measure,
 )
 from finance_context.context.series import normalize_series, scale_factor_for, value_status
@@ -19,6 +20,7 @@ from finance_context.layout.cells import parse_number
 from finance_context.layout.models import LayoutRow, published_row_key
 from finance_context.layout.periods import display_cell_text
 from finance_context.layout.relations import RowRelation
+from finance_context.layout.units import annotated_unit_caption
 from finance_context.models.context import (
     BlockRow,
     NumericSummary,
@@ -41,11 +43,37 @@ _QUANTITY_LABEL = re.compile(
     r"средневзвешенное\s+(?:число|количество)\s+(?:[а-яё]+\s+)*акций\b|"
     r"(?:(?:обыкновенные|привилегированные)\s+)?акции\s+в\s+обращении\b|"
     r"days\s+in\s+(?:the\s+)?period\b|"
-    r"(?:срок\s+погашения|time\s+to\s+maturity)\b|"
-    r"(?:weighted\s+average\s+(?:number\s+of\s+)?"
-    r"(?:(?:ordinary|common|preferred|preference)\s+)?shares|"
+    r"(?:(?:(?:basic|diluted)\s+)?weighted\s+average\s+(?:number\s+of\s+)?"
+    r"(?:(?:basic|diluted)\s+)?(?:(?:ordinary|common|preferred|preference)\s+)?shares|"
     r"(?:(?:ordinary|common|preferred|preference)\s+)?shares\s+outstanding)\b)",
     re.IGNORECASE,
+)
+_MATURITY_LABEL = re.compile(r"^\s*(?:срок\s+погашения|time\s+to\s+maturity)\b", re.I)
+# A maturity label ending in a bounded period names the bucket. Require a
+# comparison/range (not just a unit like "in years" or a number in the label).
+_MATURITY_NUMBER = (
+    r"(?:\d+(?:[.,]\d+)?|zero|one|two|three|four|five|six|seven|eight|nine|ten|"
+    r"eleven|twelve|одно(?:го)?|один|дв(?:а|ух)|тр(?:и|[её]х)|четыр(?:е|[её]х)|"
+    r"пят[ьи]|шест[ьи]|сем[ьи]|восемь|восьми|девят[ьи]|десят[ьи])"
+)
+_MATURITY_UNIT = (
+    r"(?:лет|год(?:а|ов)?|мес(?:яц(?:а|ев)?)?\.?|дн(?:ей|я|\.)|"
+    r"years?|yrs?\.?|months?|mos?\.?|days?)"
+)
+_MATURITY_PREFIX = (
+    r"(?:свыше|более|менее|до|не\s+(?:более|менее)|over|under|more\s+than|"
+    r"less\s+than|at\s+(?:least|most)|up\s+to|within)\s+|[<>≤≥]=?\s*"
+)
+_MATURITY_SUFFIX = r"\s+(?:включительно|inclusive)"
+_MATURITY_OPEN_END = r"\s+(?:и\s+(?:более|выше|менее)|(?:or|and)\s+(?:more|less|above|over))"
+_MATURITY_BUCKET = re.compile(
+    rf"\s*(?::|[-–—])?\s*(?:"
+    rf"(?:{_MATURITY_PREFIX}){_MATURITY_NUMBER}\s*{_MATURITY_UNIT}(?:{_MATURITY_SUFFIX})?|"
+    rf"(?:(?:от|from)\s+)?{_MATURITY_NUMBER}(?:\s*{_MATURITY_UNIT})?"
+    rf"\s*(?:до|to|[-–—])\s*{_MATURITY_NUMBER}\s*{_MATURITY_UNIT}(?:{_MATURITY_SUFFIX})?|"
+    rf"{_MATURITY_NUMBER}(?:\s*\+\s*{_MATURITY_UNIT}|\s*{_MATURITY_UNIT}{_MATURITY_OPEN_END})"
+    rf")\s*",
+    re.I,
 )
 _RATIO_LABEL = re.compile(
     r"^\s*(?:dscr\b|(?:(?:interest|debt\s+service)\s+)?coverage\s+ratio\b|"
@@ -199,13 +227,27 @@ def _resolved_hints(
     the established percent-format override for a monetary caption when
     the active formats do not disagree on dimension.
     """
+    # A dedicated dimension marker is stronger evidence than a currency
+    # mentioned in the caption or inherited from styles. Do not use the
+    # report's monetary multiplier or invent a new published unit.
+    if unit_from_cell and is_physical_unit_caption(
+        annotated_unit_caption(unit_from_cell) or unit_from_cell
+    ):
+        return _measure_hints(parse_measure(unit_from_cell))
     label = layout_row.label or ""
     label_measure = _parse_text(label)
+    maturity = _MATURITY_LABEL.match(label)
+    maturity_bucket = maturity and _MATURITY_BUCKET.fullmatch(label[maturity.end():])
+    if maturity_bucket and label_measure.unit in ("years", "count"):
+        # In a maturity band the time bounds describe the bucket, not
+        # the unit of the values on the row.
+        label_measure = Measure()
     use_report_unit = (
         report_unit and label_measure == Measure() and not unit_from_cell and not unit_text
         and not (
             _label_has_dimension_marker(label) or _QUANTITY_LABEL.match(label)
-            or _RATIO_LABEL.match(label) or _RATIO_SUFFIX.search(label)
+            or (maturity and not maturity_bucket) or _RATIO_LABEL.match(label)
+            or _RATIO_SUFFIX.search(label)
             or _PROFITABILITY_LABEL.fullmatch(label)
         )
     )

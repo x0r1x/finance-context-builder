@@ -44,10 +44,18 @@ def is_block_unit_caption(text: str | None) -> bool:
     ``RURm``, ``RUR``, ``k£``, ``EUR'000`` and ``тыс. руб.`` do. The header
     word ``Year`` and a currency list line ``Euro`` do not.
     """
-    from finance_context.context.measure import is_iso_unit_caption, unit_caption
+    from finance_context.context.measure import (
+        is_iso_unit_caption,
+        is_physical_unit_caption,
+        unit_caption,
+    )
 
     caption = unit_caption(text)
     if caption is None or _PERIOD_BANNER.fullmatch(caption):
+        return False
+    # Newly recognized physical unit cells are not scale banners. Keep the
+    # legacy standalone captions, e.g. «тыс. ед.», on their existing path.
+    if is_physical_unit_caption(caption) and not _UNIT_TOKEN.fullmatch(caption):
         return False
     if is_iso_unit_caption(caption):
         return True
@@ -57,7 +65,11 @@ def is_block_unit_caption(text: str | None) -> bool:
 
 
 def is_unit_text(text: str | None) -> bool:
-    from finance_context.context.measure import unit_caption
+    from finance_context.context.measure import (
+        is_iso_unit_caption,
+        is_physical_unit_caption,
+        unit_caption,
+    )
 
     caption = unit_caption(text)
     if caption is None:
@@ -66,9 +78,7 @@ def is_unit_text(text: str | None) -> bool:
         return True
     if _UNIT_TEXT.fullmatch(caption) or _UNIT_TOKEN.fullmatch(caption):
         return True
-    from finance_context.context.measure import is_iso_unit_caption
-
-    return is_iso_unit_caption(caption)
+    return is_iso_unit_caption(caption) or is_physical_unit_caption(caption)
 
 
 def annotated_unit_caption(text: str | None) -> str | None:

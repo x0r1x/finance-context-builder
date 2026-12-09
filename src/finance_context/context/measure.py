@@ -97,14 +97,24 @@ _METRIC_AREA_VOLUME = (
     r"(?:кв|куб)\.?\s*м|(?:sq|cu)\.?\s*m|"
     r"(?:square|cubic)\s+met(?:er|re)s?)"
 )
-_DIMENSION_MARKER = (
-    r"(?:x|×|х|раз(?:а|ов)?|times|ratio|ед\.?|единиц[ауы]?|шт\.?|штук[аи]?|"
+_PHYSICAL_UNIT = (
+    r"(?:ед\.?|единиц[ауы]?|шт\.?|штук[аи]?|"
     rf"units?|pieces?|pcs\.?|count|fte|чел\.?|kg|tonnes?|кг|тонн[аыу]?|{_METRIC_AREA_VOLUME})"
 )
-_DIMENSION_UNIT = re.compile(_DIMENSION_MARKER, re.IGNORECASE)
-_DIMENSION_SUFFIX = re.compile(
-    rf"(?:^|[,;]\s*|\(\s*){_DIMENSION_MARKER}\s*\)?\s*$", re.IGNORECASE,
+_DIMENSION_MARKER = rf"(?:x|×|х|раз(?:а|ов)?|times|ratio|{_PHYSICAL_UNIT})"
+_MAGNITUDE_PREFIX = (
+    r"(?:(?:тыс\.?|млн\.?|млрд\.?|thousands?|millions?|billions?)\s+)?"
 )
+_DIMENSION_WITH_MAGNITUDE = rf"{_MAGNITUDE_PREFIX}{_DIMENSION_MARKER}"
+_DIMENSION_UNIT = re.compile(_DIMENSION_WITH_MAGNITUDE, re.IGNORECASE)
+_PHYSICAL_UNIT_CELL = re.compile(rf"{_MAGNITUDE_PREFIX}{_PHYSICAL_UNIT}", re.IGNORECASE)
+_DIMENSION_SUFFIX = re.compile(
+    rf"(?:^|[,;]\s*|\(\s*){_DIMENSION_WITH_MAGNITUDE}\s*\)?\s*$", re.IGNORECASE,
+)
+
+
+def is_physical_unit_caption(text: str) -> bool:
+    return _PHYSICAL_UNIT_CELL.fullmatch(text.strip()) is not None
 
 
 def _label_has_dimension_marker(text: str) -> bool:
