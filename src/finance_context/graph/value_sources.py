@@ -65,6 +65,13 @@ def matching_numeric_caches(left: str, right: str) -> bool:
         return False
 
 
+def populated_caches_agree(result: str, source: str) -> bool:
+    """Both caches are present, not Excel errors, and equal as numbers or text."""
+    if not result or not source or _is_error_cache(result) or _is_error_cache(source):
+        return False
+    return result == source or matching_numeric_caches(result, source)
+
+
 def _cache_conflicts(result: str, source: str) -> bool:
     if _is_error_cache(source):
         return True
@@ -116,6 +123,7 @@ def value_sources(
             continue
         if (target := _copy_ref(ast, sheet)) in refs and target != cell:
             direct[cell] = target
+            wanted.update((cell, target))
             continue
         while ast['op'] == 'unary' and ast['kind'] == '+':
             ast = ast['expr']
@@ -153,4 +161,8 @@ def value_sources(
             target = yes if equal else no
         if target is not None and not _cache_conflicts(result, cached.get(target, "")):
             direct[cell] = target
-    return direct
+    # Two populated caches must agree. A missing cache is not contrary evidence.
+    return {
+        cell: target for cell, target in direct.items()
+        if not _cache_conflicts(cached.get(cell, ""), cached.get(target, ""))
+    }

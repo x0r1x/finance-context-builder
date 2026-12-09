@@ -95,7 +95,18 @@ _PROFITABILITY_LABEL = re.compile(
     r"(?:gross|operating|net)(?:\s+profit)?\s+margin|(?:ebitda|ebit)\s+margin|"
     r"return\s+on\s+(?:sales|assets|equity|investments?|(?:invested|employed)\s+capital|"
     r"capital\s+employed)|ro[asei]|ro(?:ce|ic)"
-    r")(?:\s*\(ro(?:[asei]|ce|ic)\))?\s*",
+    r")(?:\s*\([^)]*\))?\s*",
+    re.IGNORECASE,
+)
+# Day counts and basic EPS are not a money stock. "Прибыль на акцию" without
+# the basic/diluted qualifier stays monetary: the existing banner tests lock it.
+_DAY_COUNT_LABEL = re.compile(
+    r"^\s*(?:дни\b|.*(?:,\s*)?дн(?:ей|я|\.)\s*$)",
+    re.IGNORECASE,
+)
+_PER_SHARE_LABEL = re.compile(
+    r"^\s*(?:базовая|разводн[её]нная)\s+прибыль\s+на\s+акцию\s*$"
+    r"|^\s*(?:basic|diluted)\s+earnings\s+per\s+share\s*$",
     re.IGNORECASE,
 )
 
@@ -220,6 +231,7 @@ def _non_monetary_row_label(label: str) -> bool:
         or (maturity and not _MATURITY_BUCKET.fullmatch(label[maturity.end():]))
         or _RATIO_LABEL.match(label) or _RATIO_SUFFIX.search(label)
         or _PROFITABILITY_LABEL.fullmatch(label)
+        or _DAY_COUNT_LABEL.match(label) or _PER_SHARE_LABEL.match(label)
     )
 
 

@@ -56,6 +56,21 @@ def copy_caches(path: Path, links: Sequence[FormulaLink]) -> tuple[dict, dict[st
     return by_cell, confirmed
 
 
+def _format_conflicts(fmt: str, cached: str, currency: str, scale: str | None) -> bool:
+    for section in _observed_numeric_formats(fmt, cached):
+        codes = _number_format_currencies(section)
+        scales = format_named_scales(section, currency)
+        if (
+            (codes and codes != {currency})
+            or (scales and scales != {scale})
+            or _has_percent_operator(section)
+            or _format_has_dimension_marker(section)
+            or _display_scales(section)
+        ):
+            return True
+    return False
+
+
 def _compatible(
     row: BlockRow, cache: dict, currency: str, scale: str | None, factor: int | None,
 ) -> bool:
@@ -79,17 +94,27 @@ def _compatible(
         ):
             return False
     number_format = cache.get("number_format") or "General"
-    for fmt in _observed_numeric_formats(number_format, cache["cached_value"]):
-        codes = _number_format_currencies(fmt)
-        scales = format_named_scales(fmt, currency)
-        if (
-            (codes and codes != {currency})
-            or (scales and scales != {scale})
-            or _has_percent_operator(fmt)
-            or _format_has_dimension_marker(fmt) or _display_scales(fmt)
-        ):
-            return False
-    return True
+    return not _format_conflicts(
+        number_format, str(cache.get("cached_value") or ""), currency, scale,
+    )
+
+
+def copy_cell_accepts(
+    rows: Sequence[BlockRow],
+    cache: dict,
+    currency: str,
+    scale: str | None,
+    factor: int | None,
+) -> bool:
+    """True when this hop can sit in front of a later money unit."""
+    if rows:
+        return all(_compatible(row, cache, currency, scale, factor) for row in rows)
+    return not _format_conflicts(
+        cache.get("number_format") or "General",
+        str(cache.get("cached_value") or ""),
+        currency,
+        scale,
+    )
 
 
 def inherit_copy_unit(

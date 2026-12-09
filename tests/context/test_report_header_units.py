@@ -601,6 +601,11 @@ def test_report_scale_respects_dimensions_and_mixed_active_sections(
         ("Time to maturity", None, ["2", "3", "4"], False),
         ("Заемное финансирование", None, ["2", "3", "4"], True),
         ("Валовая прибыль", None, ["2", "3", "4"], True),
+        ("Валовая маржа (факт)", None, ["2", "3", "4"], False),
+        ("Дни просрочки", None, ["2", "3", "4"], False),
+        ("Оборачиваемость запасов, дней", None, ["2", "3", "4"], False),
+        ("Базовая прибыль на акцию", None, ["2", "3", "4"], False),
+        ("Сумма маржи", None, ["2", "3", "4"], True),
         ("Валовая маржа, тыс. руб.", None, ["2", "3", "4"], True),
         ("Погашение долга", None, ["2", "3", "4"], True),
         ("Debt maturity repayments", None, ["2", "3", "4"], True),
@@ -1200,3 +1205,166 @@ def test_money_copy_inherits_per_physical_cell(
     assert copies["E9"]["scale_factor"] is None  # Old graph still points to E10.
     assert copies["D21"]["scale_factor"] is None
     assert copies["D21"]["normalized_value"] == "2"
+
+
+def _chain_cell(
+    row: int,
+    cache: str | None,
+    formula: str,
+    *,
+    style: int | None = None,
+    empty: bool = False,
+    error: bool = False,
+    text: bool = False,
+) -> CellSpec:
+    if empty:
+        return CellSpec(f"D{row}", formula=formula, empty_cache=True)
+    if error:
+        return CellSpec(f"D{row}", "#N/A", type="e", formula=formula)
+    if text:
+        return CellSpec(f"D{row}", cache, type="str", formula=formula)
+    return CellSpec(f"D{row}", cache, formula=formula, style=style)
+
+
+@pytest.mark.parametrize("stream", [False, True])
+def test_second_copy_keeps_a_compatible_scale_and_stops_on_conflict(
+    tmp_path: Path, stream: bool,
+) -> None:
+    """A currency-only middle cell can see the banner. A conflict cannot."""
+    settings = Settings(
+        data_dir=tmp_path, embedded_worker=False, graph_stream=stream, json_stream=stream,
+        _env_file=None,
+    )
+    dest = tmp_path / "sessions" / "local" / "jobs" / _JOB
+    hops = [
+        (9, "Совместимая", "2", "'Отчёт'!D9", 1, False, False, False),
+        (10, "Конфликт кэша", "7", "'Отчёт'!D9", None, False, False, False),
+        (11, "Миллионы", "2", "'Отчёт'!D9", 2, False, False, False),
+        (12, "Отображение", "2", "'Отчёт'!D9", 3, False, False, False),
+        (13, "Своя единица", "2", "'Отчёт'!D9", None, False, False, False),
+        (14, "Группировка", "2", "'Отчёт'!D9", 4, False, False, False),
+        (15, "Общая", "2", "'Отчёт'!D9", None, False, False, False),
+        (16, "Пустой кэш", None, "'Отчёт'!D9", None, True, False, False),
+        (17, "Ошибка", None, "'Отчёт'!D9", None, False, True, False),
+        (18, "Текст", "2,00", "'Отчёт'!D9", None, False, False, True),
+        (19, "Десятичный кэш", "2.00", "'Отчёт'!D9", None, False, False, False),
+        (20, "Европейская копия", "2", "'Отчёт'!D10", 5, False, False, False),
+        (21, "Американская копия", "2", "'Отчёт'!D11", 6, False, False, False),
+    ]
+    build_xlsx(
+        dest / "source" / "source.xlsx",
+        cell_xfs=[0, 164, 165, 166, 167, 168, 169],
+        num_formats={
+            164: '0.00 "RUB"',
+            165: '0.00"млн"',
+            166: "0.0,",
+            167: "#,##0.00",
+            168: '0.00 "EUR"',
+            169: '0.00 "USD"',
+        },
+        sheets=[
+            SheetSpec("Отчёт", [
+                _text("E3", "тыс. руб."),
+                *_ruler(8, "B", "D"),
+                _text("C8", "Ед. изм."),
+                _text("B9", "Долг"),
+                CellSpec("D9", "2"),
+                _text("B10", "Долг EUR"),
+                _text("C10", "EURk"),
+                CellSpec("D10", "2"),
+                _text("B11", "Долг USD"),
+                _text("C11", "USDk"),
+                CellSpec("D11", "2"),
+            ]),
+            SheetSpec("Раскрытие", [
+                *_ruler(8, "B", "D"),
+                _text("C8", "Ед. изм."),
+                *[
+                    cell
+                    for row, label, cache, formula, style, empty, error, text in hops
+                    for cell in [
+                        _text(f"B{row}", label),
+                        *([_text(f"C{row}", "EURm")] if label == "Своя единица" else []),
+                        _chain_cell(
+                            row, cache, formula, style=style, empty=empty, error=error, text=text,
+                        ),
+                    ]
+                ],
+            ]),
+            SheetSpec("Сверка", [
+                *_ruler(8, "B", "D"),
+                *[
+                    cell
+                    for row, label, *_rest in hops
+                    for cell in [
+                        _text(f"B{row}", label),
+                        CellSpec(f"D{row}", "2", formula=f"Раскрытие!D{row}"),
+                    ]
+                ],
+            ]),
+        ],
+    )
+    Pipeline(settings).run(dest, job_id=_JOB, source_filename="copy-chain.xlsx")
+    published = json.loads((dest / "context" / "context.json").read_text())
+    rows = {
+        (row["sheet"], row["label"]): row
+        for block in published["blocks"]
+        for row in block["rows"]
+    }
+    own = rows["Раскрытие", "Своя единица"]
+    assert (own["unit"], own["hints"]["currency"], own["scale_factor"]) == (
+        "money", "EUR", 1_000_000,
+    )
+    # The inherited multiplier stays off context.json.
+    assert rows["Сверка", "Общая"]["scale_factor"] is None
+    keys = [row["row_key"] for row in rows.values() if row["label"] in {hop[1] for hop in hops}]
+    with TestClient(create_app(settings)) as client:
+        response = client.get(
+            f"/v1/context-jobs/{_JOB}/observations",
+            params={"row_key": keys, "limit": 48},
+        )
+    assert response.status_code == 200, response.text
+    found = {
+        (item["source"]["sheet"], item["label"]): (
+            item["value"], item["unit"]["currency"], item["scale_factor"], item["normalized_value"],
+        )
+        for item in response.json()["observations"]
+    }
+    inherited = ("2", "RUB", 1000, "2000")
+    raw = ("2", None, None, "2")
+    expected = {
+        ("Раскрытие", "Совместимая"): inherited,
+        ("Сверка", "Совместимая"): inherited,
+        ("Раскрытие", "Конфликт кэша"): ("7", None, None, "7"),
+        ("Сверка", "Конфликт кэша"): raw,
+        ("Сверка", "Миллионы"): raw,
+        ("Сверка", "Отображение"): raw,
+        ("Сверка", "Своя единица"): raw,
+        ("Раскрытие", "Группировка"): inherited,
+        ("Сверка", "Группировка"): inherited,
+        ("Раскрытие", "Общая"): inherited,
+        ("Сверка", "Общая"): inherited,
+        ("Сверка", "Пустой кэш"): raw,
+        ("Сверка", "Ошибка"): raw,
+        ("Сверка", "Текст"): raw,
+        ("Раскрытие", "Десятичный кэш"): ("2.00", "RUB", 1000, "2000"),
+        ("Сверка", "Десятичный кэш"): inherited,
+        ("Раскрытие", "Европейская копия"): ("2", "EUR", 1000, "2000"),
+        ("Сверка", "Европейская копия"): ("2", "EUR", 1000, "2000"),
+        ("Раскрытие", "Американская копия"): ("2", "USD", 1000, "2000"),
+        ("Сверка", "Американская копия"): ("2", "USD", 1000, "2000"),
+    }
+    assert {key: found[key] for key in expected} == expected
+    middle_millions = found["Раскрытие", "Миллионы"]
+    assert middle_millions[2] != 1000 and middle_millions[3] != "2000"
+    assert found["Раскрытие", "Своя единица"][1:] == ("EUR", 1_000_000, "2000000")
+    graph = json.loads((dest / "graph" / "graph.json").read_text())
+    links = {item["cell"]: item for item in graph["links"]}
+    assert links["Раскрытие!D9"]["value_source_cell"] == "Отчёт!D9"
+    assert links["Раскрытие!D19"]["value_source_cell"] == "Отчёт!D9"
+    assert links["Раскрытие!D16"]["value_source_cell"] == "Отчёт!D9"
+    assert "Отчёт!D9" in links["Раскрытие!D10"]["refs"]
+    assert "value_source_cell" not in links["Раскрытие!D10"]
+    assert "value_source_cell" not in links["Сверка!D10"]
+    assert "value_source_cell" not in links["Раскрытие!D17"]
+    assert "value_source_cell" not in links["Раскрытие!D18"]

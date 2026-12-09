@@ -5,10 +5,11 @@ from __future__ import annotations
 from collections.abc import Callable, Sequence
 from pathlib import Path
 
-from finance_context.context.copy_units import copy_caches, inherit_copy_unit
+from finance_context.context.copy_units import copy_caches, copy_cell_accepts, inherit_copy_unit
 from finance_context.context.series import scale_factor_for
 from finance_context.excel.a1 import format_addr, parse_addr, value_coord
 from finance_context.graph.models import FormulaLink
+from finance_context.graph.value_sources import populated_caches_agree
 from finance_context.labels import own_label_contains
 from finance_context.models.context import BlockRow, ContextDocument, ContextPeriod, FinancialBlock
 from finance_context.models.observation import (
@@ -113,7 +114,12 @@ def _inherit_copy_units(
     cells, confirmed = copy_caches(cell_cache, copies)
     proven = {
         link.cell: link.value_source_cell for link in copies
-        if link.value_source_cell is not None and confirmed.get(link.cell) == link.value_source_cell
+        if link.value_source_cell is not None
+        and confirmed.get(link.cell) == link.value_source_cell
+        and populated_caches_agree(
+            str(cells.get(link.cell, {}).get("cached_value") or ""),
+            str(cells.get(link.value_source_cell, {}).get("cached_value") or ""),
+        )
     }
     if not proven:
         return
@@ -123,7 +129,7 @@ def _inherit_copy_units(
     source_views = _copy_source_views(context, axes, origins)
     for item, row in selected:
         target_id = _cell_id(item)
-        origin = _money_context_origin(target_id, proven, source_views)
+        origin = _money_context_origin(target_id, proven, source_views, cells)
         if origin is not None and origin in cells and target_id in cells:
             inherit_copy_unit(
                 item, row, cells[target_id], source_views.get(origin, ()), cells[origin]
@@ -142,42 +148,83 @@ def _proven_sources(start: str, proven: dict[str, str]) -> list[str]:
     return chain
 
 
+def _published_unit(
+    views: dict[str, list[tuple[Observation, BlockRow]]], cell: str,
+) -> tuple | None:
+    """One published measurement, or an empty tuple when the row has none.
+
+    ``None`` means the views disagree, so the chain cannot choose a unit.
+    """
+    units = {
+        (source.unit.kind, source.unit.currency, source.unit.scale, source.scale_factor)
+        for source, _row in views.get(cell, ())
+        if source.value is not None
+    }
+    if len(units) > 1:
+        return None
+    if not units:
+        return ()
+    return next(iter(units))
+
+
 def _money_context_origin(
     start: str,
     proven: dict[str, str],
     views: dict[str, list[tuple[Observation, BlockRow]]],
+    cells: dict,
 ) -> str | None:
-    """First context cell on the copy chain that already publishes one money unit.
+    """Context cell whose money unit a copy may use.
 
-    Scale is not written back onto the intermediate copy, so a second copy
-    has to walk past a context row that has no measurement of its own.
-    A money currency with no scale is that unit: return it and stop, so a
-    later cell cannot supply a multiplier.
+    A currency with no scale does not hide a later cell that has the same
+    currency and a scale, when every cell in front of it accepts that scale.
+    Two different explicit units, or a format that rejects the scale, block
+    the chain. When nothing further has a scale, the currency is copied and
+    the multiplier stays unset.
     """
-    for cell in _proven_sources(start, proven):
-        units = {
-            (source.unit.kind, source.unit.currency, source.unit.scale, source.scale_factor)
-            for source, _row in views.get(cell, ())
-            if source.value is not None
-        }
-        if len(units) > 1:
+    chain = _proven_sources(start, proven)
+    candidate: str | None = None
+    partial: str | None = None
+    spec: tuple[str, str, int] | None = None
+    for cell in chain:
+        unit = _published_unit(views, cell)
+        if unit is None:
             return None
-        if not units:
+        if unit == ():
             continue
-        kind, currency, scale, factor = next(iter(units))
-        if kind == "money" and currency is not None and scale is None and factor is None:
-            return cell
-        if (
-            kind == "money"
-            and currency is not None
-            and scale is not None
-            and factor is not None
-            and scale_factor_for(scale) == factor
-        ):
-            return cell
+        kind, currency, scale, factor = unit
+        complete = (
+            kind == "money" and currency is not None and scale is not None
+            and factor is not None and scale_factor_for(scale) == factor
+        )
+        if complete:
+            found = (currency, scale, factor)
+            if spec is None:
+                spec = found
+                candidate = cell
+            elif spec != found:
+                return None
+            continue
+        bare_currency = (
+            kind == "money" and currency is not None and scale is None and factor is None
+        )
+        if bare_currency:
+            if spec is not None and currency != spec[0]:
+                return None
+            partial = partial or cell
+            continue
         if (kind, currency, scale, factor) != (None, None, None, None):
             return None
-    return None
+    if candidate is None or spec is None:
+        return partial
+    currency, scale, factor = spec
+    for cell in chain:
+        if cell == candidate:
+            break
+        cache = cells.get(cell) or {}
+        rows = [row for _source, row in views.get(cell, ())]
+        if not copy_cell_accepts(rows, cache, currency, scale, factor):
+            return None
+    return candidate
 
 
 def _copy_source_views(
