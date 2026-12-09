@@ -307,6 +307,50 @@ def test_corner_banner_conflict_and_unscaled_currency_copy(tmp_path: Path) -> No
     ) == ("2", "money", "RUB", None, None, "2")
 
 
+def test_non_money_corner_keeps_its_unit_when_a_format_names_money(tmp_path: Path) -> None:
+    """A units or percent corner is not rewritten as money by a named format."""
+    settings = Settings(data_dir=tmp_path, embedded_worker=False, _env_file=None)
+    dest = tmp_path / "sessions" / "local" / "jobs" / _JOB
+    build_xlsx(
+        dest / "source" / "source.xlsx",
+        cell_xfs=[0, 164, 165],
+        num_formats={164: '0.00"млн"', 165: '0.00"млн руб."'},
+        sheets=[
+            SheetSpec("Единицы", [
+                _text("B8", "тыс. ед."),
+                *[CellSpec(f"{col}8", str(year)) for year, col in enumerate("DEF", start=2023)],
+                _text("B9", "Запас"),
+                CellSpec("D9", "2", style=1),
+                CellSpec("E9", "3"),
+                CellSpec("F9", "4"),
+            ]),
+            SheetSpec("Доли", [
+                _text("B8", "%"),
+                *[CellSpec(f"{col}8", str(year)) for year, col in enumerate("DEF", start=2023)],
+                _text("B9", "Доля"),
+                CellSpec("D9", "2", style=2),
+                CellSpec("E9", "3"),
+                CellSpec("F9", "4"),
+            ]),
+        ],
+    )
+    Pipeline(settings).run(dest, job_id=_JOB, source_filename="corner-kind.xlsx")
+    published = json.loads((dest / "context" / "context.json").read_text())
+    rows = {
+        (row["sheet"], row["label"]): row
+        for block in published["blocks"]
+        for row in block["rows"]
+    }
+    stock = rows["Единицы", "Запас"]
+    assert (stock["unit"], stock["hints"]["scale"], stock["scale_factor"]) == (None, "k", 1000)
+    assert stock["normalized_values"] == ["2000", "3000", "4000"]
+    share = rows["Доли", "Доля"]
+    assert (share["unit"], share["hints"]["currency"], share["scale_factor"]) == (
+        "rate", "RUB", None,
+    )
+    assert share["normalized_values"][0] == "2"
+
+
 @pytest.mark.parametrize(
     ("copy_formulas", "copies"),
     [

@@ -12,6 +12,7 @@ from finance_context.context.assemble import (
     _resolved_hints,
     _row_for_layout,
 )
+from finance_context.context.measure import parse_measure
 from finance_context.context.series import (
     format_number,
     normalize_series,
@@ -400,6 +401,9 @@ def _stream_one_block(
     parent_by_row = {row.row: row.label for row in block.rows}
     report_units = block.report_units
     block_unit = None if report_units else _header_unit(sheet, block, header_by_addr, date1904)
+    # Only a money caption uses the report-unit scale check. A units or percent
+    # corner stays on unit_text; that check would publish it as money.
+    money_header = bool(block_unit) and parse_measure(block_unit).unit == "money"
     report_unit = report_units[0] if len(report_units) == 1 else None
     block_rows = {int(row.row) for row in block.rows}
     for axis in axes_for(sheet, block):
@@ -454,13 +458,14 @@ def _stream_one_block(
                     None if is_block_unit_caption(layout_row.label) else running_unit
                 )
                 # The named-scale check lives on report_unit. A fact row whose
-                # only caption is the header banner must use that path. A later
-                # section caption and a unit cell stay in unit_text.
+                # only caption is a money header must use that path. A later
+                # section caption, a unit cell, and a non-money corner stay
+                # in unit_text.
                 header_banner = (
-                    layout_row.kind == "fact"
+                    money_header
+                    and layout_row.kind == "fact"
                     and own_unit is None
                     and not body_unit
-                    and block_unit is not None
                     and unit_text == block_unit
                 )
                 formats = _row_number_formats(
