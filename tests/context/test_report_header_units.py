@@ -13,7 +13,9 @@ from tests.helpers.xlsx import CellSpec, SheetSpec, build_xlsx
 
 from finance_context.api.app import create_app
 from finance_context.app.pipeline import Pipeline
+from finance_context.context import observations
 from finance_context.settings import Settings
+from finance_context.store.paths import shared_book_dir
 
 _JOB = "a" * 64
 
@@ -808,14 +810,18 @@ def test_report_money_does_not_override_general_format_noncurrency_dimensions(
 
 
 @pytest.mark.parametrize("stream", [False, True])
-def test_money_copy_inherits_per_physical_cell(tmp_path: Path, stream: bool) -> None:
+@pytest.mark.parametrize("depth", [0, 1])
+def test_money_copy_inherits_per_physical_cell(
+    tmp_path: Path, stream: bool, depth: int, monkeypatch: pytest.MonkeyPatch,
+) -> None:
     settings = Settings(
         data_dir=tmp_path, embedded_worker=False, graph_stream=stream, json_stream=stream,
         _env_file=None,
     )
     dest = tmp_path / "sessions" / "local" / "jobs" / _JOB
+    book = shared_book_dir(tmp_path, _JOB) if depth else dest
     build_xlsx(
-        dest / "source" / "source.xlsx",
+        book / "source" / "source.xlsx",
         cell_xfs=[0, 9, 164, 165, 166, 167, 168, 169, 170, 171, 172, 173],
         num_formats={
             164: '0.00 $', 165: '0.00 "м²"',
@@ -899,7 +905,7 @@ def test_money_copy_inherits_per_physical_cell(tmp_path: Path, stream: bool) -> 
             ]),
         ],
     )
-    Pipeline(settings).run(dest, job_id=_JOB, source_filename="synthetic.xlsx")
+    Pipeline(settings).run(dest, job_id=_JOB, source_filename="synthetic.xlsx", shared_dir=book)
     context = json.loads((dest / "context" / "context.json").read_text())
     rows = [
         r["row_key"] for block in context["blocks"] for r in block["rows"]
@@ -907,7 +913,7 @@ def test_money_copy_inherits_per_physical_cell(tmp_path: Path, stream: bool) -> 
     ]
     assert len(rows) == 10
     uri = f"/v1/context-jobs/{_JOB}/observations"
-    params = {"row_key": rows, "limit": 48}
+    params = {"row_key": rows, "limit": 48, "precedent_depth": depth}
     with TestClient(create_app(settings)) as client:
         response = client.get(uri, params=params)
         head = client.head(uri, params=params)
@@ -924,6 +930,8 @@ def test_money_copy_inherits_per_physical_cell(tmp_path: Path, stream: bool) -> 
     assert head.headers["etag"] == response.headers["etag"]
     assert cached.status_code == 304
     values = {item["source"]["cell"]: item for item in response.json()["observations"]}
+    if depth:
+        assert [item["cell"] for item in values["D9"]["formula"]["precedents"]] == ["D9"]
     expected = {
         "D9": ("2", "RUB", 1000, "2000"),
         "E9": ("2", "RUB", 1, "2"),
@@ -964,7 +972,7 @@ def test_money_copy_inherits_per_physical_cell(tmp_path: Path, stream: bool) -> 
 
     # A changed IR cache invalidates the old HTTP representation, even at
     # precedent_depth=0 and without changing the graph or context stamp.
-    cells = dest / "ir/cells.parquet"
+    cells = book / "ir/cells.parquet"
     original = pq.read_table(cells)
     changed = original.to_pylist()
     for cell in changed:
@@ -972,12 +980,32 @@ def test_money_copy_inherits_per_physical_cell(tmp_path: Path, stream: bool) -> 
             cell["cached_value"] = "8"
         elif (cell["sheet"], cell["addr"]) == ("Раскрытия", "E9"):
             cell["formula_raw"] = "'Отчёт'!D10"
-    pq.write_table(pa.Table.from_pylist(changed, schema=original.schema), cells)
+    replacement = cells.with_name("next-cells.parquet")
+    pq.write_table(pa.Table.from_pylist(changed, schema=original.schema), replacement)
+    copy_caches = observations.copy_caches
+    reads = 0
+
+    def replace_during_projection(path, links):
+        nonlocal reads
+        found = copy_caches(path, links)
+        reads += 1
+        if reads == 1:
+            replacement.replace(cells)
+        return found
+
+    monkeypatch.setattr(observations, "copy_caches", replace_during_projection)
     with TestClient(create_app(settings)) as client:
+        raced = client.get(uri, params=params)
+        assert reads == 2  # First body was discarded, then rebuilt from the new snapshot.
+        # An old validator must miss; a new one and HEAD need only file metadata.
         after = client.get(
             uri, params=params, headers={"If-None-Match": response.headers["etag"]}
         )
         after_head = client.head(uri, params=params)
+        refreshed = client.get(uri, params=params, headers={"If-None-Match": after.headers["etag"]})
+    assert reads == 3
+    assert refreshed.status_code == 304 and not refreshed.content
+    assert raced.headers["etag"] == after.headers["etag"] and raced.content == after.content
     assert after.status_code == 200
     assert after.headers["etag"] == after_head.headers["etag"] != response.headers["etag"]
     copies = {item["source"]["cell"]: item for item in after.json()["observations"]}

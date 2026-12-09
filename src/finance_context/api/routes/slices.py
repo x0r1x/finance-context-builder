@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+from hashlib import sha256
 from typing import Annotated
 
 from fastapi import APIRouter, Query, Request
@@ -10,6 +11,7 @@ from finance_context.api.etag import (
     CACHE_CONTROL,
     cached_json,
     etag_matches,
+    json_bytes,
     not_modified,
     strong_etag,
 )
@@ -21,13 +23,13 @@ from finance_context.api.http import (
     _require_artifact,
     _schema_id,
 )
-from finance_context.api.routes.jobs import _load_meta
 from finance_context.api.routes.trace import _precedents
 from finance_context.api.threads import run_blocking
 from finance_context.context.catalog import build_catalog
 from finance_context.context.observations import build_observations
 from finance_context.context.summary import build_summary
 from finance_context.graph.models import FormulaLink
+from finance_context.graph.trace import TRACE_READ_ATTEMPTS, ObservationInputs, TraceInputsChanged
 from finance_context.models.catalog import CatalogDocument
 from finance_context.models.context import ContextDocument
 from finance_context.models.observation import ObservationDocument
@@ -133,7 +135,7 @@ async def get_summary(request: Request, job_id: str) -> Response:
 def _summary(request: Request, job_id: str, head: bool) -> Response:
     context_path = _require_artifact(request, job_id, "context/context.json")
     graph_path = _require_artifact(request, job_id, "graph/graph.json")
-    dest = context_path.parent
+    dest = _ctx(request).store.dest_dir(job_id)
     etag = strong_etag(
         _schema_id(SummaryDocument),
         _content_sha256(dest),
@@ -147,11 +149,8 @@ def _summary(request: Request, job_id: str, head: bool) -> Response:
         return _stat_head(etag)
     context_payload = _read_json(context_path)
     graph_payload = _read_json(graph_path)
-    doc = build_summary(
-        context_payload,
-        graph_payload,
-        meta=_load_meta(dest),
-    )
+    # The passport describes the published artifacts, not the mutable job lifecycle.
+    doc = build_summary(context_payload, graph_payload)
     return cached_json(doc.model_dump(mode="json", by_alias=True), etag)
 
 
@@ -204,51 +203,74 @@ def _observations(
     limit: int,
     head: bool,
 ) -> Response:
-    context_path = _require_artifact(request, job_id, "context/context.json")
-    graph_path = _require_artifact(request, job_id, "graph/graph.json")
+    _require_artifact(request, job_id, "context/context.json")
+    _require_artifact(request, job_id, "graph/graph.json")
     if not (row_key or (q and q.strip())):
         raise ApiError(400, "selector_required")
-    dest = context_path.parent
     ctx = _ctx(request)
+    dest = ctx.store.dest_dir(job_id)
     book = ctx.store.shared_dir(job_id)
-    cells = next(
-        (path for root in (book, dest.parent) if (path := root / "ir" / "cells.parquet").is_file()),
-        None,
-    )
-    etag = strong_etag(
-        _schema_id(ObservationDocument),
-        _content_sha256(dest),
-        context_path,
-        graph_path,
-        *([cells] if cells is not None else []),
-    )
-    cached = _not_modified_or_none(request, etag)
-    if cached is not None:
-        return cached
-    if head:
-        return _stat_head(etag)
-    context_payload = _read_json(context_path)
-    graph_payload = _read_json(graph_path)
-    context = ContextDocument.model_validate(context_payload)
-    raw_links = graph_payload.get("links") or []
-    links = [
-        FormulaLink.model_validate(item)
-        for item in raw_links
-        if isinstance(raw_links, list) and isinstance(item, dict)
-    ]
-    lookup = _precedents(dest, book, ctx.settings.trace_range_members)
-    doc = build_observations(
-        context,
-        links,
-        row_keys=row_key,
-        q=q,
-        period_ids=period_id,
-        precedent_depth=precedent_depth,
-        limit=limit,
-        precedents=lookup if precedent_depth else None,
-        cell_cache=cells,
-    )
-    return cached_json(doc.model_dump(mode="json", by_alias=True), etag)
+
+    def read(inputs: ObservationInputs) -> dict:
+        context_payload = _read_json(inputs.context.path)
+        graph_payload = _read_json(inputs.graph_json.path)
+        context = ContextDocument.model_validate(context_payload)
+        raw_links = graph_payload.get("links") or []
+        links = [
+            FormulaLink.model_validate(item)
+            for item in raw_links
+            if isinstance(raw_links, list) and isinstance(item, dict)
+        ]
+        lookup = (
+            _precedents(dest, inputs.trace, ctx.settings.trace_range_members)
+            if inputs.trace is not None else None
+        )
+        doc = build_observations(
+            context,
+            links,
+            row_keys=row_key,
+            q=q,
+            period_ids=period_id,
+            precedent_depth=precedent_depth,
+            limit=limit,
+            precedents=lookup,
+            cell_cache=inputs.copy_cells.path if inputs.copy_cells.identity is not None else None,
+        )
+        return doc.model_dump(mode="json", by_alias=True)
+
+    schema = _schema_id(ObservationDocument)
+
+    def respond(inputs: ObservationInputs) -> Response:
+        if inputs.context.identity is None or inputs.graph_json.identity is None:
+            raise ApiError(409, "report_not_ready")
+        key = (
+            row_key,
+            q,
+            period_id,
+            limit,
+            precedent_depth,
+            ctx.settings.trace_range_members,
+            inputs.cache_key(),
+        )
+        # Compute the validator and body from the same captured artifacts.
+        variant = sha256(json_bytes(key)).hexdigest()
+        etag = strong_etag(schema, _content_sha256(dest), variant=variant)
+        cached = _not_modified_or_none(request, etag)
+        if cached is not None:
+            return cached
+        if head:
+            return _stat_head(etag)
+        return cached_json(read(inputs), etag)
+
+    for _ in range(TRACE_READ_ATTEMPTS):
+        inputs = ObservationInputs.capture(dest, book, with_trace=bool(precedent_depth))
+        try:
+            return inputs.read_consistently(
+                dest, book, lambda inputs=inputs: respond(inputs)
+            )
+        except TraceInputsChanged:
+            continue
+    raise ApiError(409, "report_not_ready")
 
 
 router.add_api_route(

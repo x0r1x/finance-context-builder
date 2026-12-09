@@ -10,13 +10,17 @@ from starlette.responses import Response
 CACHE_CONTROL = "private, no-cache"
 
 
-def strong_etag(schema: str, content_sha256: str, *paths: Path) -> str:
-    """Workbook hash plus file mtime and size."""
+def strong_etag(
+    schema: str, content_sha256: str, *paths: Path, variant: str | None = None
+) -> str:
+    """Workbook hash, file mtime and size, and an optional variant token."""
     parts = [schema, content_sha256]
     for path in paths:
         stat = path.stat()
         parts.append(str(stat.st_mtime_ns))
         parts.append(str(stat.st_size))
+    if variant is not None:
+        parts.append(variant)
     return '"' + ":".join(parts) + '"'
 
 

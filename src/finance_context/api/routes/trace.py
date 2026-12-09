@@ -12,7 +12,7 @@ from finance_context.api.http import _MARKDOWN, _check_job_id, _ctx, _errors
 from finance_context.api.state import AppContext
 from finance_context.api.threads import run_blocking
 from finance_context.graph.models import TraceDocument
-from finance_context.graph.trace import trace_graph
+from finance_context.graph.trace import TraceGraph, TraceInputs, TraceInputsChanged, trace_graph
 from finance_context.models.observation import ObservationPrecedent
 from finance_context.render.graph import render_trace_markdown
 
@@ -120,29 +120,30 @@ def _trace(
         raise ApiError(404, "not_found")
     if not (dest / "graph" / "graph.json").is_file():
         raise ApiError(409, "report_not_ready")
-    return trace_graph(
-        dest,
-        origin=origin,
-        direction=direction,
-        depth=depth,
-        book_dir=ctx.store.shared_dir(job_id),
-        range_members=(
-            ctx.settings.trace_range_members if range_members is None else range_members
-        ),
-    )
+    try:
+        return trace_graph(
+            dest,
+            origin=origin,
+            direction=direction,
+            depth=depth,
+            book_dir=ctx.store.shared_dir(job_id),
+            range_members=(
+                ctx.settings.trace_range_members if range_members is None else range_members
+            ),
+        )
+    except (FileNotFoundError, TraceInputsChanged) as exc:
+        raise ApiError(409, "report_not_ready") from exc
 
 
-def _precedents(dest: Path, book: Path, range_members: int):
+def _precedents(dest: Path, inputs: TraceInputs, range_members: int):
+    graph: TraceGraph | None = None
+
     def lookup(origin: str, depth: int) -> list[ObservationPrecedent]:
+        nonlocal graph
         try:
-            traced = trace_graph(
-                dest,
-                origin=origin,
-                direction="precedents",
-                depth=depth,
-                book_dir=book,
-                range_members=range_members,
-            )
+            if graph is None:
+                graph = TraceGraph(dest, inputs=inputs)
+            traced = graph.walk(origin, depth=depth, range_members=range_members)
         except FileNotFoundError as exc:
             raise ApiError(409, "report_not_ready") from exc
         return [
