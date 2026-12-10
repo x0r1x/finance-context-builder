@@ -15,7 +15,7 @@ from finance_context.api.app import create_app
 from finance_context.app.pipeline import Pipeline
 from finance_context.context import observations
 from finance_context.settings import Settings
-from finance_context.store.paths import shared_book_dir
+from finance_context.store.paths import session_job_dir, shared_book_dir
 
 _JOB = "a" * 64
 
@@ -1370,3 +1370,195 @@ def test_second_copy_keeps_a_compatible_scale_and_stops_on_conflict(
     assert "value_source_cell" not in links["Сверка!D10"]
     assert "value_source_cell" not in links["Раскрытие!D17"]
     assert "value_source_cell" not in links["Раскрытие!D18"]
+
+
+@pytest.fixture(scope="module", params=["cycle", "independent"])
+def copy_chain_book(
+    tmp_path_factory: pytest.TempPathFactory, request: pytest.FixtureRequest,
+) -> tuple[Path, bool]:
+    cyclic = request.param == "cycle"
+    path = tmp_path_factory.mktemp("copy-chain") / "source.xlsx"
+    rows = [
+        ("LoopAnchor", "Циклический долг (тыс. руб.)", "LoopMid!D9" if cyclic else None),
+        ("LoopMid", "Заём в цикле", "LoopAnchor!D9"),
+        ("LoopTail", "Долг после цикла", "LoopMid!D9"),
+        ("LocalCurrency", "Долг по выписке", "LoopMid!D9"),
+        ("SelfCopy", "Самоссылка", "SelfCopy!D9"),
+    ]
+    build_xlsx(path, cell_xfs=[0, 164], num_formats={164: '0.00 "RUB"'}, sheets=[
+        SheetSpec(sheet, [
+            *_ruler(8, "B", "DEF"),
+            _text("B9", label),
+            CellSpec("D9", "2", formula=formula, style=1 if sheet == "LocalCurrency" else None),
+            CellSpec("E9", "3"), CellSpec("F9", "4"),
+        ])
+        for sheet, label, formula in rows
+    ])
+    return path, cyclic
+
+
+@pytest.fixture(scope="module")
+def reordered_copy_chain_book(tmp_path_factory: pytest.TempPathFactory) -> Path:
+    def cells(label: str, *specs: CellSpec) -> list[CellSpec]:
+        return [*_ruler(12, "C", "GHI"), _text("C13", label), *specs, CellSpec("I13", "4")]
+
+    return build_xlsx(
+        tmp_path_factory.mktemp("reordered-copy-chain") / "source.xlsx",
+        cell_xfs=[0, 164],
+        num_formats={164: '0.00 "RUB"'},
+        sheets=[
+            SheetSpec("Result", cells(
+                "Долг по договорам", CellSpec("G13", "2", formula="Bridge!G13"),
+                CellSpec("H13", "2", formula="Bridge!H13"),
+            )),
+            SheetSpec("Second", cells(
+                "Заём к возврату", CellSpec("G13", "2", formula="First!G13"),
+            )),
+            SheetSpec("Independent", [
+                *cells("Outstanding debt (USD thousands)", CellSpec("H13", "2")),
+                _text("D12", "Unit"), _text("D13", "USDk"),
+            ]),
+            SheetSpec("Bridge", cells(
+                "Долг к выплате", CellSpec("G13", "2", formula="Disclosure!G13"),
+                CellSpec("H13", "2", formula="Independent!H13"),
+            )),
+            SheetSpec("FormatCopy", cells(
+                "Раскрытие по формату", CellSpec("G13", "2", formula="FormatOrigin!G13"),
+            )),
+            SheetSpec("Disclosure", cells(
+                "Долг по балансу (тыс. руб.)", CellSpec("G13", "2", formula="First!G13"),
+                CellSpec("H13", "2"),
+            )),
+            SheetSpec("First", cells(
+                "Заём к погашению", CellSpec("G13", "2", formula="Second!G13"),
+            )),
+            SheetSpec("FormatOrigin", cells("Долг по первичке", CellSpec("G13", "2", style=1))),
+        ],
+    )
+
+
+def _publish_copy_chain(
+    tmp_path: Path, source: Path, stream: bool,
+) -> tuple[Settings, Path]:
+    settings = Settings(
+        data_dir=tmp_path, embedded_worker=False, _env_file=None,
+        parse_streaming=stream, graph_stream=stream, json_stream=stream,
+    )
+    dest = session_job_dir(tmp_path, _JOB)
+    shared = shared_book_dir(tmp_path, _JOB)
+    book = shared / "source" / "source.xlsx"
+    book.parent.mkdir(parents=True)
+    book.write_bytes(source.read_bytes())
+    Pipeline(settings).run(dest, job_id=_JOB, source_filename=source.name, shared_dir=shared)
+    return settings, dest
+
+
+def test_proven_sources_rejects_a_self_copy() -> None:
+    assert observations._proven_sources("Debt!D9", {"Debt!D9": "Debt!D9"}) is None
+
+
+def _debt_units(item: dict) -> tuple:
+    assert item["value"] == "2"
+    assert item["value_status"] == "cached"
+    unit = item["unit"]
+    return (
+        unit["kind"], unit["currency"], unit["scale"],
+        item["scale_factor"], item["normalized_value"],
+    )
+
+
+@pytest.mark.parametrize("stream", [False, True], ids=["ordinary", "streaming"])
+def test_copy_cycle_preserves_local_units_and_formula_trace(
+    tmp_path: Path, copy_chain_book: tuple[Path, bool], stream: bool,
+) -> None:
+    source, cyclic = copy_chain_book
+    settings, dest = _publish_copy_chain(tmp_path, source, stream)
+    full_rub = ("money", "RUB", "k", 1000, "2000")
+    unscaled = (None, None, None, None, "2")
+    local_rub = ("money", "RUB", None, None, "2")
+    expected = {
+        "LoopAnchor": ("Циклический долг (тыс. руб.)", full_rub),
+        "LoopMid": ("Заём в цикле", unscaled if cyclic else full_rub),
+        "LoopTail": ("Долг после цикла", unscaled if cyclic else full_rub),
+        "LocalCurrency": ("Долг по выписке", local_rub if cyclic else full_rub),
+        "SelfCopy": ("Самоссылка", unscaled),
+    }
+    copy_refs = {"LoopTail!D9": "LoopMid!D9", "LoopMid!D9": "LoopAnchor!D9"}
+    if cyclic:
+        copy_refs["LoopAnchor!D9"] = "LoopMid!D9"
+    graph = json.loads((dest / "graph" / "graph.json").read_text(encoding="utf-8"))
+    links = {link["cell"]: link for link in graph["links"]}
+    for addr, source in copy_refs.items():
+        assert links[addr]["refs"] == [source]
+        assert links[addr]["value_source_cell"] == source
+    assert "value_source_cell" not in links["SelfCopy!D9"]
+    context = json.loads((dest / "context" / "context.json").read_text(encoding="utf-8"))
+    local_units = {
+        row["sheet"]: (row["unit"], row["hints"].get("currency"), row["scale_factor"])
+        for block in context["blocks"] for row in block["rows"] if row["sheet"] in expected
+    }
+    assert local_units["LoopAnchor"] == ("money", "RUB", 1000)
+    assert local_units["LoopMid"] == local_units["LoopTail"] == (None, None, None)
+
+    endpoint = f"/v1/context-jobs/{_JOB}"
+    uri = f"{endpoint}/observations"
+    with TestClient(create_app(settings)) as client:
+        for sheet, (label, unit) in expected.items():
+            for depth in (0, 3):
+                response = client.get(uri, params={"q": label, "precedent_depth": depth})
+                assert response.status_code == 200, response.text
+                payload = response.json()
+                assert payload["schema_version"] == "observation-2"
+                item, = [
+                    item for item in payload["observations"]
+                    if item["source"] == {"sheet": sheet, "cell": "D9"}
+                    and item["period_id"] == "2023"
+                ]
+                assert item["label"] == label
+                assert _debt_units(item) == unit
+                if sheet == "LoopTail":
+                    assert item["formula"]["text"] == "LoopMid!D9"
+                    precedents = [
+                        (p["row_key"], p["cell"], p["period_id"], p["value"], p["label"])
+                        for p in item["formula"]["precedents"]
+                    ]
+                    assert precedents == ([
+                        (f"{parent}|9|{parent}!r8", "D9", "2023", "2", expected[parent][0])
+                        for parent in ("LoopMid", "LoopAnchor")
+                    ] if depth else [])
+                    assert item["formula"]["precedents_total"] == len(precedents)
+        trace = client.get(f"{endpoint}/graph/trace", params={"from": "LoopTail!D9"})
+        assert trace.status_code == 200, trace.text
+    traced = trace.json()
+    assert [(node["node_id"], node["depth"]) for node in traced["nodes"]] == [
+        ("LoopTail!D9", 0), ("LoopMid!D9", 1), ("LoopAnchor!D9", 2),
+    ]
+    assert {(edge["source"], edge["target"]) for edge in traced["edges"]} == set(copy_refs.items())
+    if cyclic:
+        assert traced["stopped"] == "cycle"
+
+
+@pytest.mark.parametrize("stream", [False, True], ids=["ordinary", "streaming"])
+def test_copy_cycle_checks_past_money_label_and_keeps_independent_period(
+    tmp_path: Path, reordered_copy_chain_book: Path, stream: bool,
+) -> None:
+    settings, _ = _publish_copy_chain(tmp_path, reordered_copy_chain_book, stream)
+    uri = f"/v1/context-jobs/{_JOB}/observations"
+    with TestClient(create_app(settings)) as client:
+        response = client.get(uri, params={"q": "Долг по договорам"})
+        assert response.status_code == 200, response.text
+        results = {
+            (item["source"]["sheet"], item["source"]["cell"], item["period_id"]): _debt_units(item)
+            for item in response.json()["observations"]
+            if item["period_id"] in ("2023", "2024")
+        }
+        assert results == {
+            ("Result", "G13", "2023"): (None, None, None, None, "2"),
+            ("Result", "H13", "2024"): ("money", "USD", "k", 1000, "2000"),
+        }
+        response = client.get(uri, params={"q": "Раскрытие по формату", "period_id": "2023"})
+        assert response.status_code == 200, response.text
+        item, = response.json()["observations"]
+        assert item["source"] == {"sheet": "FormatCopy", "cell": "G13"}
+        assert item["period_id"] == "2023"
+        assert _debt_units(item) == ("money", "RUB", None, None, "2")
