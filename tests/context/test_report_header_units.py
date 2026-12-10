@@ -1597,15 +1597,18 @@ def _legacy_observation_validator(
     period_id: list[str] | None,
     limit: int,
     precedent_depth: int,
+    representation_version: int | None = None,
 ) -> tuple[str, ObservationInputs]:
-    """Observation ETag as built on main ``4c279736`` for this same snapshot.
+    """Observation ETag for this snapshot using a fixed route tuple.
 
-    The route tuple there was the selector, limit, depth, ``trace_range_members``
-    and ``ObservationInputs.cache_key()``. It did not include a representation
-    version. This copy does not follow the tuple the route builds now.
+    ``representation_version=None`` is main ``4c279736``: selector, limit,
+    depth, ``trace_range_members`` and ``ObservationInputs.cache_key()``.
+    ``1`` is the tuple on ``ed8572c``. Neither follows the tuple the route
+    builds now.
     """
     inputs = ObservationInputs.capture(dest, book, with_trace=bool(precedent_depth))
     key = (
+        *((representation_version,) if representation_version is not None else ()),
         row_key,
         q,
         period_id,
@@ -1663,3 +1666,128 @@ def test_copy_cycle_rejects_stale_observation_etag(tmp_path: Path, stream: bool)
     assert not cached.content
     after = ObservationInputs.capture(dest, book, with_trace=bool(depth))
     assert after == before
+
+
+def _self_copy_book(path: Path) -> Path:
+    """Direct self-copy, two hops, and one IF selecting either branch."""
+    def sheet(name: str, label: str, formula: str | None) -> SheetSpec:
+        return SheetSpec(name, [
+            *_ruler(8, "B", "DEF"),
+            _text("B9", label),
+            CellSpec("D9", "2", formula=formula),
+            CellSpec("E9", "3"), CellSpec("F9", "4"),
+        ])
+
+    return build_xlsx(path, sheets=[
+        sheet("Договоры", "Остаток (тыс. руб.)", "D9"),
+        sheet("Выписка", "Сумма по выписке", "Договоры!D9"),
+        sheet("Реестр", "Строка реестра", "Выписка!D9"),
+        sheet("Источник", "Независимый долг (тыс. руб.)", None),
+        sheet("Прямая", "Прямая копия", "Источник!D9"),
+        SheetSpec("Признаки", [
+            CellSpec("B9", "Да", type="str"), CellSpec("C9", "Да", type="str"),
+            CellSpec("B10", "Да", type="str"), CellSpec("C10", "Нет", type="str"),
+        ]),
+        sheet(
+            "ВыборСамо", "Выбор самоссылки",
+            "IF(Признаки!B9=Признаки!C9,Договоры!D9,Источник!D9)",
+        ),
+        sheet(
+            "ВыборИсточник", "Выбор источника",
+            "IF(Признаки!B10=Признаки!C10,Договоры!D9,Источник!D9)",
+        ),
+    ])
+
+
+@pytest.mark.parametrize("stream", [False, True], ids=["ordinary", "streaming"])
+def test_self_copy_does_not_lend_its_scale(tmp_path: Path, stream: bool) -> None:
+    source = tmp_path / "incoming" / "self.xlsx"
+    source.parent.mkdir()
+    settings, dest = _publish_copy_chain(tmp_path, _self_copy_book(source), stream)
+    book = shared_book_dir(tmp_path, _JOB)
+    full_rub = ("money", "RUB", "k", 1000, "2000")
+    unscaled = (None, None, None, None, "2")
+    expected = {
+        "Договоры": full_rub,
+        "Выписка": unscaled,
+        "Реестр": unscaled,
+        "Источник": full_rub,
+        "Прямая": full_rub,
+        "ВыборСамо": unscaled,
+        "ВыборИсточник": full_rub,
+    }
+    graph = json.loads((dest / "graph" / "graph.json").read_text(encoding="utf-8"))
+    links = {link["cell"]: link for link in graph["links"]}
+    assert links["Договоры!D9"]["formula"] == "D9"
+    assert links["Договоры!D9"]["refs"] == ["Договоры!D9"]
+    assert "value_source_cell" not in links["Договоры!D9"]
+    assert links["Выписка!D9"]["value_source_cell"] == "Договоры!D9"
+    assert links["Реестр!D9"]["value_source_cell"] == "Выписка!D9"
+    assert links["ВыборСамо!D9"]["value_source_cell"] == "Договоры!D9"
+    assert links["ВыборИсточник!D9"]["value_source_cell"] == "Источник!D9"
+    assert "Договоры!D9" in links["ВыборИсточник!D9"]["refs"]
+    uri = f"/v1/context-jobs/{_JOB}/observations"
+    with TestClient(create_app(settings)) as client:
+        for depth in (0, 3):
+            for label, unit in (
+                ("Остаток (тыс. руб.)", expected["Договоры"]),
+                ("Сумма по выписке", expected["Выписка"]),
+                ("Строка реестра", expected["Реестр"]),
+                ("Независимый долг (тыс. руб.)", expected["Источник"]),
+                ("Прямая копия", expected["Прямая"]),
+                ("Выбор самоссылки", expected["ВыборСамо"]),
+                ("Выбор источника", expected["ВыборИсточник"]),
+            ):
+                params = {
+                    "q": label, "period_id": "2023",
+                    "precedent_depth": depth, "limit": 24,
+                }
+                response = client.get(uri, params=params)
+                assert response.status_code == 200, response.text
+                item, = [
+                    item for item in response.json()["observations"]
+                    if item["source"]["cell"] == "D9" and item["period_id"] == "2023"
+                ]
+                assert _debt_units(item) == unit
+        params = {
+            "q": "Сумма по выписке", "period_id": "2023",
+            "precedent_depth": 0, "limit": 24,
+        }
+        legacy, before = _legacy_observation_validator(
+            dest, book, settings,
+            row_key=None, q="Сумма по выписке", period_id=["2023"],
+            limit=24, precedent_depth=0, representation_version=1,
+        )
+        stale = client.get(uri, params=params, headers={"If-None-Match": legacy})
+        assert stale.status_code == 200, stale.text
+        current = stale.headers["etag"]
+        assert current.startswith('"') and not current.startswith("W/")
+        assert current != legacy
+        item, = stale.json()["observations"]
+        assert item["value"] == "2"
+        assert item["normalized_value"] == "2"
+        assert item["unit"]["currency"] is None
+        assert item["scale_factor"] is None
+        head = client.head(uri, params=params)
+        assert head.status_code == 200
+        assert head.headers["etag"] == current
+        cached = client.get(uri, params=params, headers={"If-None-Match": current})
+    assert cached.status_code == 304
+    assert cached.headers["etag"] == current
+    assert not cached.content
+    after = ObservationInputs.capture(dest, book, with_trace=False)
+    assert after == before
+    trace_settings = settings
+    with TestClient(create_app(trace_settings)) as client:
+        trace = client.get(
+            f"/v1/context-jobs/{_JOB}/graph/trace", params={"from": "Выписка!D9"},
+        )
+    assert trace.status_code == 200, trace.text
+    traced = trace.json()
+    assert traced["stopped"] == "cycle"
+    assert ["Выписка!D9", "Договоры!D9"] in [
+        [edge["source"], edge["target"]] for edge in traced["edges"]
+    ]
+    assert ["Договоры!D9", "Договоры!D9"] in [
+        [edge["source"], edge["target"]] for edge in traced["edges"]
+    ]

@@ -110,10 +110,16 @@ def _inherit_copy_units(
         if parent and parent not in needed:
             needed.add(parent)
             pending.append(parent)
-    copies = [link for link in links if link.cell in needed and link.value_source_cell]
-    cells, confirmed = copy_caches(cell_cache, copies)
+    # A self-copy is absent from value_source_cell. Re-prove it from the formula
+    # already stored on this snapshot so inheritance does not stop on it as if
+    # it were an independent source. An unselected IF branch is not re-proved.
+    proof_links = [
+        link for link in links
+        if link.cell in needed and (link.value_source_cell or link.formula)
+    ]
+    cells, confirmed = copy_caches(cell_cache, proof_links)
     proven = {
-        link.cell: link.value_source_cell for link in copies
+        link.cell: link.value_source_cell for link in proof_links
         if link.value_source_cell is not None
         and confirmed.get(link.cell) == link.value_source_cell
         and populated_caches_agree(
@@ -121,6 +127,9 @@ def _inherit_copy_units(
             str(cells.get(link.value_source_cell, {}).get("cached_value") or ""),
         )
     }
+    for cell, target in confirmed.items():
+        if target == cell and cell in needed:
+            proven[cell] = cell
     if not proven:
         return
     chains = {

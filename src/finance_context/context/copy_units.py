@@ -52,6 +52,7 @@ def copy_caches(path: Path, links: Sequence[FormulaLink]) -> tuple[dict, dict[st
             )
         ),
         cells=rows,
+        include_self=True,
     )
     return by_cell, confirmed
 

@@ -40,7 +40,7 @@ router = APIRouter()
 _NOT_MODIFIED = {304: {"description": "Not modified"}}
 _OWN_LABEL = "Case-insensitive substring of the row's own label."
 # Bump when the observation body can change for unchanged input artifacts.
-_OBSERVATION_REPRESENTATION_VERSION = 1
+_OBSERVATION_REPRESENTATION_VERSION = 2
 
 
 def _stat_head(etag: str) -> Response:
