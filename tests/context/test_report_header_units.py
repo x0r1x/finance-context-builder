@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import json
+from hashlib import sha256
 from pathlib import Path
 
 import pyarrow as pa
@@ -12,8 +13,12 @@ from fastapi.testclient import TestClient
 from tests.helpers.xlsx import CellSpec, SheetSpec, build_xlsx
 
 from finance_context.api.app import create_app
+from finance_context.api.etag import json_bytes, strong_etag
+from finance_context.api.http import _content_sha256, _schema_id
 from finance_context.app.pipeline import Pipeline
 from finance_context.context import observations
+from finance_context.graph.trace import ObservationInputs
+from finance_context.models.observation import ObservationDocument
 from finance_context.settings import Settings
 from finance_context.store.paths import session_job_dir, shared_book_dir
 
@@ -1562,3 +1567,99 @@ def test_copy_cycle_checks_past_money_label_and_keeps_independent_period(
         assert item["source"] == {"sheet": "FormatCopy", "cell": "G13"}
         assert item["period_id"] == "2023"
         assert _debt_units(item) == ("money", "RUB", None, None, "2")
+
+
+def _cyclic_copy_book(path: Path) -> Path:
+    """A=B, B=A, C=B. The copied D9 caches are 2, and A is labeled «тыс. руб.»."""
+    rows = (
+        ("LoopAnchor", "Циклический долг (тыс. руб.)", "LoopMid!D9"),
+        ("LoopMid", "Заём в цикле", "LoopAnchor!D9"),
+        ("LoopTail", "Долг после цикла", "LoopMid!D9"),
+    )
+    return build_xlsx(path, sheets=[
+        SheetSpec(sheet, [
+            *_ruler(8, "B", "DEF"),
+            _text("B9", label),
+            CellSpec("D9", "2", formula=formula),
+            CellSpec("E9", "3"), CellSpec("F9", "4"),
+        ])
+        for sheet, label, formula in rows
+    ])
+
+
+def _legacy_observation_validator(
+    dest: Path,
+    book: Path,
+    settings: Settings,
+    *,
+    row_key: list[str] | None,
+    q: str | None,
+    period_id: list[str] | None,
+    limit: int,
+    precedent_depth: int,
+) -> tuple[str, ObservationInputs]:
+    """Observation ETag as built on main ``4c279736`` for this same snapshot.
+
+    The route tuple there was the selector, limit, depth, ``trace_range_members``
+    and ``ObservationInputs.cache_key()``. It did not include a representation
+    version. This copy does not follow the tuple the route builds now.
+    """
+    inputs = ObservationInputs.capture(dest, book, with_trace=bool(precedent_depth))
+    key = (
+        row_key,
+        q,
+        period_id,
+        limit,
+        precedent_depth,
+        settings.trace_range_members,
+        inputs.cache_key(),
+    )
+    variant = sha256(json_bytes(key)).hexdigest()
+    etag = strong_etag(
+        _schema_id(ObservationDocument), _content_sha256(dest), variant=variant,
+    )
+    return etag, inputs
+
+
+@pytest.mark.parametrize("stream", [False, True], ids=["ordinary", "streaming"])
+def test_copy_cycle_rejects_stale_observation_etag(tmp_path: Path, stream: bool) -> None:
+    source = tmp_path / "incoming" / "cycle.xlsx"
+    source.parent.mkdir()
+    settings, dest = _publish_copy_chain(tmp_path, _cyclic_copy_book(source), stream)
+    book = shared_book_dir(tmp_path, _JOB)
+    depth = 0
+    limit = 24
+    params = {
+        "q": "Долг после цикла",
+        "period_id": "2023",
+        "precedent_depth": depth,
+        "limit": limit,
+    }
+    legacy, before = _legacy_observation_validator(
+        dest, book, settings,
+        row_key=None,
+        q="Долг после цикла",
+        period_id=["2023"],
+        limit=limit,
+        precedent_depth=depth,
+    )
+    uri = f"/v1/context-jobs/{_JOB}/observations"
+    with TestClient(create_app(settings)) as client:
+        response = client.get(uri, params=params, headers={"If-None-Match": legacy})
+        assert response.status_code == 200, response.text
+        current = response.headers["etag"]
+        assert current.startswith('"') and not current.startswith("W/")
+        assert current != legacy
+        item, = response.json()["observations"]
+        assert item["source"] == {"sheet": "LoopTail", "cell": "D9"}
+        assert item["period_id"] == "2023"
+        assert item["value"] == "2"
+        assert item["normalized_value"] == "2"
+        assert item["unit"]["currency"] is None
+        assert item["scale_factor"] is None
+        cached = client.get(uri, params=params, headers={"If-None-Match": current})
+    assert cached.status_code == 304
+    assert cached.headers["etag"] == current
+    assert not cached.content
+    after = ObservationInputs.capture(dest, book, with_trace=bool(depth))
+    assert after == before
