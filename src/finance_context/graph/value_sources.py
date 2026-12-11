@@ -105,9 +105,18 @@ def _cache_rows(book: Path) -> Iterator[dict]:
 
 
 def value_sources(
-    book: Path, formulas: Iterable[tuple[str, str, list[str]]], cells: Iterable[dict] | None = None
+    book: Path,
+    formulas: Iterable[tuple[str, str, list[str]]],
+    cells: Iterable[dict] | None = None,
+    *,
+    include_self: bool = False,
 ) -> dict[str, str]:
-    """Prove a single-cell copy from the formula shape and saved condition operands."""
+    """Prove a single-cell copy from the formula shape and saved condition operands.
+
+    A self-reference is not a published source. ``include_self`` keeps it for
+    inheritance, which must not treat that cell as an independent chain end.
+    An unselected ``IF`` branch is not a cycle: only the proved branch is returned.
+    """
     engine = FormulaEngine()
     direct = {}
     conditional = {}
@@ -121,7 +130,8 @@ def value_sources(
         ast = engine.parse(formula, sheet=sheet, addr=addr).ast
         if ast is None:
             continue
-        if (target := _copy_ref(ast, sheet)) in refs and target != cell:
+        target = _copy_ref(ast, sheet)
+        if target in refs:
             direct[cell] = target
             wanted.update((cell, target))
             continue
@@ -137,7 +147,7 @@ def value_sources(
         if left is None or right is None:
             continue
         targets = (_copy_ref(yes, sheet), _copy_ref(no, sheet))
-        choices = tuple(target if target in refs and target != cell else None for target in targets)
+        choices = tuple(target if target in refs else None for target in targets)
         if any(choices):
             conditional[cell] = (left, right, choices)
             wanted.update((cell, left, right))
@@ -162,7 +172,10 @@ def value_sources(
         if target is not None and not _cache_conflicts(result, cached.get(target, "")):
             direct[cell] = target
     # Two populated caches must agree. A missing cache is not contrary evidence.
-    return {
+    proven = {
         cell: target for cell, target in direct.items()
         if not _cache_conflicts(cached.get(cell, ""), cached.get(target, ""))
     }
+    if include_self:
+        return proven
+    return {cell: target for cell, target in proven.items() if target != cell}

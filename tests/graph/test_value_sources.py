@@ -1,9 +1,11 @@
 import json
+from pathlib import Path
 
 import pytest
 from tests.helpers.xlsx import CellSpec, SheetSpec, build_xlsx
 
 from finance_context.app.pipeline import Pipeline
+from finance_context.graph.value_sources import value_sources
 from finance_context.settings import Settings
 
 
@@ -124,6 +126,41 @@ def test_graph_publishes_the_selected_value_source(tmp_path, stream):
     assert {
         addr: links.get(f"Раскрытия!{addr}", {}).get("value_source_cell") for addr in expected
     } == expected
+
+
+def test_self_copy_is_unpublished_and_unselected_if_branch_is_not_a_cycle() -> None:
+    cells = [
+        {"sheet": "Договоры", "addr": "D9", "cached_value": "2"},
+        {"sheet": "Признаки", "addr": "B9", "cached_value": "Да"},
+        {"sheet": "Признаки", "addr": "C9", "cached_value": "Да"},
+        {"sheet": "Признаки", "addr": "B10", "cached_value": "Да"},
+        {"sheet": "Признаки", "addr": "C10", "cached_value": "Нет"},
+        {"sheet": "Источник", "addr": "D9", "cached_value": "2"},
+        {"sheet": "Сам", "addr": "D9", "cached_value": "2"},
+    ]
+    refs = [
+        "Признаки!B9", "Признаки!C9", "Признаки!B10", "Признаки!C10",
+        "Договоры!D9", "Источник!D9", "Сам!D9",
+    ]
+    formulas = [
+        ("Договоры!D9", "D9", ["Договоры!D9"]),
+        ("ВыборСамо!D9", "IF(Признаки!B9=Признаки!C9,Договоры!D9,Источник!D9)", refs),
+        ("ВыборИсточник!D9", "IF(Признаки!B10=Признаки!C10,Договоры!D9,Источник!D9)", refs),
+        ("Сам!D9", "IF(Признаки!B9=Признаки!C9,D9,Источник!D9)", refs),
+        ("СамНет!D9", "IF(Признаки!B10=Признаки!C10,D9,Источник!D9)", refs),
+    ]
+    published = value_sources(Path("."), formulas, cells)
+    confirmed = value_sources(Path("."), formulas, cells, include_self=True)
+    assert published == {
+        "ВыборСамо!D9": "Договоры!D9",
+        "ВыборИсточник!D9": "Источник!D9",
+        "СамНет!D9": "Источник!D9",
+    }
+    assert confirmed == {
+        **published,
+        "Договоры!D9": "Договоры!D9",
+        "Сам!D9": "Сам!D9",
+    }
 
 
 @pytest.mark.parametrize('stream', [False, True])

@@ -110,10 +110,16 @@ def _inherit_copy_units(
         if parent and parent not in needed:
             needed.add(parent)
             pending.append(parent)
-    copies = [link for link in links if link.cell in needed and link.value_source_cell]
-    cells, confirmed = copy_caches(cell_cache, copies)
+    # A self-copy is absent from value_source_cell. Re-prove it from the formula
+    # already stored on this snapshot so inheritance does not stop on it as if
+    # it were an independent source. An unselected IF branch is not re-proved.
+    proof_links = [
+        link for link in links
+        if link.cell in needed and (link.value_source_cell or link.formula)
+    ]
+    cells, confirmed = copy_caches(cell_cache, proof_links)
     proven = {
-        link.cell: link.value_source_cell for link in copies
+        link.cell: link.value_source_cell for link in proof_links
         if link.value_source_cell is not None
         and confirmed.get(link.cell) == link.value_source_cell
         and populated_caches_agree(
@@ -121,27 +127,38 @@ def _inherit_copy_units(
             str(cells.get(link.value_source_cell, {}).get("cached_value") or ""),
         )
     }
+    for cell, target in confirmed.items():
+        if target == cell and cell in needed:
+            proven[cell] = cell
     if not proven:
         return
-    origins = {
-        cell for target in targets for cell in _proven_sources(target, proven)
+    chains = {
+        target: chain for target in targets if (chain := _proven_sources(target, proven))
     }
+    if not chains:
+        return
+    origins = {cell for chain in chains.values() for cell in chain}
     source_views = _copy_source_views(context, axes, origins)
     for item, row in selected:
         target_id = _cell_id(item)
-        origin = _money_context_origin(target_id, proven, source_views, cells)
+        chain = chains.get(target_id)
+        if chain is None:
+            continue
+        origin = _money_context_origin(chain, source_views, cells)
         if origin is not None and origin in cells and target_id in cells:
             inherit_copy_unit(
                 item, row, cells[target_id], source_views.get(origin, ()), cells[origin]
             )
 
 
-def _proven_sources(start: str, proven: dict[str, str]) -> list[str]:
-    """Follow confirmed copies. A visited set stops a cycle."""
-    seen: set[str] = set()
+def _proven_sources(start: str, proven: dict[str, str]) -> list[str] | None:
+    """Return the full confirmed path, or None if it enters a cycle."""
+    seen = {start}
     chain: list[str] = []
     current = proven.get(start)
-    while current and current not in seen:
+    while current is not None:
+        if current in seen:
+            return None
         seen.add(current)
         chain.append(current)
         current = proven.get(current)
@@ -168,8 +185,7 @@ def _published_unit(
 
 
 def _money_context_origin(
-    start: str,
-    proven: dict[str, str],
+    chain: Sequence[str],
     views: dict[str, list[tuple[Observation, BlockRow]]],
     cells: dict,
 ) -> str | None:
@@ -181,7 +197,6 @@ def _money_context_origin(
     the chain. When nothing further has a scale, the currency is copied and
     the multiplier stays unset.
     """
-    chain = _proven_sources(start, proven)
     candidate: str | None = None
     partial: str | None = None
     spec: tuple[str, str, int] | None = None
