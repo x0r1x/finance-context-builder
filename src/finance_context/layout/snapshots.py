@@ -54,7 +54,7 @@ def _measures(by_row, heading, first, last, date1904):
     if not all(fields) or len({s.casefold() for s in fields}) != len(fields):
         return None
     title = max(
-        (c for c in captions if int(c["col"]) < first and _text(c, date1904)),
+        (c for c in captions if int(c["col"]) < first and _name(c, date1904)),
         key=lambda c: int(c["col"]), default=None,
     )
     section = _name(title, date1904)
@@ -196,51 +196,106 @@ def snapshot_blocks(sheet, by_row, date1904):
                 if not positions & taken:
                     blocks.append(block)
                     taken.update(positions)
-            if anchor.get("formula_raw"):
-                groups.append((anchor, blocks[start:]))
+            groups.append((anchor, blocks[start:]))
     return blocks, axes, taken, groups
 
 
-def snapshot_units(sheet, by_row, groups, blocks, physical_axes, date1904):
-    """A date copied directly from this report can carry its amount declaration.
+def _copied_unit(sheet, anchor, first, blocks, physical_axes):
+    """Only the same report band with an unbroken, exact date copy qualifies."""
+    if not anchor.get("formula_raw"):
+        return None
+    ref = _aggregate_ast(anchor["formula_raw"], sheet) or {}
+    if (
+        ref.get("op") != "ref" or ref.get("external")
+        or ref.get("sheet", sheet) != sheet or ref.get("col") != anchor["col"]
+    ):
+        return None
+    key = first.axis.headers[0].period_key
+    bands = [
+        (block, axis.header_row, period.period_key)
+        for block in blocks
+        for axis in physical_axes.get(block.block_id, ())
+        if ref["row"] <= axis.header_row < first.axis.row
+        for period in axis.periods if period.col == ref["col"]
+    ]
+    sources = [block for block, n, _ in bands if n == ref["row"]]
+    if len(sources) != 1 or len(sources[0].report_units) != 1:
+        return None
+    units = sources[0].report_units
+    if any(
+        period != key or block.label_col != first.label_col or block.report_units != units
+        for block, _, period in bands
+    ):
+        return None
+    return units[0]
 
-    Require the same section band, column, date and currency. An undated list
-    also needs a vertical aggregate of the dated amounts in this group.
+
+def _local_units(by_row, first, date1904):
+    """Read the corner of the merged date and the heading beside the fields."""
+    from finance_context.context.measure import parse_measure
+
+    title = first.axis.row
+    col = first.axis.headers[0].col
+    units = {}
+    for n in (title - 1, title, title + 1):
+        cells = [
+            c for c in by_row.get(n, ())
+            if first.label_col <= c["col"] < col and not c.get("hidden")
+        ]
+        if n < title and any(_number(c, date1904) for c in cells):
+            continue
+        for cell in cells:
+            text = _text(cell, date1904)
+            measure = parse_measure(text)
+            if measure.unit == "money" and measure.currency:
+                units[measure] = text
+    return units
+
+
+def snapshot_units(sheet, by_row, groups, blocks, physical_axes, date1904):
+    """Prefer the measure's caption to the local corner, then the source report.
+
+    A bare ISO code confirms the currency. A scale on that cell stays authoritative.
+    An undated list also needs a vertical aggregate of this group's dated amounts.
     """
     from finance_context.context.measure import is_iso_unit_caption, parse_measure
 
     for anchor, measures in groups:
-        ref = _aggregate_ast(anchor["formula_raw"], sheet) or {}
-        if (
-            ref.get("op") != "ref" or ref.get("external")
-            or ref.get("sheet", sheet) != sheet or ref.get("col") != anchor["col"]
-        ):
-            continue
         first = measures[0]
-        candidates = [
-            block for block in blocks
-            if block.label_col == first.label_col
-            for axis in physical_axes.get(block.block_id, ())
-            if axis.header_row == ref["row"] and axis.header_row < first.axis.row
-            and any(
-                p.col == ref["col"] and p.period_key == first.axis.headers[0].period_key
-                for p in axis.periods
-            )
-        ]
-        if len(candidates) != 1 or len(candidates[0].report_units) != 1:
-            continue
-        caption = candidates[0].report_units[0]
-        report = parse_measure(caption)
+        local = _local_units(by_row, first, date1904)
+        shared = None
+        if len(local) == 1:
+            shared = next(iter(local.values()))
+        elif not local:
+            shared = _copied_unit(sheet, anchor, first, blocks, physical_axes)
         for block in measures:
-            if block.kind != "timeline" and not _includes_group(sheet, by_row, first, block):
+            caption = shared
+            if block.kind == "timeline":
+                field = block.rows[0].section_path[-1]
+                if parse_measure(field).unit == "money":
+                    caption = field
+            else:
+                # Don't infer a common multiplier from mixed source amounts.
+                if (
+                    not first.report_units or not _includes_group(sheet, by_row, first, block)
+                    or any(not row.cells[0].header for row in first.rows)
+                ):
+                    continue
+                caption = first.report_units[0]
+            report = parse_measure(caption)
+            if not report.currency or report.scale in (None, "unit"):
                 continue
             for row in block.rows:
                 unit = row.cells[0]
                 cell = _cell_at(by_row[row.row], unit.col)
-                text = _text(cell, date1904) or ""
+                text = _text(cell, date1904)
+                explicit = parse_measure(text)
+                label = parse_measure(row.label)
+                if label.unit == "money" and label != report:
+                    continue
                 if (
-                    is_iso_unit_caption(text) and text.strip().isalpha()
-                    and parse_measure(text).currency == report.currency
+                    is_iso_unit_caption(text) and explicit.scale == "unit"
+                    and explicit.currency == report.currency
                 ):
                     unit.header = caption
                     block.report_units = [caption]

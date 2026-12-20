@@ -154,3 +154,54 @@ def test_single_date_cannot_give_unrelated_cells_a_period(ambiguous):
         by_row[cell["row"]].append(cell)
     blocks, axes, taken, _ = snapshot_blocks("Книга", by_row, False)
     assert (blocks, axes, taken) == ([], [], set())
+
+
+@pytest.mark.parametrize(("override", "expected"), [
+    ("corner", [1000000, 1000000]),
+    ("unit_heading", [1000000, 1000000]),
+    ("unit", [1000000, 1000000]),
+    ("field", [1000000, 1000]),
+    ("label", [1000000, 1000000]),
+    ("other_currency", [1, 1]),
+    ("conflict", [1, 1]),
+    ("competing", [1, 1]),
+])
+def test_local_measurements_outrank_a_copied_date(override, expected):
+    from tests.helpers.published import published_context
+    from tests.layout.test_detect_rows import _c
+
+    from finance_context.context.observations import build_observations
+    from finance_context.layout.detect import detect_layout
+
+    spec, ref, amount, detail, _ = _example(False)
+    cells = [_c("Книга", c.addr, c.value, formula=c.formula) for c in spec.cells]
+    by_addr = {c["addr"]: c for c in cells}
+    by_addr[ref(amount, 5)]["merge_end_col"] = detail
+    if override in {"corner", "conflict"}:
+        cells.append(_c("Книга", ref(1, 5), "млн руб."))
+    if override == "conflict":
+        cells.append(_c("Книга", ref(2, 5), "тыс. руб."))
+    if override == "unit_heading":
+        cells.append(_c("Книга", ref(amount - 1, 6), "RUBm"))
+    if override == "unit":
+        by_addr[ref(amount - 1, 7)]["cached_value"] = "RUBm"
+    if override == "field":
+        by_addr[ref(amount, 6)]["cached_value"] = "Carrying amount (RUBm)"
+    if override == "label":
+        by_addr[ref(1, 7)]["cached_value"] = "Облигации, млн руб."
+    if override == "other_currency":
+        by_addr[ref(amount - 1, 7)]["cached_value"] = "USD"
+    if override == "competing":
+        cells.extend(_c("Книга", ref(amount - i, 3), str(2032 - i)) for i in range(4))
+        cells.extend([_c("Книга", ref(1, 4), "Резерв"), _c("Книга", ref(amount, 4), "29")])
+
+    layout = detect_layout(cells)
+    context = published_context(
+        job_id="local-scale", workbook_meta={"sheets": [{"name": "Книга"}]},
+        cells=cells, layout=layout,
+    )
+    found = build_observations(context, [], q="Облигации")
+    selected = {o.source.cell: o for o in found.observations}
+    pair = [selected[ref(col, 7)] for col in (amount, detail)]
+    assert [o.scale_factor for o in pair] == expected
+    assert all(o.unit.currency == ("USD" if override == "other_currency" else "RUB") for o in pair)
