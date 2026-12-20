@@ -483,6 +483,12 @@ def _stream_one_block(
                     ),
                     None,
                 )
+                # A local currency code beneath a confirmed same-currency scale
+                # is part of that declaration. Keep the active-format safeguards.
+                if report_unit and any(
+                    item.role == "unit" and item.header == report_unit for item in role_cells
+                ):
+                    unit_text = unit_from_cell = None
                 hints = _resolved_hints(
                     layout_row,
                     None if header_banner else unit_text,

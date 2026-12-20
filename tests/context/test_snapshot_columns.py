@@ -1,0 +1,156 @@
+"""A dated group of measures and a separate currency list among side tables."""
+
+import json
+from pathlib import Path
+
+import pytest
+from fastapi.testclient import TestClient
+from tests.helpers.xlsx import CellSpec, SheetSpec, build_xlsx
+
+from finance_context.api.app import create_app
+from finance_context.app.pipeline import Pipeline
+from finance_context.excel.a1 import index_to_col
+from finance_context.settings import Settings
+from finance_context.store.paths import session_job_dir, shared_book_dir
+
+
+def _example(swap, *, closed=True):
+    # Move both tables and put the summary on the opposite side.
+    left, right = (15, 5) if swap else (3, 12)
+    top = 7 if swap else 4
+    cells = []
+
+    def ref(col, row):
+        return f"{index_to_col(col)}{top + row}"
+
+    def add(col, row, value, formula=None):
+        cells.append(CellSpec(
+            ref(col, row), str(value), formula=formula,
+            type="inlineStr" if isinstance(value, str) and not formula else None,
+        ))
+
+    add(left - 1, -2, "тыс. руб.")
+    for start, year, title in [
+        (left, 2019, "Поступления"), (right, 2030 if swap else 2026, "Plan" if swap else "Fact")
+    ]:
+        add(start - 2, 0, "Year")
+        for i in (1, 2):
+            add(start - 2, i, f"{title} {i}")
+        for i in range(4):
+            add(start + i, 0, year + i if start == left else f"{i + 1} кв. {year}")
+            add(start + i, 1, 110 + i)
+            add(start + i, 2, 120 + i)
+
+    amount, detail, total = left + 3, left + 4, right + 3
+    add(amount, 5, 2022, ref(amount, 0))
+    add(left - 2, 6, "Долг")
+    add(amount, 6, "Carrying amount")
+    add(detail, 6, "Стоимость портфеля")
+    add(right - 2, 6, "Примечание к оценке долга")
+    for i, name in enumerate(("Облигации", "Займы", "Кредиты"), 7):
+        add(left - 2, i, name)
+        add(amount - 1, i, "RUR")
+        if i < 9:
+            add(amount, i, i)
+            add(detail, i, i, ref(amount, i))
+            add(right, i, "Section total" if i == 7 else "Other debt")
+            add(total - 1, i, "USD" if swap else "RUB")
+            add(total, i, 15, f"SUM({ref(amount, 7)}:{ref(amount, 8)})")
+        else:
+            add(right, i, "Контроль")
+            add(total - 1, i, "USD" if swap else "RUB")
+            add(total, i, 0, f"{ref(total, 7)}-{ref(total, 8)}")
+    merges = [f"{ref(right - 2, 6)}:{ref(total, 6)}"]
+    if closed:
+        merges.append(f"{ref(amount, 5)}:{ref(detail, 5)}")
+    return SheetSpec("Книга", cells, merges=merges), ref, amount, detail, total
+
+
+@pytest.mark.parametrize("stream", [False, True])
+@pytest.mark.parametrize("swap", [False, True])
+def test_merged_snapshot_and_local_amounts(tmp_path: Path, stream: bool, swap: bool):
+    settings = Settings(
+        _env_file=None, data_dir=tmp_path, embedded_worker=False,
+        parse_streaming=stream, graph_stream=stream, json_stream=stream,
+    )
+    job = "a" * 64
+    dest = session_job_dir(tmp_path, job)
+    book = shared_book_dir(tmp_path, job)
+    sheet, ref, amount, detail, total = _example(swap)
+    build_xlsx(book / "source/source.xlsx", sheets=[sheet])
+    Pipeline(settings).run(dest, job_id=job, shared_dir=book, source_filename="book.xlsx")
+    context = json.loads((dest / "context/context.json").read_text())
+    graph = json.loads((dest / "graph/graph.json").read_text())
+    links = {link["cell"]: link for link in graph["links"]}
+    with TestClient(create_app(settings)) as client:
+        rows = {}
+        facts = {}
+        for block in context["blocks"]:
+            for row in block["rows"]:
+                key = row["row_key"]
+                rows[key] = row
+                response = client.get(
+                    f"/v1/context-jobs/{job}/observations",
+                    params={"row_key": key, "limit": 48, "precedent_depth": 1},
+                )
+                response.raise_for_status()
+                assert not response.json()["truncated"]
+                for item in response.json()["observations"]:
+                    if item["value"] is None:
+                        continue
+                    addr = item["source"]["cell"]
+                    assert addr not in facts
+                    facts[addr] = item
+    for i, label in enumerate(("Облигации", "Займы"), 7):
+        a, b, c = ref(amount, i), ref(detail, i), ref(total, i)
+        assert {a, b, c} <= facts.keys()
+        for addr in (a, b):
+            item = facts[addr]
+            assert item["value"] == str(i)
+            assert item["period_id"] == "2022"
+            assert item["label"] == label
+            assert item["unit"]["currency"] == "RUB"
+            assert item["scale_factor"] == 1000
+        assert ref(amount - 1, i) not in facts
+        assert "Стоимость портфеля" in rows[facts[b]["row_key"]]["label_path"]
+        assert "scenario" not in facts[b]
+        assert links[f"Книга!{b}"]["value_source_cell"] == f"Книга!{a}"
+        assert facts[b]["formula"]["precedents"][0]["row_key"] == facts[a]["row_key"]
+        assert facts[c]["period_id"] == f"c{total}"
+        assert facts[c]["label"] == ("Section total" if i == 7 else "Other debt")
+        assert facts[c]["unit"]["currency"] == ("USD" if swap else "RUB")
+        assert facts[c]["value"] == "15"
+        assert facts[c]["scale_factor"] == (1 if swap else 1000)
+        for addr in (b, c):
+            link = links[f"Книга!{addr}"]
+            assert link["row_key"] == facts[addr]["row_key"]
+            assert link["period_id"] == facts[addr]["period_id"]
+    assert ref(detail, 9) not in facts
+    assert ref(total, 9) not in facts
+    assert facts[ref(total, 1)]["period_id"] == ("2030Q4" if swap else "2026Q4")
+
+
+@pytest.mark.parametrize("ambiguous", ["unmerged", "scenario", "duplicate", "missing_unit"])
+def test_single_date_cannot_give_unrelated_cells_a_period(ambiguous):
+    from collections import defaultdict
+
+    from tests.layout.test_detect_rows import _c
+
+    from finance_context.layout.snapshots import snapshot_blocks
+
+    spec, ref, amount, detail, _ = _example(False, closed=ambiguous != "unmerged")
+    by_row = defaultdict(list)
+    for item in spec.cells:
+        if ambiguous == "missing_unit" and item.addr == ref(amount - 1, 8):
+            continue
+        if item.addr == ref(detail, 6):
+            if ambiguous == "scenario":
+                item.value = "Факт"
+            if ambiguous == "duplicate":
+                item.value = "Carrying amount"
+        cell = _c("Книга", item.addr, item.value, formula=item.formula)
+        if ambiguous != "unmerged" and item.addr == ref(amount, 5):
+            cell["merge_end_col"] = detail
+        by_row[cell["row"]].append(cell)
+    blocks, axes, taken, _ = snapshot_blocks("Книга", by_row, False)
+    assert (blocks, axes, taken) == ([], [], set())

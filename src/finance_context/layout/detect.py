@@ -64,6 +64,7 @@ from finance_context.layout.rows import (
     _year_run_is_header,
 )
 from finance_context.layout.sensitivity import sensitivity_blocks
+from finance_context.layout.snapshots import snapshot_blocks, snapshot_units
 from finance_context.layout.timelines import _share_repeated_axes, link_workbook_timelines
 from finance_context.layout.units import is_unit_text
 
@@ -209,6 +210,11 @@ def _blocks_indexed(
     if grid_cells:
         by_row = _without_taken(by_row, grid_cells)
         bind_row_index(by_row)
+    snapshot_rows = by_row
+    snapshots, snapshot_axes, reserved, groups_for_units = snapshot_blocks(sheet, by_row, date1904)
+    if reserved:
+        by_row = _without_taken(by_row, reserved)
+        bind_row_index(by_row)
     found, axis_notes = _axis_candidates(sheet, by_row, date1904, hidden_cols)
     if fallbacks:
         found = [(band, a) for band, a in found if not fallbacks.rejects(sheet, a, by_row)]
@@ -221,7 +227,7 @@ def _blocks_indexed(
         by_row = _without_taken(by_row, panel_cells)
         bind_row_index(by_row)
     local_claims: dict[int, set[int]] = defaultdict(set)
-    for row, col in grid_cells | panel_cells:
+    for row, col in grid_cells | panel_cells | reserved:
         local_claims[row].add(col)
     row_ids = sorted(by_row)
     vertical = [
@@ -394,14 +400,16 @@ def _blocks_indexed(
         taken=_vertical_period_cells(axes) | side_taken,
         axes=axes,
     )
-    if covered or grids or panels or sparse_params:
-        local = [*covered, *grids, *panels]
+    if covered or grids or panels or sparse_params or snapshots:
+        axes.extend(snapshot_axes)
+        local = [*covered, *grids, *panels, *snapshots]
         _disambiguate_ids(local)
         blocks = sorted(
             [*blocks, *local, *sparse_params],
             key=lambda block: min((row.row for row in block.rows), default=0),
         )
     report_units(blocks, original_block_axes, by_row, date1904)
+    snapshot_units(sheet, snapshot_rows, groups_for_units, blocks, original_block_axes, date1904)
     return blocks, axes, [*axis_notes, *notes]
 
 
