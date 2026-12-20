@@ -284,6 +284,22 @@ class _SheetSpill:
             pq.write_table(pa.Table.from_batches([part]), path)
             self._parts[name].append(path)
 
+    def index_fallback_rows(self) -> None:
+        """Read only candidate rows from the spill, including split batches."""
+        import pyarrow.parquet as pq
+
+        sources = self.fallbacks.source_rows()
+        for name, paths in self._parts.items():
+            if not (wanted := sources.get(name.casefold())):
+                continue
+            for path in paths:
+                rows = pq.read_table(
+                    path, columns=["sheet", "row", "col", "cached_value"],
+                    filters=[("row", "in", list(wanted))],
+                )
+                for cell in rows.to_pylist():
+                    self.fallbacks.add_source(cell)
+
     def pop(self, name: str) -> list[LayoutCell]:
         paths = self._parts.pop(name, [])
         cells: list[LayoutCell] = []
@@ -338,6 +354,7 @@ def _group_layout_cells(path: Path) -> tuple[list[str], _SheetSpill]:
         columns = list(_LAYOUT_COLUMNS)
         for batch in pq.ParquetFile(path).iter_batches(columns=columns, batch_size=_PARQUET_BATCH):
             spill.write_batch(batch)
+        spill.index_fallback_rows()
     except Exception:
         spill.close()
         raise

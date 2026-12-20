@@ -97,6 +97,12 @@ def detect_layout(
             by_sheet[name] = bucket
             order.append(name)
         bucket.append(cell)
+    sources = fallbacks.source_rows()
+    for name, sheet_cells in by_sheet.items():
+        if wanted := sources.get(name.casefold()):
+            for cell in sheet_cells:
+                if int(cell["row"]) in wanted:
+                    fallbacks.add_source(cell)
     sheets = [
         _sheet_layout(
             name,

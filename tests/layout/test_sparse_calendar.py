@@ -290,7 +290,7 @@ def test_value_under_blank_between_descending_headers_stays_local():
     assert [c.col for c in params[0].rows[0].cells if c.role == "value"] == [6]
 
 
-@pytest.mark.parametrize("copy", ["direct", "link", "lookup"])
+@pytest.mark.parametrize("copy", ["direct", "link", "lookup", "lookup_twin"])
 @pytest.mark.parametrize("error", [True, False])
 def test_conditional_dates_need_a_real_error_in_the_referenced_input(copy, error):
     source = "План" if copy == "direct" else "Источник"
@@ -311,14 +311,22 @@ def test_conditional_dates_need_a_real_error_in_the_referenced_input(copy, error
         cells.append(dict(_cell(8, col, serial, formula, source), number_format="dd.mm.yyyy"))
         if copy != "direct":
             formula = f"='Источник'!{format_addr(col, 8)}"
-            if copy == "lookup":
-                formula = f"=INDEX('Источник'!$E$8:$I$8,1,MATCH({i + 1},'Источник'!$E$7:$I$7,0))"
-                cells.append(_cell(7, col, i + 1, sheet=source))
+            if copy in {"lookup", "lookup_twin"}:
+                formula = f"=INDEX('Источник'!$E$8:$J$8,1,MATCH({i + 1},'Источник'!$E$7:$J$7,0))"
+                # MATCH selects a literal twin in the same source range.
+                # An identical date outside the array must not affect it.
+                twin = copy == "lookup_twin"
+                cells.append(_cell(7, col + int(twin), i + 1, sheet=source))
+                other = col + 1 if twin else col + 10
+                cells.append(
+                    dict(_cell(8, other, f"{serial}.0", sheet=source), number_format="dd.mm.yyyy")
+                )
             cells.append(dict(_cell(8, col, serial, formula), number_format="dd.mm.yyyy"))
     cells.append(_cell(2, 4, "#DIV/0!" if error else "2021", "=1/0" if error else "=2021", source))
     sheet = next(s for s in detect_layout(cells).sheets if s.name == "План")
-    assert [a.header_row for a in sheet.axes] == ([17] if error else [8, 17])
-    if error:
+    rejected = error and copy != "lookup_twin"
+    assert [a.header_row for a in sheet.axes] == ([17] if rejected else [8, 17])
+    if rejected:
         assert [c.col for b in sheet.blocks for r in b.rows if r.row == 11 for c in r.cells] == [
             5,
             7,
