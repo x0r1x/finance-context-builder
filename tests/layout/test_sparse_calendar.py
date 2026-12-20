@@ -269,3 +269,22 @@ def test_local_values_on_either_side_survive_blank_headers_and_spacers(shift, si
     ]
     assert [cell.col for cell in params.rows[0].cells] == positions
     assert not {cell.col for cell in timeline.rows[0].cells} & set(positions)
+
+
+def test_value_under_blank_between_descending_headers_stays_local():
+    cells = [
+        _cell(4, 2, "Показатель"),
+        _cell(4, 3, "Ед. изм."),
+        _cell(9, 2, "Оборот"),
+        _cell(9, 3, "млн руб."),
+    ]
+    for i, year in enumerate([2031, 2030, None, 2028, 2027]):
+        if year is not None:
+            cells.append(_cell(4, 4 + i, year))
+        cells.append(_cell(9, 4 + i, 201 + i))
+    sheet = detect_layout(cells).sheets[0]
+    assert [p.period_key for a in sheet.axes for p in a.periods] == ["2031", "2030", "2028", "2027"]
+    params = [b for b in sheet.blocks if b.kind == "params"]
+    assert len(params) == 1
+    assert [(h.col, h.period_key) for h in params[0].axis.headers] == [(6, "c6")]
+    assert [c.col for c in params[0].rows[0].cells if c.role == "value"] == [6]

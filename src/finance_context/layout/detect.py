@@ -51,13 +51,16 @@ from finance_context.layout.rows import (
     _NAME_COLUMN_SKIP,
     _SERVICE_MARK,
     _band_title,
+    _bare_year_values,
     _column_headers,
     _data_rows,
     _is_banner_gap,
     _is_empty_row,
     _label_piece,
     _label_span,
+    _ordered_year_header,
     _year_label_section,
+    _year_run_is_header,
 )
 from finance_context.layout.sensitivity import sensitivity_blocks
 from finance_context.layout.timelines import _share_repeated_axes, link_workbook_timelines
@@ -399,15 +402,25 @@ def _sparse_parameters(
     A blank heading gives a neutral local key. Only the row's own label,
     other rulers and an independent line name limit the search.
     """
-    if axis.grain not in {"quarter", "year"} or len(axis.periods) < 3:
-        return None
     cols = [p.col for p in axis.periods]
-    stride = cols[1] - cols[0]
-    if stride <= 1 or any(b - a != stride for a, b in zip(cols, cols[1:], strict=False)):
+    source = local.get(axis.header_row, [])
+    if len(cols) < 2:
         return None
+    stride = cols[1] - cols[0]
+    sparse = (
+        axis.grain in {"quarter", "year"} and len(cols) >= 3 and stride > 1
+        and all(b - a == stride for a, b in zip(cols, cols[1:], strict=False))
+    )
+    if not sparse:
+        # A missing heading can split a reversed year row into two dense
+        # rulers. A value in the gap belongs to neither of them.
+        if not all(len(p.period_key) == 4 and p.period_key.isdigit() for p in axis.periods):
+            return None
+        years = _bare_year_values(source, date1904)
+        if _year_run_is_header(years) or not _ordered_year_header(years, source, date1904):
+            return None
     left = max((c for c in period_cols if c < cols[0]), default=0)
     right = min((c for c in period_cols if c > cols[-1]), default=None)
-    source = local.get(axis.header_row, [])
     body: list[LayoutRow] = []
     used: set[int] = set()
     for row in rows:
