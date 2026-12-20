@@ -237,3 +237,35 @@ def test_side_table_has_its_own_name_and_periods(sparse_first):
         "Выручка": [(sparse + 2 * i, f"2018Q{i + 1}") for i in range(3)],
         "Costs": [(dense + i, str(2022 + i)) for i in range(3)],
     }
+
+
+@pytest.mark.parametrize("shift", [0, 35])
+@pytest.mark.parametrize(
+    ("sides", "expected"),
+    [
+        ({1: None, 2: "База"}, ["", "база"]),
+        ({2: "31.03.2023", 3: "Base Case"}, ["2023-03-31", "base-case"]),
+        ({-2: "31.03.2023", -1: "Base Case"}, ["2023-03-31", "base-case"]),
+        ({-1: "База", 1: None, 2: "Стресс"}, ["база", "", "стресс"]),
+    ],
+)
+def test_local_values_on_either_side_survive_blank_headers_and_spacers(shift, sides, expected):
+    first = 9 + shift
+    cells = _quarters(8, first, 3)
+    cells[0] = _cell(11, 2 + shift, "Выручка")
+    positions = []
+    for offset, caption in sides.items():
+        col = (first if offset < 0 else first + 4) + 2 * offset
+        positions.append(col)
+        if caption:
+            cells.append(_cell(8, col, caption))
+        cells.append(_cell(11, col, 100 + offset))
+    sheet = detect_layout(cells).sheets[0]
+    timeline, params = sheet.blocks
+    assert timeline.kind == "timeline" and params.kind == "params"
+    assert [p.period_key for p in sheet.axes[0].periods] == ["2018Q1", "2018Q2", "2018Q3"]
+    assert [(h.col, h.period_key) for h in params.axis.headers] == [
+        (col, key or f"c{col}") for col, key in zip(positions, expected, strict=True)
+    ]
+    assert [cell.col for cell in params.rows[0].cells] == positions
+    assert not {cell.col for cell in timeline.rows[0].cells} & set(positions)

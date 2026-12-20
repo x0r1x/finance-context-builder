@@ -394,10 +394,10 @@ def _sparse_parameters(
     date1904: bool,
     taken: set[tuple[int, int]],
 ) -> Block | None:
-    """Keep the named local columns following a sparse calendar.
+    """Keep observed values on both sides of a sparse calendar.
 
-    Stop at a spacer with a caption, another axis or a separate row name.
-    An isolated date identifies its own column, never an inferred quarter.
+    A blank heading gives a neutral local key. Only the row's own label,
+    other rulers and an independent line name limit the search.
     """
     if axis.grain not in {"quarter", "year"} or len(axis.periods) < 3:
         return None
@@ -405,47 +405,54 @@ def _sparse_parameters(
     stride = cols[1] - cols[0]
     if stride <= 1 or any(b - a != stride for a, b in zip(cols, cols[1:], strict=False)):
         return None
-    headers: list[AxisHeader] = []
+    left = max((c for c in period_cols if c < cols[0]), default=0)
+    right = min((c for c in period_cols if c > cols[-1]), default=None)
     source = local.get(axis.header_row, [])
-    col = cols[-1] + stride
-    while col not in period_cols:
-        cell = _cell_at(source, col)
-        text = _text(cell, date1904) if cell else None
-        if not text or _is_number(text) or any(
-            _cell_at(source, gap) for gap in range(col - stride + 1, col)
-        ):
-            break
-        hit = classify_header(text)
-        key = hit.period_key if hit and hit.period_key[:4].isdigit() else _header_slug(text)
-        if not key or any(h.period_key == key for h in headers):
-            key = f"c{col}"
-        headers.append(AxisHeader(col=col, text=text, role="value", period_key=key))
-        col += stride
-    if not headers:
-        return None
     body: list[LayoutRow] = []
+    used: set[int] = set()
     for row in rows:
         if row.row <= axis.header_row:
             continue
-        cells = local[row.row]
-        selected = []
-        for h in headers:
-            if any(
-                cols[-1] < int(c["col"]) < h.col and _name_cell(c, date1904)
-                and not _value_cell(c, date1904) for c in cells
-            ):
+        floor = max(left, row.label_col or label_col)
+        stubs = {c.col: c.role for c in row.cells}
+        selected: list[RowCell] = []
+        for cell in sorted(local[row.row], key=lambda c: int(c["col"])):
+            col = int(cell["col"])
+            if col <= floor or cols[0] <= col <= cols[-1]:
+                continue
+            if right is not None and col >= right:
                 break
-            pos = row.row, h.col
-            if pos not in taken and _year_value_cell(_cell_at(cells, h.col), date1904):
-                selected.append(RowCell(col=h.col, role="value", header=h.text))
-                taken.add(pos)
+            if col < cols[0] and stubs.get(col) != "value":
+                continue
+            if not _value_cell(cell, date1904):
+                if _name_cell(cell, date1904):
+                    break
+                continue
+            if (row.row, col) in taken:
+                continue
+            header = _cell_at(source, col)
+            text = _text(header, date1904) if header else None
+            selected.append(RowCell(col=col, role="value", header=text))
+            taken.add((row.row, col))
+            used.add(col)
         if selected:
+            moved = {c.col for c in selected}
+            row.cells = [c for c in row.cells if c.col not in moved]
             units = [c for c in row.cells if c.role == "unit"]
             body.append(replace(row, cells=[*units, *selected], kind="fact"))
     if not body:
         return None
-    used = {cell.col for row in body for cell in row.cells if cell.role == "value"}
-    headers = [h for h in headers if h.col in used]
+    headers: list[AxisHeader] = []
+    keys: set[str] = set()
+    for col in sorted(used):
+        cell = _cell_at(source, col)
+        text = (_text(cell, date1904) if cell else None) or ""
+        hit = classify_header(text)
+        key = hit.period_key if hit and hit.period_key[:4].isdigit() else _header_slug(text)
+        if not key or key in keys:
+            key = f"c{col}"
+        keys.add(key)
+        headers.append(AxisHeader(col=col, text=text, role="value", period_key=key))
     block_id = f"{axis.id}c{headers[0].col}"
     return Block(
         block_id=block_id,
