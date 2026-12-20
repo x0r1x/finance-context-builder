@@ -18,8 +18,6 @@ SCALE_FACTORS: dict[str, int] = {
     "bn": 1_000_000_000,
 }
 
-_NOISE_RATIO = 1e-6
-
 
 def scale_factor_for(scale: str | None) -> int | None:
     if scale is None:
@@ -59,21 +57,8 @@ def normalize_value(text: str | None, factor: int | None) -> str | None:
 
 
 def normalize_series(values: list[str | None], factor: int | None) -> list[str | None]:
-    """Base-unit amounts. A float residue far below the series scale is 0.
-
-    `1.9e-11` next to `60000` is rounding left by the workbook, not a balance.
-    """
-    out = [normalize_value(value, factor) for value in values]
-    numbers = [abs(_parse_number(item) or 0.0) for item in out if item is not None]
-    scale = max(numbers, default=0.0)
-    if scale == 0.0:
-        return out
-    return [
-        "0"
-        if item is not None and abs(_parse_number(item) or 0.0) < _NOISE_RATIO * scale
-        else item
-        for item in out
-    ]
+    """Normalize each cache independently so other periods cannot erase small amounts."""
+    return [normalize_value(value, factor) for value in values]
 
 
 def _is_zero(text: str) -> bool:
