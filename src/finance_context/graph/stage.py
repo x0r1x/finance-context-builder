@@ -30,18 +30,12 @@ from finance_context.graph.models import (
     GraphDocument,
     IdCount,
 )
+from finance_context.graph.ownership import GraphCells
 from finance_context.graph.ranges import CellGrid, RangeHops, SegmentIds, hop_flags, is_cell_id
 from finance_context.graph.refs import parse_node_id
 from finance_context.graph.value_sources import value_sources
-from finance_context.layout.models import (
-    Layout,
-    is_series_column,
-    is_value_block,
-    published_row_key,
-    shared_horizontal_rows,
-)
+from finance_context.layout.models import Layout
 from finance_context.layout.periods import period_position
-from finance_context.layout.resolve import axes_for, horizontal_columns, period_headers
 from finance_context.memory import trim_process_heap
 from finance_context.models.context import GraphPointer
 from finance_context.observability import log_event
@@ -120,28 +114,6 @@ def _rss_mark(mark: str, **fields: object) -> None:
     )
 
 
-class _Periods:
-    """Period of a node. A transposed value is keyed by its own cell."""
-
-    def __init__(
-        self,
-        period_by_cell: dict[tuple[str, int], str],
-        transposed: dict[tuple[str, int, int], tuple[str, str]] | None = None,
-    ) -> None:
-        self._columns = period_by_cell
-        self._cells = transposed or {}
-
-    def get(self, node: str, default: str | None = None) -> str | None:
-        parsed = parse_node_id(node)
-        if parsed is None:
-            return default
-        sheet, col, row = parsed
-        hit = self._cells.get((sheet, row, col))
-        if hit is not None:
-            return hit[1]
-        return self._columns.get((sheet, col), default)
-
-
 class _Formula:
     """One graph link: its layout identity, its refs, and later its formula text.
 
@@ -168,58 +140,8 @@ class _Formula:
         self.lag_bits = 0
 
 
-def _formula_record(
-    sheet, row, col, addr, raw, row_meta, period_by_cell, transposed, side=None
-) -> tuple[str, _Formula]:
-    row_key, period_id = _at_cell(
-        transposed, row_meta, period_by_cell, sheet, row, col, side
-    )
-    return f"{sheet}!{addr}", _Formula(str(raw), row_key, period_id)
-
-
-def _formula_identity(
-    sheet, row, col, addr, row_meta, period_by_cell, transposed, side=None
-) -> tuple[str, _Formula]:
-    """Same identity as ``_formula_record`` with the formula text left on disk."""
-    row_key, period_id = _at_cell(
-        transposed, row_meta, period_by_cell, sheet, row, col, side
-    )
-    return f"{sheet}!{addr}", _Formula(None, row_key, period_id, formula_cell=True)
-
-
-def _at_cell(
-    transposed: dict[tuple[str, int, int], tuple[str, str]],
-    row_meta: dict[tuple[str, int], str],
-    period_by_col: dict[tuple[str, int], str],
-    sheet: str,
-    row: int,
-    col: int,
-    side: dict[tuple[str, int, int], str] | None = None,
-) -> tuple[str | None, str | None]:
-    """Row key and period id of one cell. A cell-specific key wins over the column.
-
-    A horizontal row shared by two blocks is resolved from ``side`` by column.
-    The sheet-wide column map still supplies the period key.
-    """
-    hit = transposed.get((str(sheet), int(row), int(col)))
-    if hit is not None:
-        return hit
-    if side:
-        shared = side.get((str(sheet), int(row), int(col)))
-        if shared is not None:
-            return shared, period_by_col.get((str(sheet), int(col)))
-    return (
-        row_meta.get((str(sheet), int(row))),
-        period_by_col.get((str(sheet), int(col))),
-    )
-
-
-def _load_formulas(
-    book: Path, row_meta, period_by_cell, transposed=None, side=None
-) -> dict[str, _Formula]:
-    """Formula rows only. Value cells and formula text stay in the parquet file."""
-    if transposed is None:
-        transposed = {}
+def _load_formulas(book: Path, period_of: GraphCells) -> dict[str, _Formula]:
+    """Formula identities only. Load formula text after the cycle matrix."""
     import pyarrow.compute as pc
     import pyarrow.parquet as pq
 
@@ -239,17 +161,9 @@ def _load_formulas(
         cols = kept.column(2).to_pylist()
         addrs = kept.column(3).to_pylist()
         for index, sheet in enumerate(sheets):
-            node, rec = _formula_identity(
-                sheet,
-                rows[index],
-                cols[index],
-                addrs[index],
-                row_meta,
-                period_by_cell,
-                transposed,
-                side,
-            )
-            found[node] = rec
+            key, period = period_of.at(sheet, rows[index], cols[index])
+            node = f"{sheet}!{addrs[index]}"
+            found[node] = _Formula(None, key, period, formula_cell=True)
     return found
 
 
@@ -281,28 +195,15 @@ def _attach_formula_text(book: Path, formulas: dict[str, _Formula]) -> None:
         del raw
 
 
-def _formulas_from_cells(
-    cells, row_meta, period_by_cell, transposed=None, side=None
-) -> dict[str, _Formula]:
-    if transposed is None:
-        transposed = {}
+def _formulas_from_cells(cells, period_of: GraphCells) -> dict[str, _Formula]:
     found: dict[str, _Formula] = {}
     for cell in cells:
         raw = cell.get("formula_raw")
         if not raw:
             continue
-        node, rec = _formula_record(
-            cell["sheet"],
-            cell["row"],
-            cell["col"],
-            cell["addr"],
-            raw,
-            row_meta,
-            period_by_cell,
-            transposed,
-            side,
-        )
-        found[node] = rec
+        key, period = period_of.at(cell["sheet"], cell["row"], cell["col"])
+        node = f"{cell['sheet']}!{cell['addr']}"
+        found[node] = _Formula(str(raw), key, period)
     return found
 
 
@@ -369,14 +270,11 @@ def _circular_rows(layout: Layout) -> dict[tuple[str, int], str]:
 def _stream_index(
     book: Path,
     path: Path,
-    row_meta: dict[tuple[str, int], str],
-    period_by_cell: dict[tuple[str, int], str],
-    transposed: dict[tuple[str, int, int], tuple[str, str]],
+    period_of: GraphCells,
     circular: dict[tuple[str, int], str],
     cell_edge_path: Path | None,
     cell_edges: list | None,
     row_group_rows: int,
-    side: dict[tuple[str, int, int], str] | None = None,
 ) -> tuple[int, dict[tuple[str, int], list[str]]]:
     """Write the graph index from parquet. The cell dictionaries are not kept."""
     import pyarrow.parquet as pq
@@ -413,9 +311,7 @@ def _stream_index(
                     else:
                         node_type = "empty"
                     node_id = f"{sheet}!{addr}"
-                    row_key, period_id = _at_cell(
-                        transposed, row_meta, period_by_cell, sheet, row_n, col_n, side
-                    )
+                    row_key, period_id = period_of.at(sheet, row_n, col_n)
                     row = (
                         node_id,
                         sheet,
@@ -439,7 +335,7 @@ def _stream_index(
         for node_id in empty_ids:
             if node_id not in still_empty:
                 continue
-            row = _empty_index_row(node_id, row_meta, period_by_cell, transposed, side)
+            row = _empty_index_row(node_id, period_of)
             for slot, item in enumerate(row):
                 chunk[slot].append(item)
             count += 1
@@ -515,11 +411,7 @@ def build_formula_graph(
             cell_edges = read_parquet(cell_edge_path) if cell_edge_path.is_file() else []
         cell_edges = [as_cell_edge(edge) for edge in cell_edges]
 
-    side = _side_cells(layout)
-    row_meta = _row_meta(layout, side)
-    period_by_cell, _period_index = _period_maps(layout)
-    transposed = _local_value_cells(layout, side)
-    transposed.update(_transposed_cells(layout))
+    period_of = GraphCells(layout)
     circular = _circular_rows(layout)
     if stream:
         # Row maps are copied. The caller's list slot is already empty.
@@ -530,27 +422,23 @@ def build_formula_graph(
         node_count, circular_ids = _stream_index(
             book,
             dest_dir / "graph" / "index.parquet",
-            row_meta,
-            period_by_cell,
-            transposed,
+            period_of,
             circular,
             cell_edge_path if stream else None,
             cell_edges if not stream else None,
             chosen.parquet_row_group_rows,
-            side,
         )
-        formulas = _load_formulas(book, row_meta, period_by_cell, transposed, side)
-        del row_meta
+        formulas = _load_formulas(book, period_of)
         _rss_mark("formulas_loaded", nodes=node_count, formulas=len(formulas))
         index_rows: list[tuple[object, ...]] = []
     else:
-        index_rows = _index_rows(cells, row_meta, period_by_cell, transposed, side)
+        index_rows = _index_rows(cells, period_of)
         if stream:
             empty_nodes = _empty_nodes_from_parquet(cell_edge_path, {row[0] for row in index_rows})
         else:
             empty_nodes = _empty_range_nodes(cell_edges, {row[0] for row in index_rows})
         index_rows.extend(
-            _empty_index_row(node_id, row_meta, period_by_cell, transposed, side)
+            _empty_index_row(node_id, period_of)
             for node_id in empty_nodes
         )
         write_parquet(
@@ -561,7 +449,7 @@ def build_formula_graph(
         )
         node_count = len(index_rows)
         circular_ids = None
-        formulas = _formulas_from_cells(cells, row_meta, period_by_cell, transposed, side)
+        formulas = _formulas_from_cells(cells, period_of)
 
     if stream:
         cycles, doc, iterate = _graph_from_parquet(
@@ -572,16 +460,14 @@ def build_formula_graph(
             formulas,
             edges,
             index_rows,
-            period_by_cell,
-            transposed,
+            period_of,
             cell_edge_path,
             stream_json=chosen.json_stream,
             node_count=node_count,
             circular_ids=circular_ids,
         )
     else:
-        period_of = _Periods(period_by_cell, transposed)
-        view = _RangeView(book, formulas, period_by_cell)
+        view = _RangeView(book, formulas, period_of)
         enriched = [_enrich_edge(edge, period_of, view) for edge in cell_edges]
         write_parquet(
             dest_dir / "graph" / "edges.parquet",
@@ -717,160 +603,6 @@ def circularity_hints(
     return hints
 
 
-def _side_cells(layout: Layout) -> dict[tuple[str, int, int], str]:
-    """``(sheet, row, col)`` to the row key of the block that owns that column.
-
-    Only rows that sit in two horizontal blocks are entered. One column claimed
-    by two blocks is left out, so the cell is not given to either list.
-    """
-    claimed: dict[tuple[str, int, int], str] = {}
-    conflict: set[tuple[str, int, int]] = set()
-    for sheet in layout.sheets:
-        grouped: dict[int, list] = {}
-        for block in sheet.blocks:
-            seen_rows: set[int] = set()
-            for row in block.rows:
-                if row.value_col:
-                    continue
-                row_n = int(row.row)
-                if row_n in seen_rows:
-                    continue
-                seen_rows.add(row_n)
-                grouped.setdefault(row_n, []).append(block)
-        for row_n, blocks in grouped.items():
-            if len(blocks) < 2:
-                continue
-            for block in blocks:
-                key = published_row_key(
-                    sheet.name, row_n, block.block_id, label_col=block.label_col
-                )
-                for col in horizontal_columns(sheet, block, row_n):
-                    slot = (sheet.name, row_n, col)
-                    previous = claimed.get(slot)
-                    if previous is not None and previous != key:
-                        conflict.add(slot)
-                    else:
-                        claimed[slot] = key
-    for slot in conflict:
-        claimed.pop(slot, None)
-    return claimed
-
-
-def _row_meta(
-    layout: Layout, side: dict[tuple[str, int, int], str] | None = None
-) -> dict[tuple[str, int], str]:
-    """Horizontal rows only. A transposed line shares its label row.
-
-    A row shared by two blocks is not entered. ``side`` may have dropped every
-    column of that row, and a single key here would still hide the other block.
-    """
-    del side
-    out: dict[tuple[str, int], str] = {}
-    for sheet in layout.sheets:
-        shared = shared_horizontal_rows(sheet.blocks)
-        for block in sheet.blocks:
-            for row in block.rows:
-                if row.value_col or int(row.row) in shared:
-                    continue
-                out[(sheet.name, row.row)] = published_row_key(
-                    sheet.name, row.row, block.block_id
-                )
-    return out
-
-
-def _transposed_cells(
-    layout: Layout,
-) -> dict[tuple[str, int, int], tuple[str, str]]:
-    """``(sheet, period row, value col)`` to ``(row_key, period_key)``."""
-    out: dict[tuple[str, int, int], tuple[str, str]] = {}
-    for sheet in layout.sheets:
-        for block in sheet.blocks:
-            for row in block.rows:
-                if not row.value_col:
-                    continue
-                row_key = published_row_key(
-                    sheet.name, row.row, block.block_id, row.value_col
-                )
-                for axis in axes_for(sheet, block):
-                    for period in axis.periods:
-                        if not period.row or not is_series_column(period.kind, period.period_key):
-                            continue
-                        out[(sheet.name, int(period.row), int(row.value_col))] = (
-                            row_key,
-                            period.period_key,
-                        )
-    return out
-
-
-def _local_value_cells(
-    layout: Layout, side: dict[tuple[str, int, int], str] | None = None,
-) -> dict[tuple[str, int, int], tuple[str, str]]:
-    """Use the owning block's period for cells under competing column rulers."""
-    cells: dict[tuple[str, int, int], tuple[str, str]] = {}
-    for sheet in layout.sheets:
-        if len(sheet.blocks) < 2:
-            continue
-        headers_by_block = [period_headers(sheet, block) for block in sheet.blocks]
-        first: dict[int, str] = {}
-        conflicts: set[int] = set()
-        for headers in headers_by_block:
-            for header in headers:
-                if not header.row and first.setdefault(header.col, header.period_key) != (
-                    header.period_key
-                ):
-                    conflicts.add(header.col)
-        if not conflicts:
-            continue
-        shared = shared_horizontal_rows(sheet.blocks)
-        timeline_shared = shared_horizontal_rows([b for b in sheet.blocks if b.kind == "timeline"])
-        for block, headers in zip(sheet.blocks, headers_by_block, strict=True):
-            if not is_value_block(block.kind):
-                if block.kind == "timeline" and any(
-                    row.row in timeline_shared for row in block.rows
-                ):
-                    if side is None:
-                        side = _side_cells(layout)
-                    _side_timeline_cells(cells, sheet.name, block, headers, conflicts, shared, side)
-                continue
-            keys = {
-                header.col: header.period_key for header in headers
-                if header.col in conflicts and header.role in {"value", "unknown"}
-            }
-            if not keys:
-                continue
-            for row in block.rows:
-                key = published_row_key(
-                    sheet.name, row.row, block.block_id,
-                    label_col=block.label_col if row.row in shared else None,
-                )
-                for cell in row.cells:
-                    if cell.col in keys:
-                        cells[sheet.name, row.row, cell.col] = (key, keys[cell.col])
-    return cells
-
-
-def _side_timeline_cells(cells, sheet, block, headers, conflicts, shared, side):
-    keys: dict[int, set[str]] = {}
-    for header in headers:
-        if (not header.row and header.col in conflicts
-                and is_series_column(header.kind, header.period_key)):
-            keys.setdefault(header.col, set()).add(header.period_key)
-    periods = {col: next(iter(options)) for col, options in keys.items() if len(options) == 1}
-    if not periods:
-        return
-    for row in block.rows:
-        if row.value_col:
-            continue
-        shared_row = row.row in shared
-        key = published_row_key(
-            sheet, row.row, block.block_id, label_col=block.label_col if shared_row else None,
-        )
-        for col, period in periods.items():
-            slot = (sheet, row.row, col)
-            if col not in row.excluded_cols and (not shared_row or side.get(slot) == key):
-                cells[slot] = (key, period)
-
-
 def calendar_key(period_id: str) -> str:
     """Lag slot for a period id. ``2024@факт`` and ``2024`` share ``2024``.
 
@@ -900,37 +632,9 @@ def calendar_lag(source_id: str, target_id: str) -> str:
     return str(tgt[1] - src[1])
 
 
-def _period_maps(layout: Layout) -> tuple[dict[tuple[str, int], str], dict[str, int]]:
-    """Cell period ids stay distinct. Variant ids of one period key share its index.
-
-    The index is the absolute position from ``period_position``, comparable
-    only inside that grain. A key that is not a period is omitted.
-    """
-    period_by_cell: dict[tuple[str, int], str] = {}
-    index: dict[str, int] = {}
-    for sheet in layout.sheets:
-        calendar_cols: set[int] = set()
-        for block in sheet.blocks:
-            for header in period_headers(sheet, block):
-                # A vertical period lives on a row. The column map would keep
-                # only the last year of that ruler.
-                local = is_value_block(block.kind)
-                if not header.row and (not local or header.col not in calendar_cols):
-                    period_by_cell[(sheet.name, header.col)] = header.period_key
-                    if not local:
-                        calendar_cols.add(header.col)
-                position = period_position(calendar_key(header.period_key))
-                if position is not None:
-                    index[header.period_key] = position[1]
-    return period_by_cell, index
-
-
 def _index_rows(
     cells: list[dict],
-    row_meta: dict[tuple[str, int], str],
-    period_by_cell: dict[tuple[str, int], str],
-    transposed: dict[tuple[str, int, int], tuple[str, str]],
-    side: dict[tuple[str, int, int], str] | None = None,
+    period_of: GraphCells,
 ) -> list[tuple[object, ...]]:
     rows: list[tuple[object, ...]] = []
     for cell in cells:
@@ -938,9 +642,7 @@ def _index_rows(
         addr = str(cell["addr"])
         row_n = int(cell["row"])
         col_n = int(cell["col"])
-        row_key, period_id = _at_cell(
-            transposed, row_meta, period_by_cell, sheet, row_n, col_n, side
-        )
+        row_key, period_id = period_of.at(sheet, row_n, col_n)
         formula = cell.get("formula_raw")
         cached = cell.get("cached_value")
         if formula:
@@ -978,19 +680,14 @@ def _empty_range_nodes(cell_edges: list[CellEdge], existing: set[str]) -> list[s
 
 def _empty_index_row(
     node_id: str,
-    row_meta: dict[tuple[str, int], str],
-    period_by_cell: dict[tuple[str, int], str],
-    transposed: dict[tuple[str, int, int], tuple[str, str]],
-    side: dict[tuple[str, int, int], str] | None = None,
+    period_of: GraphCells,
 ) -> tuple[object, ...]:
     parsed = parse_node_id(node_id)
     if parsed is None:
         return (node_id, None, None, None, None, "empty")
     sheet, col_n, row_n = parsed
     addr = f"{index_to_col(col_n)}{row_n}"
-    row_key, period_id = _at_cell(
-        transposed, row_meta, period_by_cell, sheet, row_n, col_n, side
-    )
+    row_key, period_id = period_of.at(sheet, row_n, col_n)
     return (
         node_id,
         sheet,
@@ -1029,10 +726,10 @@ class _RangeView:
     cells (for cycles) come from its bounds and the book's cells.
     """
 
-    def __init__(self, book: Path, formulas: dict[str, _Formula], period_by_cell: dict) -> None:
+    def __init__(self, book: Path, formulas: dict[str, _Formula], period_of: GraphCells) -> None:
         self._book = book
         self._formulas = formulas
-        self._period_by_cell = period_by_cell
+        self._period_of = period_of
         self._nodes: dict[str, RangeNode | None] = {}
         self._grid: CellGrid | None = None
         self._hops: RangeHops | None = None
@@ -1068,7 +765,7 @@ class _RangeView:
         return self._hops
 
     def offset_and_lag(
-        self, source: str, node: RangeNode, period_of: dict
+        self, source: str, node: RangeNode, period_of: GraphCells
     ) -> tuple[int | None, str]:
         """Offset and lag to the node's first member, the edge a per-formula
         expansion would have listed first for this range."""
@@ -1087,11 +784,9 @@ class _RangeView:
     def member_periods(self, node: RangeNode) -> list[str | None]:
         cached = self._periods.get(node.node_id)
         if cached is None:
-            periods = {
-                self._period_by_cell.get((node.sheet, col))
-                for col in self.grid().member_columns(node)
-            }
-            cached = sorted(periods, key=lambda value: (value is None, value or ""))
+            grid = self.grid()
+            columns = grid.member_columns(node)
+            cached = sorted(self._period_of.member_periods(node, columns, grid.usage))
             self._periods[node.node_id] = cached
         return cached
 
@@ -1100,12 +795,11 @@ def _add_range_lags(
     lags: dict[str, list[str]],
     users: list[tuple[str, RangeNode]],
     view: _RangeView,
-    period_of: dict,
+    period_of: GraphCells,
 ) -> None:
     """Give a formula the lags it would have had with one edge per range member.
 
-    ``formula_class`` reads these. A member's period is its column's period, so
-    the lags come from the columns the range covers.
+    Several blocks can contribute different periods in one column.
     """
     for source, node in users:
         member_periods = view.member_periods(node)
@@ -1151,13 +845,13 @@ def _release_range_view(view: _RangeView) -> None:
     view._periods.clear()
 
 
-def _member_chain(source: str, member: str, period_of: dict) -> bool:
+def _member_chain(source: str, member: str, period_of: GraphCells) -> bool:
     offset, lag = _offset_and_lag(source, member, period_of)
     return _period_chain(source, member, lag, offset)
 
 
 def _enrich_edge(
-    edge: CellEdge, period_of: dict[str, str | None], view: _RangeView | None = None
+    edge: CellEdge, period_of: GraphCells, view: _RangeView | None = None
 ) -> CellEdge:
     source = str(edge.source or "")
     target = str(edge.target or "")
@@ -1270,7 +964,7 @@ def _empty_nodes_from_parquet(path: Path, existing: set[str]) -> list[str]:
     return found
 
 
-def _offset_and_lag(source: str, target: str, period_of: dict) -> tuple[int | None, str]:
+def _offset_and_lag(source: str, target: str, period_of: GraphCells) -> tuple[int | None, str]:
     src = parse_node_id(source)
     tgt = parse_node_id(target)
     col_offset = None
@@ -1561,8 +1255,7 @@ def _graph_from_parquet(
     formulas,
     edges,
     index_rows,
-    period_by_cell,
-    transposed,
+    period_of: GraphCells,
     path: Path,
     *,
     stream_json: bool,
@@ -1576,7 +1269,6 @@ def _graph_from_parquet(
 
     from finance_context.store.fs import RowGroupWriter
 
-    period_of = _Periods(period_by_cell, transposed)
     kinds: Counter[str] = Counter()
     classes: Counter[str] = Counter()
     seen_class: set[tuple[str, str]] = set()
@@ -1587,7 +1279,7 @@ def _graph_from_parquet(
     # Sources that are not formula cells. Formula records keep their own bits.
     stray_lags: dict[str, int] = {}
     lag_pool: dict[str, str] = {}
-    view = _RangeView(book, formulas, period_by_cell)
+    view = _RangeView(book, formulas, period_of)
     range_users: list[tuple[str, RangeNode]] = []
     ids = _NodeIds()
     src_ids = array.array("i")

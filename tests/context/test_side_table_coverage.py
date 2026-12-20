@@ -5,7 +5,7 @@ from tests.helpers.published import published_context
 from tests.layout.test_detect_rows import _c
 
 from finance_context.excel.a1 import index_to_col
-from finance_context.graph.stage import _local_value_cells, _side_cells
+from finance_context.graph.ownership import GraphCells
 from finance_context.layout.detect import detect_layout
 
 
@@ -90,12 +90,11 @@ def test_side_tables_keep_their_labels_values_and_sections(right_header):
             for col, period, value in zip(columns, periods, values, strict=True)
         ]
     assert rows["Right amount"].series[0].formula == "=RC[-5]*2"
-    owners = _side_cells(layout)
-    assert owners["Model", 5, 2] == rows["Left amount"].row_key
-    assert owners["Model", 5, 7] == rows["Right amount"].row_key
-    periods = _local_value_cells(layout)
-    assert periods["Model", 5, 7] == (rows["Right amount"].row_key, "2025Q1")
-    assert periods["Model", 7, 7] == (rows["Right only"].row_key, "2025Q1")
+    owners = GraphCells(layout)
+    assert owners.at("Model", 5, 2)[0] == rows["Left amount"].row_key
+    assert owners.at("Model", 5, 7)[0] == rows["Right amount"].row_key
+    assert owners.at("Model", 5, 7) == (rows["Right amount"].row_key, "2025Q1")
+    assert owners.at("Model", 7, 7) == (rows["Right only"].row_key, "2025Q1")
     if right_header == 3:
         row = rows["Left during right header"]
         assert _observations(context, row)[0] == ("B3", "2020", "10")

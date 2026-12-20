@@ -6,7 +6,8 @@ from tests.helpers.published import published_context as build_context
 from tests.layout.test_detect_axes import _c
 
 from finance_context.context.observations import build_observations
-from finance_context.graph.stage import _period_maps
+from finance_context.graph.ownership import GraphCells
+from finance_context.graph.stage import calendar_lag
 from finance_context.layout.detect import detect_layout
 
 
@@ -51,10 +52,10 @@ def test_a_marker_without_a_duplicate_keeps_the_calendar_key() -> None:
 def test_graph_index_keeps_both_variant_columns() -> None:
     cells = _fact_plan_sheet()
     layout = detect_layout(cells)
-    period_by_cell, index = _period_maps(layout)
-    assert period_by_cell[("P&L", 2)] == "2024@факт"
-    assert period_by_cell[("P&L", 3)] == "2024@план"
-    assert index["2024@факт"] == index["2024@план"]
+    index = GraphCells(layout)
+    assert index.get("P&L!B2") == "2024@факт"
+    assert index.get("P&L!C2") == "2024@план"
+    assert calendar_lag("2024@факт", "2024@план") == "same"
 
 
 def test_observations_and_block_series_keep_both_variant_columns() -> None:

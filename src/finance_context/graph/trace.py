@@ -9,9 +9,11 @@ from stat import S_ISREG
 
 from finance_context.formulas.csr import SheetUsage, _span_has, present_count, whole_axis
 from finance_context.graph.models import TraceDocument, TraceEdge, TraceNode
+from finance_context.graph.ownership import GraphCells
 from finance_context.graph.ranges import CellGrid, CoverIndex, range_nodes
 from finance_context.graph.refs import parse_node_id
 from finance_context.labels import own_label_contains
+from finance_context.layout.models import Layout
 from finance_context.settings import DEFAULT_TRACE_RANGE_MEMBERS
 from finance_context.store.fs import read_parquet
 
@@ -53,6 +55,7 @@ class TraceInputs:
     index: _TraceFile
     edges: _TraceFile
     presence: _TraceFile
+    layout: _TraceFile
     context: _TraceFile
     graph_json: _TraceFile
 
@@ -66,6 +69,7 @@ class TraceInputs:
             cells=_TraceFile.capture(book / "ir" / "cells.parquet"),
             index=_TraceFile.capture(dest / "graph" / "index.parquet"),
             edges=edges,
+            layout=_TraceFile.capture(book / "layout" / "layout.json"),
             presence=_TraceFile.capture(book / "raw" / "cell_presence.parquet"),
             context=_TraceFile.capture(dest / "context" / "context.json"),
             graph_json=_TraceFile.capture(dest / "graph" / "graph.json"),
@@ -79,6 +83,7 @@ class TraceInputs:
             self.index.identity,
             (self.edges.path.name, self.edges.identity),
             self.presence.identity,
+            self.layout.identity,
             self.context.identity,
             self.graph_json.identity,
         )
@@ -210,7 +215,7 @@ class TraceGraph:
         self._rev = rev
         self._range_nodes = range_nodes(rev)
         self._ranges = (
-            _Ranges(self._range_nodes, index, chosen.presence) if self._range_nodes else None
+            _Ranges(self._range_nodes, index, chosen) if self._range_nodes else None
         )
         self._context_path = chosen.context.path
 
@@ -368,26 +373,30 @@ def _emit(
 class _Ranges:
     """Range nodes of one book for a trace: members, covering nodes, blank cells."""
 
-    def __init__(self, nodes_by_id: dict, index: dict[str, dict], presence: _TraceFile) -> None:
+    def __init__(self, nodes_by_id: dict, index: dict[str, dict], inputs: TraceInputs) -> None:
         self._index = index
-        self._presence = presence
+        self._presence = inputs.presence
+        self._layout = inputs.layout
+        self._owners: GraphCells | None = None
         self._present: SheetUsage | None = None
         self._grid = CellGrid.from_cells(
             node_id for node_id, row in index.items() if row.get("node_type") in _FILLED
         )
         self._cover = CoverIndex(nodes_by_id.values())
         self._members: dict[str, list[str]] = {}
-        self._period_by_col: dict[tuple[str, int], str] = {}
-        self._row_key_by_row: dict[tuple[str, int], str] = {}
-        for node_id, row in index.items():
-            parsed = parse_node_id(node_id)
-            if parsed is None:
-                continue
-            sheet, col, row_n = parsed
-            if row.get("period_id"):
-                self._period_by_col.setdefault((sheet, col), str(row["period_id"]))
-            if row.get("row_key"):
-                self._row_key_by_row.setdefault((sheet, row_n), str(row["row_key"]))
+
+    def _blank_identity(self, sheet: str, row: int, col: int) -> tuple[str | None, str | None]:
+        # A compact range edge has no individual index entries for its blanks.
+        # Resolve them just like an expanded edge, without guessing on legacy snapshots.
+        if self._layout.identity is None:
+            return None, None
+        if self._owners is None:
+            try:
+                layout = Layout.model_validate_json(self._layout.path.read_bytes())
+            except (OSError, ValueError):
+                return None, None
+            self._owners = GraphCells(layout)
+        return self._owners.at(sheet, row, col)
 
     def members(self, node) -> list[str]:
         found = self._members.get(node.node_id)
@@ -448,7 +457,7 @@ class _Ranges:
         parsed = parse_node_id(cell)
         if parsed is None:
             return None
-        return self._period_by_col.get((parsed[0], parsed[1]))
+        return self._blank_identity(parsed[0], parsed[2], parsed[1])[1]
 
     def offset_and_lag(self, reader: str, cell: str) -> tuple[int | None, str]:
         """The offset and lag of the reader -> cell edge a per-formula expansion had."""
@@ -468,11 +477,12 @@ class _Ranges:
         if parsed is None or not self.covers(cell):
             return {}
         sheet, col, row = parsed
+        key, period = self._blank_identity(sheet, row, col)
         return {
             "sheet": sheet,
             "addr": cell.rsplit("!", 1)[1],
-            "row_key": self._row_key_by_row.get((sheet, row)),
-            "period_id": self._period_by_col.get((sheet, col)),
+            "row_key": key,
+            "period_id": period,
             "node_type": "empty",
         }
 

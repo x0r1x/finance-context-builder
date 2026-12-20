@@ -3,7 +3,7 @@ from __future__ import annotations
 from tests.helpers.published import published_context as build_context
 from tests.layout.test_detect_axes import _c
 
-from finance_context.graph.stage import _period_maps
+from finance_context.graph.ownership import GraphCells
 from finance_context.layout.detect import detect_layout
 from finance_context.layout.models import (
     AxisPeriod,
@@ -76,9 +76,9 @@ def test_shifted_model_years_share_one_published_timeline() -> None:
     again = render_markdown(doc.model_validate(doc.model_dump(mode="json")))
     assert again == rendered
 
-    period_by_cell, _index = _period_maps(layout)
-    assert period_by_cell[("Build", 5)] == "Y1"
-    assert period_by_cell[("TBA", 4)] == "Y1"
+    index = GraphCells(layout)
+    assert index.get("Build!E5") == "Y1"
+    assert index.get("TBA!D5") == "Y1"
 
 
 def test_different_lengths_and_conflicting_flags_stay_apart() -> None:
