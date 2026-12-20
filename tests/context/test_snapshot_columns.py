@@ -205,3 +205,64 @@ def test_local_measurements_outrank_a_copied_date(override, expected):
     pair = [selected[ref(col, 7)] for col in (amount, detail)]
     assert [o.scale_factor for o in pair] == expected
     assert all(o.unit.currency == ("USD" if override == "other_currency" else "RUB") for o in pair)
+
+
+@pytest.mark.parametrize("swap", [False, True])
+@pytest.mark.parametrize(("formula", "cached", "local"), [
+    ("{s}*1000", "15000", False),
+    ("IF(1=0,{s},{s}*1000)", "15000", False),
+    ("{s}+IF(1=1,0,Z25)", "15", False),
+    ("SUM(Other!{span})", "15", False),
+    ("Z25", "15", False),
+    ("{s}/1000", "0.015", True),
+])
+def test_amount_scale_needs_its_own_evidence(swap, formula, cached, local):
+    from tests.helpers.published import published_context
+    from tests.layout.test_detect_rows import _c
+
+    from finance_context.context.observations import build_observations
+    from finance_context.layout.detect import detect_layout
+    from finance_context.layout.models import Layout
+
+    spec, ref, amount, detail, total = _example(swap)
+    cells = [_c("Книга", c.addr, c.value, formula=c.formula) for c in spec.cells]
+    index = {cell["addr"]: cell for cell in cells}
+    index[ref(amount, 5)]["merge_end_col"] = detail
+    heading = index[ref(total - 5, 6)]
+    heading["merge_end_col"] = total
+    if local:
+        heading["cached_value"] = "Other loans (RUBm)" if swap else "Другие долги, млн руб."
+    for i in (7, 8):
+        index[ref(total - 1, i)]["cached_value"] = "RUB"
+    # Move the unproved amount before the simple total as well as after it.
+    plain, changed = (8, 7) if swap else (7, 8)
+    span = f"{ref(amount, 7)}:{ref(amount, 8)}"
+    index[ref(total, changed)].update(
+        formula_raw=formula.format(s=f"SUM({span})", span=span), cached_value=cached,
+    )
+    if local:
+        index[ref(total, plain)].update(formula_raw=None, cached_value="3")
+    if formula == "Z25":
+        label = index[ref(total - 3, changed)]
+        label["cached_value"] += " (RUBk)" if swap else ", тыс. руб."
+    layout = Layout.model_validate_json(detect_layout(cells).model_dump_json())
+    context = published_context(
+        job_id="local-list", workbook_meta={"sheets": [{"name": "Книга"}]},
+        cells=cells, layout=layout,
+    )
+    facts = {
+        o.source.cell: o
+        for label in ("Section total", "Other debt")
+        for o in build_observations(context, [], q=label).observations
+    }
+    before, after = (facts[ref(total, i)] for i in (plain, changed))
+    assert before.scale_factor == (1_000_000 if local else 1000)
+    assert before.normalized_value == ("3000000" if local else "15000")
+    assert after.value == cached
+    assert after.period_id == f"c{total}"
+    assert after.unit.currency == "RUB"
+    if formula == "Z25":
+        assert (after.scale_factor, after.normalized_value) == (1000, "15000")
+    else:
+        assert after.scale_factor == (1_000_000 if local else None)
+        assert after.normalized_value == ("15000" if local else None)

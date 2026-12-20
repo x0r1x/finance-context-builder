@@ -500,6 +500,8 @@ def _stream_one_block(
                         else None
                     ),
                 )
+                if layout_row.unresolved_scale and hints.unit == "money":
+                    hints.scale = None
                 series_unit = hints.unit
                 series: list[RowSeries] = []
                 for axis_id, headers in views:
@@ -748,6 +750,9 @@ def _series_numbers(
         values.append(text)
         structural = layout_row.kind not in _SERIES_KINDS and text is None
         statuses.append(value_status(text, applicable=not structural))
+    # No denomination was proved. Do not publish the raw cache as a base amount.
+    if layout_row.unresolved_scale and factor is None:
+        return values, statuses, [None] * len(values)
     return values, statuses, normalize_series(values, factor)
 
 

@@ -186,6 +186,8 @@ class LayoutRow:
     value_col: int | None = None
     cells: list[RowCell] = Field(default_factory=list)
     excluded_cols: list[int] = Field(default_factory=list)
+    # A currency code is known but the stored amount's denomination is ambiguous.
+    unresolved_scale: bool = False
 
     @model_serializer(mode="wrap")
     def _slim(self, handler):
@@ -194,6 +196,8 @@ class LayoutRow:
             data.pop("value_col", None)
         if not data.get("excluded_cols"):
             data.pop("excluded_cols", None)
+        if not data.get("unresolved_scale"):
+            data.pop("unresolved_scale", None)
         return data
 
 

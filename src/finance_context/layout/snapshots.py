@@ -22,9 +22,10 @@ from finance_context.layout.resolve import project_axis
 from finance_context.layout.rows import (
     _CHECK,
     _SERVICE_MARK,
+    _SUM_FUNCS,
     _aggregate_ast,
+    _append_local_span,
     _label_piece,
-    _vertical_aggregate_rows,
 )
 from finance_context.layout.units import is_unit_text
 
@@ -92,6 +93,8 @@ def _amount_lists(sheet, by_row, heading, body, first, last, date1904):
 
     Require two different named amounts. Controls stay in the graph only.
     """
+    from finance_context.context.measure import parse_measure
+
     for banner in by_row[heading]:
         left = int(banner["col"])
         right = int(banner.get("merge_end_col") or left)
@@ -134,6 +137,7 @@ def _amount_lists(sheet, by_row, heading, body, first, last, date1904):
             yield Block(
                 block_id=key, label_col=stub, kind="key_value", rows=rows,
                 axis=Axis(id=key, row=heading, headers=[header]),
+                report_units=[text] if parse_measure(text).unit == "money" else [],
             ), {(n, c) for n, _ in pairs for c in (stub, unit_col, col)}
 
 
@@ -256,7 +260,8 @@ def snapshot_units(sheet, by_row, groups, blocks, physical_axes, date1904):
     """Prefer the measure's caption to the local corner, then the source report.
 
     A bare ISO code confirms the currency. A scale on that cell stays authoritative.
-    An undated list also needs a vertical aggregate of this group's dated amounts.
+    An undated list has its own banner. In its absence each amount must
+    independently prove that it has the denomination of the dated group.
     """
     from finance_context.context.measure import is_iso_unit_caption, parse_measure
 
@@ -270,18 +275,18 @@ def snapshot_units(sheet, by_row, groups, blocks, physical_axes, date1904):
             shared = _copied_unit(sheet, anchor, first, blocks, physical_axes)
         for block in measures:
             caption = shared
+            needs_proof = False
             if block.kind == "timeline":
                 field = block.rows[0].section_path[-1]
                 if parse_measure(field).unit == "money":
                     caption = field
-            else:
-                # Don't infer a common multiplier from mixed source amounts.
-                if (
-                    not first.report_units or not _includes_group(sheet, by_row, first, block)
-                    or any(not row.cells[0].header for row in first.rows)
-                ):
-                    continue
+            elif block.report_units:
+                caption = block.report_units[0]
+            elif first.report_units:
                 caption = first.report_units[0]
+                needs_proof = True
+            else:
+                continue
             report = parse_measure(caption)
             if not report.currency or report.scale in (None, "unit"):
                 continue
@@ -291,23 +296,40 @@ def snapshot_units(sheet, by_row, groups, blocks, physical_axes, date1904):
                 text = _text(cell, date1904)
                 explicit = parse_measure(text)
                 label = parse_measure(row.label)
-                if label.unit == "money" and label != report:
+                if label.unit == "money" and (label != report or needs_proof):
                     continue
                 if (
                     is_iso_unit_caption(text) and explicit.scale == "unit"
                     and explicit.currency == report.currency
                 ):
+                    if needs_proof and not _sums_group(sheet, by_row, first, block, row):
+                        row.unresolved_scale = True
+                        continue
                     unit.header = caption
                     block.report_units = [caption]
 
 
-def _includes_group(sheet, by_row, first, block):
-    amount = first.axis.headers[0].col
-    for row in block.rows:
-        cell = _cell_at(by_row[row.row], block.axis.headers[0].col)
-        formula = cell.get("formula_raw") if cell else None
-        if formula:
-            spans = _vertical_aggregate_rows(formula, row.row, sheet, amount).spans
-            if any(lo <= first.rows[0].row and first.rows[-1].row <= hi for lo, hi in spans):
-                return True
-    return False
+def _sums_group(sheet, by_row, first, block, row):
+    """Only a direct sum of the complete, uniformly scaled local range.
+
+    A subtotal in a branch or one term of an expression cannot establish
+    the denomination of the other terms, or of the result after conversion.
+    """
+    cell = _cell_at(by_row[row.row], block.axis.headers[0].col)
+    formula = cell.get("formula_raw") if cell else None
+    if not formula:
+        return False
+    node = _aggregate_ast(formula, sheet) or {}
+    args = node.get("args") or []
+    if (
+        node.get("op") != "func" or str(node.get("name")).casefold() not in _SUM_FUNCS
+        or len(args) != 1 or not isinstance(args[0], dict) or args[0].get("op") != "range"
+    ):
+        return False
+    spans = []
+    _append_local_span(args[0], sheet, row.row, first.axis.headers[0].col, spans)
+    start, end = first.rows[0].row, first.rows[-1].row
+    return (
+        spans == [(start, end)] and end - start + 1 == len(first.rows)
+        and all(source.cells[0].header for source in first.rows)
+    )
