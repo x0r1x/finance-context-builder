@@ -10,6 +10,9 @@ from tests.helpers.xlsx import CellSpec, SheetSpec, build_xlsx
 from finance_context.api.app import create_app
 from finance_context.app.pipeline import Pipeline
 from finance_context.excel.a1 import index_to_col
+from finance_context.formulas.csr import RangeNode, SheetUsage
+from finance_context.graph.ownership import GraphCells
+from finance_context.layout.models import Axis, AxisHeader, Block, Layout, LayoutRow, SheetLayout
 from finance_context.settings import Settings
 from finance_context.store.fs import read_parquet
 from finance_context.store.paths import session_job_dir, shared_book_dir
@@ -98,3 +101,57 @@ def test_stacked_tables_through_trace(tmp_path: Path, move: bool, stream: bool):
                         f"CF!{target}": (item["row_key"], year, value),
                     }
                     assert [edge["period_lag"] for edge in trace["edges"]] == ["same"]
+
+
+def _range_layout():
+    sheets = []
+    for name, label, year in (("ДДС", "Выручка", 2010), ("CF", "Sales", 2025)):
+        blocks = []
+        for i, start in enumerate((3, 48, 110)):
+            key = f"{name}!{start}"
+            headers = [
+                AxisHeader(col=col, text=str(y), period_key=str(y))
+                for col, y in enumerate((year + 2 * i, year + 2 * i + 1), 4)
+            ]
+            blocks.append(Block(
+                block_id=key, label_col=2, axis=Axis(id=key, row=start, headers=headers),
+                rows=[LayoutRow(row=start + j, label=label) for j in range(1, 40)],
+            ))
+        sheets.append(SheetLayout(name=name, blocks=blocks))
+    return Layout(sheets=sheets)
+
+
+def test_growing_ranges_visit_only_new_members():
+    class Counted(GraphCells):
+        visits = 0
+
+        def at(self, *args):
+            self.visits += 1
+            return super().at(*args)
+
+    cells = Counted(_range_layout())
+    usage = SheetUsage({}, {})
+    for end in range(1, 160):
+        for sheet in ("ДДС", "CF"):
+            node = RangeNode("r", sheet, 4, 5, 1, end)
+            periods = cells.member_periods(node, [4, 5], usage)
+            periods.clear()  # A caller must never mutate the cached prefix.
+    assert cells.visits == 2 * 2 * 3 * 40
+    assert cells.member_periods(node, [4], usage) == {"2025", "2027", "2029"}
+
+
+def test_range_prefixes_match_full_lookup_with_shifts_and_holes():
+    layout = _range_layout()
+    cells, reference = GraphCells(layout), GraphCells(layout)
+    usage = SheetUsage({"ДДС": {4: ((6, 8), (118, 119)), 5: ((56, 60),)}}, {})
+    for start, end in [(1, 121), (1, 45), (48, 86), (48, 119), (7, 125), (1, 126)]:
+        for sheet in ("CF", "ДДС"):
+            for columns in ([5], [4, 5], [4]):
+                node = RangeNode("r", sheet, min(columns), max(columns), start, end)
+                expected = {
+                    period for col in columns for row in range(start, end + 1)
+                    if (period := reference.at(sheet, row, col)[1])
+                }
+                assert cells.member_periods(node, columns, usage) == expected
+        whole = RangeNode("ДДС!D:E", "ДДС", 4, 5, 1, 1_048_576)
+        assert cells.member_periods(whole, [4, 5], usage) == {"2010", "2013", "2014"}

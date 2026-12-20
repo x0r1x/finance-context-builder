@@ -16,6 +16,10 @@ from finance_context.layout.models import (
 )
 from finance_context.layout.resolve import axes_for, period_headers
 
+# Keep only recent column prefixes with a small set of distinct periods.
+_PREFIX_LIMIT = 32
+_PERIOD_LIMIT = 128
+
 
 @dataclass(slots=True)
 class _Line:
@@ -34,6 +38,7 @@ class GraphCells:
         self.rows: dict[tuple[str, int], list[_Line]] = {}
         self.columns: dict[tuple[str, int], list[_Line]] = {}
         self._lines: dict[str, list[int]] = {}
+        self._prefixes: dict[tuple[str, int, int], tuple[int, set[str]]] = {}
         for sheet in layout.sheets:
             shared = shared_horizontal_rows(sheet.blocks)
             numbers: set[int] = set()
@@ -117,10 +122,24 @@ class GraphCells:
         for col in columns:
             spans = present.get(col, ()) if whole else ((node.r1, node.r2),)
             for start, end in spans:
-                left = bisect_left(lines, max(start, node.r1))
+                # A whole-axis span depends on the caller's populated runs.
+                # Only finite rectangles can share an unbroken prefix.
+                key = node.sheet, col, start
+                previous = None if whole else self._prefixes.pop(key, None)
                 right = bisect_right(lines, min(end, node.r2))
+                if previous and previous[0] <= right:
+                    left, periods = previous
+                else:
+                    left = bisect_left(lines, max(start, node.r1))
+                    periods = result if whole else set()
                 for i in range(left, right):
                     period = self.at(node.sheet, lines[i], col)[1]
                     if period:
-                        result.add(period)
+                        periods.add(period)
+                if not whole:
+                    result.update(periods)
+                    if len(periods) <= _PERIOD_LIMIT:
+                        if len(self._prefixes) >= _PREFIX_LIMIT:
+                            del self._prefixes[next(iter(self._prefixes))]
+                        self._prefixes[key] = right, periods
         return result
