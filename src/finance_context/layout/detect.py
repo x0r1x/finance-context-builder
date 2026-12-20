@@ -2,6 +2,7 @@ from __future__ import annotations
 
 from bisect import bisect_left
 from collections import defaultdict
+from dataclasses import replace
 from pathlib import Path
 
 from finance_context.formulas.models import as_edge
@@ -38,6 +39,7 @@ from finance_context.layout.models import (
     TimeAxis,
 )
 from finance_context.layout.params import (
+    _header_slug,
     attach_orphan_switches,
     carve_params_regions,
     detect_params_block,
@@ -236,6 +238,7 @@ def _blocks_indexed(
         raw_bodies, groups, group_cols, by_row, local_rows, limits, captions, date1904
     )
     side_taken: set[tuple[int, int]] = set()
+    sparse_params: list[Block] = []
     for index, group in enumerate(groups):
         group_axes = [axis for _, axis in group]
         axes.extend(group_axes)
@@ -295,6 +298,12 @@ def _blocks_indexed(
         for row in data_rows:
             row.excluded_cols = sorted(period_cols & local_claims.get(row.row, set()))
         params_blocks.extend(carved)
+        for ruler in group_axes:
+            extra = _sparse_parameters(
+                ruler, period_cols, data_rows, local, label_col, date1904, side_taken
+            )
+            if extra:
+                sparse_params.append(extra)
         if len(group_axes) == 1:
             block_id = group_axes[0].id
         else:
@@ -365,15 +374,86 @@ def _blocks_indexed(
         taken=_vertical_period_cells(axes) | side_taken,
         axes=axes,
     )
-    if covered or grids or panels:
+    if covered or grids or panels or sparse_params:
         local = [*covered, *grids, *panels]
         _disambiguate_ids(local)
         blocks = sorted(
-            [*blocks, *local],
+            [*blocks, *local, *sparse_params],
             key=lambda block: min((row.row for row in block.rows), default=0),
         )
     report_units(blocks, original_block_axes, by_row, date1904)
     return blocks, axes, [*axis_notes, *notes]
+
+
+def _sparse_parameters(
+    axis: TimeAxis,
+    period_cols: set[int],
+    rows: list[LayoutRow],
+    local: dict[int, list[dict]],
+    label_col: int,
+    date1904: bool,
+    taken: set[tuple[int, int]],
+) -> Block | None:
+    """Keep the named local columns following a sparse calendar.
+
+    Stop at a spacer with a caption, another axis or a separate row name.
+    An isolated date identifies its own column, never an inferred quarter.
+    """
+    if axis.grain not in {"quarter", "year"} or len(axis.periods) < 3:
+        return None
+    cols = [p.col for p in axis.periods]
+    stride = cols[1] - cols[0]
+    if stride <= 1 or any(b - a != stride for a, b in zip(cols, cols[1:], strict=False)):
+        return None
+    headers: list[AxisHeader] = []
+    source = local.get(axis.header_row, [])
+    col = cols[-1] + stride
+    while col not in period_cols:
+        cell = _cell_at(source, col)
+        text = _text(cell, date1904) if cell else None
+        if not text or _is_number(text) or any(
+            _cell_at(source, gap) for gap in range(col - stride + 1, col)
+        ):
+            break
+        hit = classify_header(text)
+        key = hit.period_key if hit and hit.period_key[:4].isdigit() else _header_slug(text)
+        if not key or any(h.period_key == key for h in headers):
+            key = f"c{col}"
+        headers.append(AxisHeader(col=col, text=text, role="value", period_key=key))
+        col += stride
+    if not headers:
+        return None
+    body: list[LayoutRow] = []
+    for row in rows:
+        if row.row <= axis.header_row:
+            continue
+        cells = local[row.row]
+        selected = []
+        for h in headers:
+            if any(
+                cols[-1] < int(c["col"]) < h.col and _name_cell(c, date1904)
+                and not _value_cell(c, date1904) for c in cells
+            ):
+                break
+            pos = row.row, h.col
+            if pos not in taken and _year_value_cell(_cell_at(cells, h.col), date1904):
+                selected.append(RowCell(col=h.col, role="value", header=h.text))
+                taken.add(pos)
+        if selected:
+            units = [c for c in row.cells if c.role == "unit"]
+            body.append(replace(row, cells=[*units, *selected], kind="fact"))
+    if not body:
+        return None
+    used = {cell.col for row in body for cell in row.cells if cell.role == "value"}
+    headers = [h for h in headers if h.col in used]
+    block_id = f"{axis.id}c{headers[0].col}"
+    return Block(
+        block_id=block_id,
+        kind="params",
+        label_col=label_col,
+        axis=Axis(id=block_id, row=axis.header_row, headers=headers),
+        rows=body,
+    )
 
 
 def _local_year_blocks(

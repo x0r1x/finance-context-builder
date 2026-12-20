@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import re
+from calendar import monthrange
 from collections import defaultdict
 from datetime import date
 
@@ -274,12 +275,20 @@ def _derived_axis(axis: TimeAxis, other: TimeAxis, by_row: dict[int, list[dict]]
     """Header cells that compute from another axis's ruler (`=YEAR(M7)`) are that axis."""
     if axis.header_row <= other.header_row:
         return False
-    keys = {period.col: period.period_key for period in other.periods}
+    # A quarter and a cumulative period may even reference the same end
+    # dates. Keep their local starts when deciding whether this is a copy.
+    keys = {p.col: p for p in other.periods}
     periods = [period for period in axis.periods if period.col in keys]
     if len(periods) < 2 or len(periods) < 0.8 * len(axis.periods):
         return False
-    if any(keys[period.col] != period.period_key for period in periods):
-        return False
+    for p in periods:
+        source = keys[p.col]
+        if source.period_key != p.period_key:
+            return False
+        # A computed year with no bounds can still reuse its dated source.
+        if p.start_date or p.end_date:
+            if (p.start_date, p.end_date) != (source.start_date, source.end_date):
+                return False
     derived = 0
     for period in periods:
         cell = _cell_at(by_row.get(axis.header_row, []), period.col)
@@ -1355,24 +1364,25 @@ def _band_calendar_cols(
 
 def _partial_date_layer(
     band_rows: list[int], by_row: dict[int, list[dict]], date1904: bool
-) -> bool:
+) -> set[int]:
     """A year ruler is missing a date in at least one of its columns.
 
-    The dates that do exist must not replace that ruler or drop the open column.
+    Suppress dates only on the ruler itself. A separate table of dates in
+    other columns on the same row still owns its calendar.
     """
     ruler: set[int] = set()
     for row_n in band_rows:
         ruler.update(_year_banner_by_column(by_row[row_n], date1904))
     if len(ruler) < 2:
-        return False
+        return set()
     for col in ruler:
         if any(
             _cell_iso_date(_cell_covering(by_row[row_n], col), date1904)
             for row_n in band_rows
         ):
             continue
-        return True
-    return False
+        return ruler
+    return set()
 
 
 def _keep_explicit_quarter(atoms: list[HeaderAtom]) -> list[HeaderAtom]:
@@ -1497,7 +1507,7 @@ def _axes_from_band(
             quarter_row=quarter_row,
             month_row=month_row,
         )
-        if drop_dates:
+        if col in drop_dates:
             atoms = [
                 atom
                 for atom in atoms
@@ -1552,6 +1562,7 @@ def _axes_from_band(
         by_row=by_row,
         band_rows=band_rows,
         date1904=date1904,
+        body_end=body_end,
     )
     axes: list[TimeAxis] = []
     multi = len(runs) > 1
@@ -1697,6 +1708,7 @@ def _split_header_runs(
     by_row: dict[int, list[dict]] | None = None,
     band_rows: list[int] | None = None,
     date1904: bool = False,
+    body_end: int | None = None,
 ) -> list[list[AxisHeader]]:
     if not headers:
         return []
@@ -1763,7 +1775,109 @@ def _split_header_runs(
             runs.append([item])
         else:
             runs[-1].append(item)
+    if by_row and band_rows and len(runs) >= 3:
+        runs = _join_sparse_dates(runs, by_row, band_rows, body_end, date1904)
     return [run for run in runs if len(run) >= 2]
+
+
+def _quarter_end(header: AxisHeader) -> int | None:
+    year, _, month, day = parse_period_key(header.period_key)
+    if not year or not month or month % 3 or day != monthrange(int(year), month)[1]:
+        return None
+    return int(year) * 4 + month // 3
+
+
+def _join_sparse_dates(
+    runs: list[list[AxisHeader]],
+    by_row: dict[int, list[dict]],
+    band_rows: list[int],
+    body_end: int | None,
+    date1904: bool,
+) -> list[list[AxisHeader]]:
+    """Join isolated quarter ends only along a regular, empty column gap.
+
+    Two dates cannot establish a repeated gap. Dense rulers on either side
+    of a blank are already independent tables. A scenario heading or a
+    separate line name in a spacer must not disappear into a timeline.
+    """
+    occupied = {
+        int(cell["col"]) for row in band_rows for cell in by_row[row]
+        if _text(cell, date1904) or cell.get("formula_raw")
+    }
+    header_row = max(band_rows)
+    joined: list[list[AxisHeader]] = []
+    i = 0
+    while i < len(runs):
+        run = runs[i]
+        first = _quarter_end(run[0]) if len(run) == 1 else None
+        if first is None or i + 2 >= len(runs):
+            joined.append(run)
+            i += 1
+            continue
+        stride = runs[i + 1][0].col - run[0].col
+        step = (_quarter_end(runs[i + 1][0]) or 0) - first
+        # Annual formula ladders can be model controls. A local calendar
+        # caption or literal dates are required before accepting that grain.
+        if abs(step) not in {1, 4}:
+            joined.append(run)
+            i += 1
+            continue
+        group = [run[0]]
+        j = i + 1
+        while j < len(runs) and len(runs[j]) == 1:
+            item = runs[j][0]
+            if (
+                item.col - group[-1].col != stride
+                or _quarter_end(item) != first + step * len(group)
+                or any(col in occupied for col in range(group[-1].col + 1, item.col))
+            ):
+                break
+            group.append(item)
+            j += 1
+        if len(group) < 3:
+            joined.append(run)
+            i += 1
+            continue
+        if _sparse_body(group, by_row, header_row, body_end, date1904, annual=abs(step) == 4):
+            joined.append(group)
+        i = j
+    return joined
+
+
+def _sparse_body(
+    group: list[AxisHeader],
+    by_row: dict[int, list[dict]],
+    header_row: int,
+    body_end: int | None,
+    date1904: bool,
+    *,
+    annual: bool,
+) -> bool:
+    columns = {h.col for h in group}
+    lo, hi = group[0].col, group[-1].col
+    if annual:
+        label = (_row_label(by_row[header_row], date1904) or "").strip().casefold()
+        if label not in {"год", "годы", "year", "years"} and any(
+            int(c["col"]) in columns and (c.get("formula_raw") or c.get("formula_template"))
+            for c in by_row[header_row]
+        ):
+            return False
+    found = False
+    for row, cells in by_row.items():
+        if row <= header_row or (body_end is not None and row >= body_end):
+            continue
+        filled = {
+            int(c["col"]) for c in cells
+            if lo <= int(c["col"]) <= hi and (_text(c, date1904) or c.get("formula_raw"))
+        }
+        if filled - columns:
+            return False
+        if len(filled) >= 2 and not found:
+            found = any(
+                int(c["col"]) in columns and _is_number(_text(c, date1904) or "")
+                for c in cells
+            )
+    return found
 
 
 _SCENARIO_BANNERS = {"actual", "budget", "forecast", "plan", "бюджет", "план", "прогноз", "факт"}

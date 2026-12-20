@@ -1,0 +1,239 @@
+"""Only local, supported header cells own calendar periods."""
+
+from __future__ import annotations
+
+from datetime import date
+
+import pytest
+
+from finance_context.excel.a1 import format_addr
+from finance_context.layout.detect import detect_layout
+
+
+def _cell(row, col, value, formula=None, sheet="План"):
+    return {
+        "sheet": sheet,
+        "row": row,
+        "col": col,
+        "addr": format_addr(col, row),
+        "cached_value": str(value) if value is not None else None,
+        "formula_raw": formula,
+        "formula_template": None,
+        "hidden": False,
+        "number_format": None,
+        "comment": None,
+        "unparsed": False,
+    }
+
+
+@pytest.mark.parametrize("caption", ["Показатель", "Year", "Metric"])
+@pytest.mark.parametrize(
+    "years",
+    [
+        [2024, 2025, 2026, 2027, 2028, 2029],
+        [2029, 2028, 2027, 2026, 2025, 2024],
+        [2029, 2028, 2026, 2025, 2024],
+        [2024, 2025, 2026, 2028, 2029],
+    ],
+)
+def test_ordered_years_keep_physical_columns(caption, years):
+    cells = [_cell(4, 2, caption), _cell(4, 3, "Ед. изм."), _cell(13, 2, "EBITDA")]
+    for col, year in enumerate(years, 4):
+        cells.extend(
+            [
+                _cell(3, col, "Факт" if year == 2024 else "Прогноз"),
+                _cell(4, col, year),
+                _cell(13, col, 990 + col),
+            ]
+        )
+    sheet = detect_layout(cells).sheets[0]
+    assert [[(p.col, p.period_key) for p in a.periods] for a in sheet.axes] == [
+        [(col, str(year)) for col, year in enumerate(years, 4)]
+    ]
+    assert [r.row for r in sheet.blocks[0].rows if r.label == "EBITDA"] == [13]
+
+
+@pytest.mark.parametrize(
+    ("caption", "values"),
+    [
+        ("Item", [2024, 2026, 2025]),
+        ("Год ввода", [2027, 2026, 2025]),
+        ("Costs", [2025, 2024, 2023]),
+    ],
+)
+def test_reordered_or_data_years_do_not_create_calendar(caption, values):
+    cells = [_cell(1, 1, caption), _cell(2, 1, "Выручка")]
+    for col, value in enumerate(values, 2):
+        cells.extend([_cell(1, col, value), _cell(2, col, col)])
+    assert not detect_layout(cells).sheets[0].axes
+
+
+def _quarters(start_row, start_col, count, *, linked=False):
+    cells = [_cell(start_row + 3, start_col - 3, "Выручка")]
+    if linked:
+        cells.append(_cell(start_row + 1, start_col - 3, "Прогноз продаж"))
+    for i in range(count):
+        col = start_col + 2 * i
+        end = date(2018 + i // 4, (i % 4 + 1) * 3, (31, 30, 30, 31)[i % 4])
+        addr = format_addr(col, 5)
+        cells.append(_cell(start_row, col, end, f"=Dates!{addr}" if linked else None))
+        cells.append(_cell(start_row + 3, col, 101 + 10 * i))
+        if linked:
+            cells.append(_cell(5, col, end, sheet="Dates"))
+    return cells
+
+
+@pytest.mark.parametrize("linked", [True, False])
+def test_quarter_end_dates_cross_empty_spacers(linked):
+    sheet = detect_layout(_quarters(8, 5, 39, linked=linked)).sheets[0]
+    assert len(sheet.axes) == 1
+    axis = sheet.axes[0]
+    assert axis.grain == "quarter"
+    assert [(p.col, p.period_key) for p in axis.periods] == [
+        (5 + 2 * i, f"{2018 + i // 4}Q{i % 4 + 1}") for i in range(39)
+    ]
+    assert all(p.start_date is None and p.end_date is None for p in axis.periods)
+
+
+@pytest.mark.parametrize(("row", "col"), [(8, 5), (15, 8), (20, 40)])
+def test_isolated_date_and_scenarios_remain_local(row, col):
+    cells = _quarters(row, col, 3)
+    for offset, name in enumerate(["31.03.2020", "Base Case", "Стресс"], 3):
+        cells.extend(
+            [
+                _cell(row, col + 2 * offset, name),
+                _cell(row + 3, col + 2 * offset, 101 + 10 * offset),
+            ]
+        )
+    sheet = detect_layout(cells).sheets[0]
+    assert [[p.period_key for p in a.periods] for a in sheet.axes] == [
+        ["2018Q1", "2018Q2", "2018Q3"]
+    ]
+    assert [b.kind for b in sheet.blocks] == ["timeline", "params"]
+    local = sheet.blocks[1]
+    assert [(h.col, h.period_key) for h in local.axis.headers] == [
+        (col + 6, "2020-03-31"),
+        (col + 8, "base-case"),
+        (col + 10, "стресс"),
+    ]
+    assert [(r.row, r.label, [c.col for c in r.cells]) for r in local.rows] == [
+        (row + 3, "Выручка", [col + 6, col + 8, col + 10])
+    ]
+
+
+@pytest.mark.parametrize("first", [1901, 1961])
+def test_literal_historical_years_are_not_filtered_by_century(first):
+    cells = [_cell(8, 2, "Год"), _cell(11, 2, "Выручка")]
+    for i in range(5):
+        cells.extend([_cell(8, 5 + 2 * i, date(first + i, 12, 31)), _cell(11, 5 + 2 * i, 100 + i)])
+    sheet = detect_layout(cells).sheets[0]
+    assert [p.period_key for p in sheet.axes[0].periods] == [str(first + i) for i in range(5)]
+
+
+@pytest.mark.parametrize("archive", [False, True])
+@pytest.mark.parametrize("lookup", [False, True])
+def test_unconfirmed_annual_formula_ladder_stays_local(archive, lookup):
+    cells = [_cell(11, 2, "Коэффициент"), _cell(5, 2, "Настройки", sheet="Шкала")]
+    for i in range(5):
+        col = 5 + 2 * i
+        d = date(1900 + i, 12, 31)
+        ref = f"'Шкала'!{format_addr(col, 5)}"
+        formula = f"=INDEX({ref},1)" if lookup else f"={ref}"
+        cells.extend(
+            [
+                _cell(5, col, d, f"=DATE({d.year},12,31)", "Шкала"),
+                _cell(14, col, date(2020 + i, 12, 31), sheet="Шкала"),
+                _cell(8, col, d, formula),
+                _cell(11, col, 10 + i),
+            ]
+        )
+    if archive:
+        cells.append(_cell(20, 26, date(1902, 7, 1), sheet="Архив"))
+    plan = next(s for s in detect_layout(cells).sheets if s.name == "План")
+    assert not plan.axes
+    assert [c.col for b in plan.blocks for r in b.rows if r.row == 11 for c in r.cells] == [
+        5,
+        7,
+        9,
+        11,
+        13,
+    ]
+
+
+@pytest.mark.parametrize(
+    "labels",
+    [
+        ("Начало периода", "Конец периода", "Выручка"),
+        ("Period start", "Period end", "Revenue"),
+    ],
+)
+@pytest.mark.parametrize("cumulative_first", [False, True])
+def test_quarter_and_ytd_with_common_ends_are_distinct(labels, cumulative_first):
+    cells = []
+    for top, cumulative in [(3, cumulative_first), (9, not cumulative_first)]:
+        cells.extend(_cell(top + i, 2, label) for i, label in enumerate(labels))
+        for i, (start, end) in enumerate(
+            zip(["01.01", "01.04", "01.07"], ["31.03", "30.06", "30.09"], strict=True)
+        ):
+            col = i + 4
+            cells.extend(
+                [
+                    _cell(top, col, ("01.01" if cumulative else start) + ".2024"),
+                    _cell(top + 1, col, end + ".2024"),
+                    _cell(top + 2, col, 310 if cumulative else 110),
+                ]
+            )
+    sheet = detect_layout(cells).sheets[0]
+    assert len(sheet.axes) == 2
+    assert [b.axis_ids for b in sheet.blocks] == [[a.id] for a in sheet.axes]
+    assert [a.periods[1].start_date for a in sheet.axes] == (
+        ["2024-01-01", "2024-04-01"] if cumulative_first else ["2024-04-01", "2024-01-01"]
+    )
+    assert all(a.periods[1].end_date == "2024-06-30" for a in sheet.axes)
+
+
+@pytest.mark.parametrize(
+    "caption,tokens",
+    [
+        ("Квартал", ["1", "2"]),
+        ("Period", ["Q1", "Q2"]),
+        ("Период", ["I кв.", "II кв."]),
+    ],
+)
+def test_quarter_groups_do_not_fill_missing_periods(caption, tokens):
+    cells = [_cell(6, 2, "Год"), _cell(7, 2, caption), _cell(9, 2, "Продажи")]
+    for i, col in enumerate([5, 6, 8, 9]):
+        cells.extend(
+            [
+                _cell(6, col, 2022 + i // 2),
+                _cell(7, col, tokens[i % 2]),
+                _cell(9, col, 111 + i),
+            ]
+        )
+    sheet = detect_layout(cells).sheets[0]
+    assert [(p.col, p.period_key) for axis in sheet.axes for p in axis.periods] == [
+        (5, "2022Q1"),
+        (6, "2022Q2"),
+        (8, "2023Q1"),
+        (9, "2023Q2"),
+    ]
+
+
+@pytest.mark.parametrize("sparse_first", [True, False])
+def test_side_table_has_its_own_name_and_periods(sparse_first):
+    sparse, dense = (5, 40) if sparse_first else (40, 5)
+    cells = _quarters(8, sparse, 3)
+    cells.extend([_cell(8, dense - 3, "Item"), _cell(11, dense - 3, "Costs")])
+    for i, year in enumerate([2022, 2023, 2024]):
+        cells.extend([_cell(8, dense + i, year), _cell(11, dense + i, 10 + i)])
+    sheet = detect_layout(cells).sheets[0]
+    assert {
+        r.label: [(h.col, h.period_key) for h in b.axis.headers]
+        for b in sheet.blocks
+        if b.kind == "timeline"
+        for r in b.rows
+        if r.row == 11
+    } == {
+        "Выручка": [(sparse + 2 * i, f"2018Q{i + 1}") for i in range(3)],
+        "Costs": [(dense + i, str(2022 + i)) for i in range(3)],
+    }
