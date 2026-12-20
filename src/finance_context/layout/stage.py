@@ -10,6 +10,7 @@ from pathlib import Path
 
 from finance_context.excel.a1 import parse_addr
 from finance_context.layout.cells import LayoutCell
+from finance_context.layout.date_fallbacks import DateFallbacks
 from finance_context.layout.detect import _sheet_layout, detect_layout
 from finance_context.layout.models import Layout, SheetLayout
 from finance_context.layout.relations import relation_period_cols
@@ -213,6 +214,7 @@ def _detect_from_groups(
                 _sheet_layout(
                     name,
                     sheet_cells,
+                    fallbacks=groups.fallbacks,
                     date1904=date1904,
                     edges=prepared,
                     hidden_sheets=hidden_sheets,
@@ -236,6 +238,7 @@ class _SheetSpill:
 
     def __init__(self, anchor: Path | None = None) -> None:
         self.names: list[str] = []
+        self.fallbacks = DateFallbacks()
         directory = None
         if anchor is not None:
             parent = anchor if anchor.is_dir() else anchor.parent
@@ -253,6 +256,14 @@ class _SheetSpill:
         import pyarrow.parquet as pq
 
         sheet = batch.column("sheet")
+        # Capture evidence during the existing scan, before individual
+        # sheets are consumed in arbitrary dependency order.
+        candidates = pc.or_kleene(
+            pc.starts_with(batch.column("cached_value"), "#"),
+            pc.match_substring(batch.column("formula_raw"), "IFERROR", ignore_case=True),
+        )
+        for cell in batch.filter(candidates).to_pylist():
+            self.fallbacks.add(cell)
         order: list[tuple[object, str]] = []
         known: set[object] = set()
         for value in sheet.to_pylist():

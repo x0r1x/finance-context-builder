@@ -26,6 +26,7 @@ from finance_context.layout.coverage import (
     chart_note,
     coverage_blocks,
 )
+from finance_context.layout.date_fallbacks import DateFallbacks
 from finance_context.layout.format_words import is_entry_instruction
 from finance_context.layout.local_tables import local_table_blocks
 from finance_context.layout.models import (
@@ -86,7 +87,9 @@ def detect_layout(
         edges = None if edges is None else [as_edge(edge) for edge in edges]
     by_sheet: dict[str, list[dict]] = {}
     order: list[str] = []
+    fallbacks = DateFallbacks()
     for cell in cells:
+        fallbacks.add(cell)
         name = cell["sheet"]
         bucket = by_sheet.get(name)
         if bucket is None:
@@ -98,6 +101,7 @@ def detect_layout(
         _sheet_layout(
             name,
             by_sheet[name],
+            fallbacks=fallbacks,
             date1904=date1904,
             edges=edges,
             hidden_sheets=hidden,
@@ -118,6 +122,7 @@ def _sheet_layout(
     name: str,
     sheet_cells: list[dict],
     *,
+    fallbacks: DateFallbacks | None = None,
     date1904: bool,
     edges: list | Path | None,
     hidden_sheets: set[str],
@@ -134,6 +139,7 @@ def _sheet_layout(
         sheet_cells,
         date1904,
         edges,
+        fallbacks=fallbacks,
         hidden_cols=set(hidden_columns.get(name, ())),
         hidden_row_ids=row_ids,
         summary_below=summary_below.get(name, True),
@@ -158,6 +164,7 @@ def _blocks_for_sheet(
     summary_below: bool = True,
     defined_names: list | None = None,
     name_headers: tuple[str, ...] | None = None,
+    fallbacks: DateFallbacks | None = None,
 ) -> tuple[list[Block], list[TimeAxis], list[str]]:
     by_row: dict[int, list[dict]] = defaultdict(list)
     for cell in cells:
@@ -174,6 +181,7 @@ def _blocks_for_sheet(
             summary_below,
             defined_names,
             name_headers,
+            fallbacks,
         )
     finally:
         clear_row_index()
@@ -189,12 +197,15 @@ def _blocks_indexed(
     summary_below: bool,
     defined_names: list | None,
     name_headers: tuple[str, ...] | None = None,
+    fallbacks: DateFallbacks | None = None,
 ) -> tuple[list[Block], list[TimeAxis], list[str]]:
     grids, grid_cells = sensitivity_blocks(sheet, by_row, date1904)
     if grid_cells:
         by_row = _without_taken(by_row, grid_cells)
         bind_row_index(by_row)
     found, axis_notes = _axis_candidates(sheet, by_row, date1904, hidden_cols)
+    if fallbacks:
+        found = [(band, a) for band, a in found if not fallbacks.rejects(sheet, a, by_row)]
     horizontal_headers = sorted({axis.header_row for _band, axis in found if not axis.transposed})
     panels, panel_cells, schedules = local_table_blocks(
         sheet, by_row, date1904, horizontal_headers, hidden_cols, edges, defined_names,

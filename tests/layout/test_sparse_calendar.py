@@ -288,3 +288,39 @@ def test_value_under_blank_between_descending_headers_stays_local():
     assert len(params) == 1
     assert [(h.col, h.period_key) for h in params[0].axis.headers] == [(6, "c6")]
     assert [c.col for c in params[0].rows[0].cells if c.role == "value"] == [6]
+
+
+@pytest.mark.parametrize("copy", ["direct", "link", "lookup"])
+@pytest.mark.parametrize("error", [True, False])
+def test_conditional_dates_need_a_real_error_in_the_referenced_input(copy, error):
+    source = "План" if copy == "direct" else "Источник"
+    cells = [_cell(11, 2, "Шаг расчёта"), _cell(17, 2, "Год"), _cell(20, 2, "Продажи")]
+    # The same dates and an unrelated error on another sheet cannot change
+    # the classification of a valid calendar.
+    cells.append(_cell(2, 4, "#DIV/0!", "=1/0", sheet="Архив"))
+    for i, end in enumerate([date(2021, 3, 31), date(2021, 6, 30), date(2021, 9, 30)]):
+        col = 5 + 2 * i
+        cells += [
+            _cell(11, col, 100 + i),
+            _cell(17, col, date(2025 + i, 12, 31)),
+            _cell(20, col, 200 + i),
+            _cell(8, col, end, sheet="Архив"),
+        ]
+        formula = f"=IFERROR(DATE($D$2,{end.month},{end.day}),DATE(2021,{end.month},{end.day}))"
+        serial = (end - date(1899, 12, 30)).days
+        cells.append(dict(_cell(8, col, serial, formula, source), number_format="dd.mm.yyyy"))
+        if copy != "direct":
+            formula = f"='Источник'!{format_addr(col, 8)}"
+            if copy == "lookup":
+                formula = f"=INDEX('Источник'!$E$8:$I$8,1,MATCH({i + 1},'Источник'!$E$7:$I$7,0))"
+                cells.append(_cell(7, col, i + 1, sheet=source))
+            cells.append(dict(_cell(8, col, serial, formula), number_format="dd.mm.yyyy"))
+    cells.append(_cell(2, 4, "#DIV/0!" if error else "2021", "=1/0" if error else "=2021", source))
+    sheet = next(s for s in detect_layout(cells).sheets if s.name == "План")
+    assert [a.header_row for a in sheet.axes] == ([17] if error else [8, 17])
+    if error:
+        assert [c.col for b in sheet.blocks for r in b.rows if r.row == 11 for c in r.cells] == [
+            5,
+            7,
+            9,
+        ]
