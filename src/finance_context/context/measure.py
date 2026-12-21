@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import logging
 import operator
 import re
 from dataclasses import dataclass
@@ -7,6 +8,8 @@ from functools import lru_cache
 
 from finance_context.layout.cells import parse_number
 from finance_context.layout.units import annotated_unit_caption
+
+_LOGGER = logging.getLogger("finance_context.pipeline")
 
 _CURRENCY_SYM = {"GBP": "£", "EUR": "€", "USD": "$", "RUB": "₽"}
 _CURRENCY_PATTERNS: tuple[tuple[str, re.Pattern[str]], ...] = (
@@ -63,6 +66,10 @@ _ISO_SCALED = re.compile(
     rf"(?<![A-Za-z])(?:(?P<pre>{_SCALE_TOKEN})\s*)?(?P<code>{_SCALED_ISO})"
     rf"(?:\s*(?P<post>{_SCALE_TOKEN}))(?![A-Za-z0-9])"
     rf"|(?<![A-Za-z])(?P<pre2>{_SCALE_TOKEN})\s*(?P<code2>{_SCALED_ISO})(?![A-Za-z0-9])",
+    re.IGNORECASE,
+)
+_LOCAL_SCALED = re.compile(
+    rf"(?:тыс|млн|млрд)(?:\.\s*|\s+)(?:{_SAFE_ISO}|долл(?:ар(?:ов|а|ы)?)?\.?\s+США)",
     re.IGNORECASE,
 )
 _ISO_BARE = re.compile(
@@ -186,6 +193,9 @@ def _combine_measure(
 
 
 def _fill(base: Measure, extra: Measure) -> Measure:
+    if base.currency and extra.currency and base.currency != extra.currency:
+        _LOGGER.info("measure_skip reason=conflicting_currency")
+        return base
     if base.unit:
         return Measure(
             unit=base.unit,
@@ -404,12 +414,20 @@ def _normalize_iso(code: str) -> str:
     return upper
 
 
+def bare_currency_matches(text: str | None, currency: str | None) -> bool:
+    """Шапку дополняет только код той же валюты без своего масштаба."""
+    match = _ISO_BARE.fullmatch((text or "").strip())
+    return match is not None and _normalize_iso(match["code"]) == currency
+
+
 def is_iso_unit_caption(text: str | None) -> bool:
-    """A cell that is only an ISO currency, optionally with a scale (`RURm`, `USD bn`)."""
+    """Вся подпись обозначает валюту, возможно с масштабом на русском или английском."""
     blob = (text or "").strip()
     if not blob:
         return False
-    return bool(_ISO_SCALED.fullmatch(blob) or _ISO_BARE.fullmatch(blob))
+    return bool(
+        _ISO_SCALED.fullmatch(blob) or _ISO_BARE.fullmatch(blob) or _LOCAL_SCALED.fullmatch(blob)
+    )
 
 
 def _iso_scale(text: str) -> str | None:

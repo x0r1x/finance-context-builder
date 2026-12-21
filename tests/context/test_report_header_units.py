@@ -1443,10 +1443,12 @@ def reordered_copy_chain_book(tmp_path_factory: pytest.TempPathFactory) -> Path:
 
 
 def _publish_copy_chain(
-    tmp_path: Path, source: Path, stream: bool,
+    tmp_path: Path, source: Path, stream: bool, *, columnar: bool = True,
 ) -> tuple[Settings, Path]:
     settings = Settings(
         data_dir=tmp_path, embedded_worker=False, _env_file=None,
+        minio_endpoint="", minio_bucket="", minio_access_key="", minio_secret_key=None,
+        layout_columnar_facts=columnar,
         parse_streaming=stream, graph_stream=stream, json_stream=stream,
     )
     dest = session_job_dir(tmp_path, _JOB)
@@ -1791,3 +1793,78 @@ def test_self_copy_does_not_lend_its_scale(tmp_path: Path, stream: bool) -> None
     assert ["Договоры!D9", "Договоры!D9"] in [
         [edge["source"], edge["target"]] for edge in traced["edges"]
     ]
+
+
+@pytest.mark.parametrize("stream", [False, True])
+@pytest.mark.parametrize("shift", [False, True])
+def test_local_currency_captions_override_report(tmp_path: Path, stream: bool, shift: bool) -> None:
+    cases = [
+        ("Выручка", "млн USD", "USD", 10**6),
+        ("Выручка экспорт", "USD mn", "USD", 10**6),
+        ("Выручка (млн USD)", None, "USD", 10**6),
+        ("Выручка розницы", "млн долл. США", "USD", 10**6),
+        ("Выручка опта", "млрд EUR", "EUR", 10**9),
+        ("Выручка местная", "тыс. RUB", "RUB", 1000),
+        ("Выручка общая", None, "RUB", 1000),
+        ("Выручка (млн руб.)", "USD", "USD", 1),
+    ]
+    name, unit, cols, first = ("D", "E", "FGH", 12) if shift else ("B", "C", "DEF", 9)
+    if shift:
+        cases.reverse()
+    cells = [_text(f"{cols[1]}{first - 6}", "тыс. руб."), _text(f"{name}{first - 1}", "Год")]
+    cells.extend(_ruler(first - 1, name, cols)[1:])
+    for line, (label, caption, _, _) in enumerate(cases, first):
+        cells.append(_text(f"{name}{line}", label))
+        if caption:
+            cells.append(_text(f"{unit}{line}", caption))
+        cells.extend(CellSpec(f"{col}{line}", "12") for col in cols)
+    source = build_xlsx(tmp_path / "money.xlsx", sheets=[SheetSpec("Plan", cells)])
+    settings, dest = _publish_copy_chain(tmp_path, source, stream, columnar=stream)
+    ctx = json.loads((dest / "context/context.json").read_text(encoding="utf-8"))
+    rows = {r["row"]: r for b in ctx["blocks"] for r in b["rows"]}
+    with TestClient(create_app(settings)) as client:
+        response = client.get(
+            f"/v1/context-jobs/{_JOB}/observations", params={"q": "Выручка", "limit": 48}
+        )
+        response.raise_for_status()
+        doc = response.json()
+        assert not doc["truncated"]
+        assert len(doc["observations"]) == len(cases) * 3
+        items = {x["source"]["cell"]: x for x in doc["observations"]}
+        for line, (label, caption, currency, factor) in enumerate(cases, first):
+            assert rows[line]["label"] == label
+            if caption:
+                assert (f"{unit}{line}", "unit", caption) in [
+                    (c["addr"], c["role"], c["cached_value"]) for c in rows[line]["cells"]
+                ]
+            for col in cols:
+                item = items[f"{col}{line}"]
+                assert item["value"] == "12"
+                assert item["unit"]["currency"] == currency
+                assert item["scale_factor"] == factor
+                assert item["normalized_value"] == str(12 * factor)
+
+
+@pytest.mark.parametrize("stream", [False, True])
+@pytest.mark.parametrize("other", ["EUR bn", "USD bn", "млн USD"])
+@pytest.mark.parametrize("reverse", [False, True])
+def test_conflicting_unit_columns_have_no_winner(
+    tmp_path: Path, stream: bool, other: str, reverse: bool,
+):
+    units = ("USD mn", other)
+    if reverse:
+        units = units[::-1]
+    source = build_xlsx(tmp_path / "mixed.xlsx", sheets=[SheetSpec("Report", [
+        _text("F3", "тыс. руб."), *_ruler(8, "A", "EFG"), _text("A9", "Продажи"),
+        _text("B8", "Ед. изм."), _text("C8", "Ед. изм."),
+        _text("B9", units[0]), _text("C9", units[1]),
+        *[CellSpec(f"{col}9", "12") for col in "EFG"],
+    ])])
+    _, dest = _publish_copy_chain(tmp_path, source, stream, columnar=stream)
+    doc = json.loads((dest / "context" / "context.json").read_text(encoding="utf-8"))
+    row, = [r for b in doc["blocks"] for r in b["rows"] if r["label"] == "Продажи"]
+    assert {c["addr"] for c in row["cells"] if c["role"] == "unit"} == {"B9", "C9"}
+    assert row["hints"]["currency"] == (None if other == "EUR bn" else "USD")
+    assert row["scale_factor"] == (10**6 if other == "млн USD" else None)
+    assert row["values"] == ["12"] * 3
+    assert row["normalized_values"] == ["12000000" if other == "млн USD" else None] * 3

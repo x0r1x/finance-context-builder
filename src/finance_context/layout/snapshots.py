@@ -263,7 +263,7 @@ def snapshot_units(sheet, by_row, groups, blocks, physical_axes, date1904):
     An undated list has its own banner. In its absence each amount must
     independently prove that it has the denomination of the dated group.
     """
-    from finance_context.context.measure import is_iso_unit_caption, parse_measure
+    from finance_context.context.measure import bare_currency_matches, parse_measure
 
     for anchor, measures in groups:
         first = measures[0]
@@ -294,14 +294,10 @@ def snapshot_units(sheet, by_row, groups, blocks, physical_axes, date1904):
                 unit = row.cells[0]
                 cell = _cell_at(by_row[row.row], unit.col)
                 text = _text(cell, date1904)
-                explicit = parse_measure(text)
                 label = parse_measure(row.label)
                 if label.unit == "money" and (label != report or needs_proof):
                     continue
-                if (
-                    is_iso_unit_caption(text) and explicit.scale == "unit"
-                    and explicit.currency == report.currency
-                ):
+                if bare_currency_matches(text, report.currency):
                     if needs_proof and not _sums_group(sheet, by_row, first, block, row):
                         row.unresolved_scale = True
                         continue
