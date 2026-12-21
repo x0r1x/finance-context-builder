@@ -19,10 +19,10 @@ from finance_context.models.context import SCHEMA_VERSION
 from finance_context.settings import Settings
 from finance_context.store.fs import read_parquet
 
-_SCHEMA_ID = "936073df4b8bed1cb1e707daa4eb361d4aa21301dfb8d91fca1a0d0169335341"
+_SCHEMA_ID = "e6cd91b4379d3bd9c8dfd4ea01b06a9ea11c4a9cc1a5ccef0c3e1396e2c092c9"
 
 
-def test_compile_schema_id_is_unchanged() -> None:
+def test_compile_schema_id_includes_cache_type() -> None:
     assert compile_schema_id() == _SCHEMA_ID
     assert SCHEMA_VERSION == "1.15.0"
     assert GRAPH_SCHEMA_VERSION == "1.7.0"

@@ -57,8 +57,9 @@ from finance_context.app.publisher import (
     stale_from_meta,
     stamped_stages,
 )
+from finance_context.excel.legacy import has_source
 from finance_context.observability import log_event
-from finance_context.store.fs import file_lock, update_json, write_json
+from finance_context.store.fs import file_lock, raw_needs_reparse, update_json, write_json
 
 _LOGGER = logging.getLogger("finance_context.pipeline")
 STAGES_NAME = "stages.json"
@@ -148,11 +149,17 @@ def invalidate_for_run(dest: Path, book: Path, *, shared: bool, job_id: str) -> 
     meta = _read_meta(dest)
     session_stale = session_stale_stage(meta)
     trusted = _stage_map(meta)
+    # Старые каталоги без карты стадий могут пережить смену схемы IR.
+    legacy = has_source(book) and raw_needs_reparse(book / "raw")
+    if legacy:
+        session_stale = "compile"
     if shared:
         adopt = publisher_matches(meta)
         # A cache this run creates has no previous hash. Stamp it as current.
         adopt = adopt or not _cache_has_body(book)
-        stale = shared_stale_stage(book, adopt_current=adopt, recorded=session_stale)
+        stale = "compile" if legacy else shared_stale_stage(
+            book, adopt_current=adopt, recorded=session_stale
+        )
         if stale is not None and clear_shared_artifacts(book, stale):
             log_event(
                 _LOGGER,

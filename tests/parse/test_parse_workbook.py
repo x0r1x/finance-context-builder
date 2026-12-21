@@ -51,6 +51,7 @@ def test_raw_cell_schema_formula_and_cached_value(tmp_path: Path, dest: Path) ->
         "style_indent",
         "outline_level",
         "col_outline_level",
+        "cache_type",
     }
     assert cells[0]["shared_si"] is None
     assert cells[0]["shared_master"] is False
@@ -59,6 +60,7 @@ def test_raw_cell_schema_formula_and_cached_value(tmp_path: Path, dest: Path) ->
     assert label["row"] == 1
     assert label["col"] == 1
     assert label["formula_raw"] is None
+    assert label["cache_type"] == "s"
     assert label["cached_value"] == "Revenue"
     formula = by[("P&L", "B1")]
     assert formula["formula_raw"] == "A1"

@@ -33,6 +33,7 @@ _LAYOUT_COLUMNS = (
     "cached_value",
     "hidden",
     "number_format",
+    "cache_type",
 )
 _FLAG_COLUMNS = ("sheet", "row", "col", "cached_value", "number_format")
 _RELATION_COLUMNS = (
@@ -334,6 +335,7 @@ def _layout_cells_from_parquet(path: Path) -> list[LayoutCell]:
             columns["cached_value"][index],
             columns["hidden"][index],
             columns["number_format"][index],
+            cache_type=columns["cache_type"][index],
         )
         for index in range(count)
     ]
@@ -456,6 +458,7 @@ def _read_layout_sheet(dest_dir: Path, sheet: str, meta: dict | None) -> list:
         cached_i = pos["cached_value"]
         hidden_i = pos["hidden"]
         format_i = pos["number_format"]
+        type_i = pos["cache_type"]
         for record in batch:
             cells.append(
                 LayoutCell(
@@ -468,6 +471,7 @@ def _read_layout_sheet(dest_dir: Path, sheet: str, meta: dict | None) -> list:
                     record[cached_i],
                     record[hidden_i],
                     record[format_i],
+                    cache_type=record[type_i],
                 )
             )
     if not cells:

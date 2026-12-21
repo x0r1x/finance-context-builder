@@ -4,6 +4,8 @@ from typing import Literal
 
 from pydantic import BaseModel, Field, model_serializer
 
+BOOLEAN_CACHES = {"1": "TRUE", "0": "FALSE", "true": "TRUE", "false": "FALSE"}
+
 
 class SheetInfo(BaseModel):
     name: str
@@ -82,6 +84,7 @@ class RawCell(BaseModel):
     addr: str
     formula_raw: str | None = None
     cached_value: str | None = None
+    cache_type: str | None = None
     hidden: bool = False
     number_format: str | None = None
     comment: str | None = None

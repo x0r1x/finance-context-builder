@@ -46,6 +46,7 @@ IR_CELL_COLUMNS = (
     ("number_format", "VARCHAR"),
     ("comment", "VARCHAR"),
     ("ast_json", "VARCHAR"),
+    ("cache_type", "VARCHAR"),
 )
 
 IR_EDGE_COLUMNS = (
@@ -349,6 +350,7 @@ def _take_cell(
             formula_template=template,
             unparsed=unparsed,
             cached_value=row.get("cached_value"),
+            cache_type=row.get("cache_type"),
             hidden=row.get("hidden"),
             number_format=row.get("number_format"),
             comment=row.get("comment"),

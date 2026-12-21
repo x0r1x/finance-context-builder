@@ -352,7 +352,7 @@ def test_bad_schema_id_recompiles(tmp_path: Path) -> None:
 
 
 def _ir_cell(sheet: str, addr: str, row: int, col: int) -> tuple:
-    return (sheet, row, col, addr, None, None, False, "1", False, None, None, None)
+    return (sheet, row, col, addr, None, None, False, "1", False, None, None, None, "n")
 
 
 def _ir_edge(source: str, target: str) -> tuple:

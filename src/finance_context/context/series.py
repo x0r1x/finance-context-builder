@@ -56,6 +56,14 @@ def normalize_value(text: str | None, factor: int | None) -> str | None:
     return format_number(scaled)
 
 
+def excludes_measure(cell: dict) -> bool:
+    """Флаги, ошибки и числоподобные строки не подтверждают размерность суммы."""
+    kind = cell.get("cache_type")
+    if kind in (None, "n"):
+        return False
+    return kind in ("b", "e") or _parse_number(cell.get("cached_value") or "") is not None
+
+
 def normalize_series(values: list[str | None], factor: int | None) -> list[str | None]:
     """Normalize each cache independently so other periods cannot erase small amounts."""
     return [normalize_value(value, factor) for value in values]

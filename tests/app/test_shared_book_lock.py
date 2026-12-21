@@ -27,6 +27,36 @@ from finance_context.settings import Settings
 from finance_context.store.fs import file_lock
 
 
+@pytest.mark.parametrize("shared", [False, True])
+@pytest.mark.parametrize("state", ["legacy", "broken", "missing"])
+def test_raw_without_excel_types_requires_reparse(
+    tmp_path: Path, shared: bool, state: str,
+) -> None:
+    import pyarrow as pa
+    import pyarrow.parquet as pq
+
+    dest = tmp_path / "session"
+    book = tmp_path / "book" if shared else dest
+    raw = book / "raw"
+    raw.mkdir(parents=True)
+    (raw / "workbook.json").write_text("{}")
+    if state == "legacy":
+        pq.write_table(pa.table({"cached_value": ["1"]}), raw / "cells.parquet")
+    elif state == "broken":
+        (raw / "cells.parquet").write_bytes(b"partial")
+    source = book / "source/source.xlsx"
+    source.parent.mkdir()
+    source.write_bytes(b"source")
+    graph = dest / "graph/graph.json"
+    graph.parent.mkdir(parents=True)
+    graph.write_text("{}")
+    invalidate_for_run(dest, book, shared=shared, job_id="a" * 64)
+    assert source.read_bytes() == b"source"
+    assert not (raw / "cells.parquet").exists()
+    assert not (raw / "workbook.json").exists()
+    assert not graph.exists()
+
+
 def _settings(**overrides: object) -> Settings:
     return Settings(_env_file=None, **overrides)  # type: ignore[arg-type]
 

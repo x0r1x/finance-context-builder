@@ -1,3 +1,4 @@
+import logging
 import re
 from collections.abc import Iterable, Iterator
 from decimal import Decimal, InvalidOperation
@@ -5,6 +6,7 @@ from pathlib import Path
 
 from finance_context.excel.a1 import format_addr
 from finance_context.formulas.engine import FormulaEngine
+from finance_context.store.fs import cache_columns
 
 
 def _ref(node: dict, sheet: str) -> str | None:
@@ -19,8 +21,7 @@ def _copy_ref(node: dict, sheet: str) -> str | None:
     return _ref(node, sheet)
 
 
-# Cell IR stores caches as text without their Excel types. Conservatively
-# exclude error-like values from confirmation, even for identical branches.
+# Старые публикации не хранят тип. Строки, похожие на ошибки, не доказывают копию.
 _EXCEL_ERROR_CACHE = {
     "#NULL!", "#DIV/0!", "#VALUE!", "#REF!", "#NAME?", "#NUM!", "#N/A",
     "#GETTING_DATA", "#GETTING_DATA!", "#SPILL!", "#CALC!", "#FIELD!", "#BLOCKED!",
@@ -28,8 +29,11 @@ _EXCEL_ERROR_CACHE = {
 }
 
 
-def _cached_values(rows: Iterable[dict], wanted: set[str]) -> dict[str, str]:
+def _cached_values(
+    rows: Iterable[dict], wanted: set[str],
+) -> tuple[dict[str, str], dict[str, str]]:
     found = {}
+    types = {}
     for row in rows:
         value = row.get("cached_value")
         if not isinstance(value, str):
@@ -37,12 +41,14 @@ def _cached_values(rows: Iterable[dict], wanted: set[str]) -> dict[str, str]:
         cell = f"{row['sheet']}!{row['addr']}"
         if cell in wanted:
             found[cell] = value
-    return found
+            kind = row.get("cache_type")
+            if kind:
+                types[cell] = "str" if kind in {"inlineStr", "s"} else kind
+    return found, types
 
 
 def _is_condition_text(value: str) -> bool:
-    # IR does not distinguish a number from text that looks numeric. Restrict
-    # equality to unambiguous alphabetic labels.
+    # У старых публикаций тип не известен, условие доказываем только по словам.
     return value.isalpha() and value.casefold() not in {
         "true", "false", "inf", "infinity", "nan", "snan",
     }
@@ -100,7 +106,8 @@ def _cache_rows(book: Path) -> Iterator[dict]:
 
     path = book / 'ir' / 'cells.parquet'
     if path.is_file():
-        for batch in pq.ParquetFile(path).iter_batches(columns=['sheet', 'addr', 'cached_value']):
+        fields = cache_columns(path, ["sheet", "addr", "cached_value"])
+        for batch in pq.ParquetFile(path).iter_batches(columns=fields):
             yield from batch.to_pylist()
 
 
@@ -154,10 +161,13 @@ def value_sources(
             wanted.update(target for target in choices if target is not None)
     if not wanted:
         return direct
-    cached = _cached_values(cells if cells is not None else _cache_rows(book), wanted)
+    cached, types = _cached_values(cells if cells is not None else _cache_rows(book), wanted)
     for cell, (left, right, (yes, no)) in conditional.items():
         a, b = cached.get(left, ""), cached.get(right, "")
         result = cached.get(cell, "")
+        if any(types.get(ref) == "e" for ref in (left, right, cell)):
+            logging.getLogger("finance_context.pipeline").info("source_skip reason=error_cache")
+            continue
         if any(_is_error_cache(value) for value in (result, a, b)):
             continue
         if yes is not None and yes == no:
@@ -172,10 +182,18 @@ def value_sources(
         if target is not None and not _cache_conflicts(result, cached.get(target, "")):
             direct[cell] = target
     # Two populated caches must agree. A missing cache is not contrary evidence.
-    proven = {
-        cell: target for cell, target in direct.items()
-        if not _cache_conflicts(cached.get(cell, ""), cached.get(target, ""))
-    }
+    proven = {}
+    for cell, target in direct.items():
+        kind, origin = types.get(cell), types.get(target)
+        if "e" in (kind, origin) or (kind and origin and kind != origin):
+            logging.getLogger("finance_context.pipeline").info("source_skip reason=cache_type")
+            continue
+        result, source = cached.get(cell, ""), cached.get(target, "")
+        if kind == origin == "str" and result != source:
+            logging.getLogger("finance_context.pipeline").info("source_skip reason=cache_text")
+            continue
+        if not _cache_conflicts(result, source):
+            proven[cell] = target
     if include_self:
         return proven
     return {cell: target for cell, target in proven.items() if target != cell}

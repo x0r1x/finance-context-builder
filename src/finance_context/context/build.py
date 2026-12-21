@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import json
+import logging
 import os
 from collections import Counter
 from collections.abc import Callable, Iterator
@@ -14,6 +15,7 @@ from finance_context.context.assemble import (
 )
 from finance_context.context.measure import parse_measure
 from finance_context.context.series import (
+    excludes_measure,
     format_number,
     normalize_series,
     scale_factor_for,
@@ -58,6 +60,7 @@ from finance_context.models.context import (
     GraphPointer,
     NumericSummary,
     RoleCell,
+    RowHints,
     RowSeries,
     WorkbookRaw,
 )
@@ -68,7 +71,13 @@ from finance_context.render.markdown import (
     _markdown_tables,
     _relations_section,
 )
-from finance_context.store.fs import JsonItems, _iter_json, atomic_replace, temporary_path
+from finance_context.store.fs import (
+    JsonItems,
+    _iter_json,
+    atomic_replace,
+    cache_columns,
+    temporary_path,
+)
 from finance_context.vocab import ValueStatus
 
 # context.json written by build_context. The returned document does not keep rows.
@@ -468,7 +477,7 @@ def _stream_one_block(
                     and not body_unit
                     and unit_text == block_unit
                 )
-                formats = _row_number_formats(
+                formats, unmeasured = _row_number_formats(
                     sheet_name=sheet.name,
                     row_num=layout_row.row,
                     layout_row=layout_row,
@@ -500,6 +509,11 @@ def _stream_one_block(
                         else None
                     ),
                 )
+                if unmeasured:
+                    logging.getLogger("finance_context.pipeline").info(
+                        "row_unit_skip reason=non_numeric_cache row=%s", layout_row.row
+                    )
+                    hints = RowHints()
                 if layout_row.unresolved_scale and hints.unit == "money":
                     hints.scale = None
                 series_unit = hints.unit
@@ -597,12 +611,13 @@ class _CellSource:
     def __init__(self, path: Path | None, memory: dict | None) -> None:
         self.path = path
         self.memory = memory
+        self.columns = cache_columns(path, _BUILD_FIELDS) if path and path.is_file() else []
 
     def load(self, sheet: str, rows: set[int]) -> dict:
         if not rows:
             return {}
         if self.path is not None:
-            return _load_sheet_rows(self.path, sheet, rows)
+            return _load_sheet_rows(self.path, sheet, rows, self.columns)
         assert self.memory is not None
         return {
             key: cell
@@ -641,12 +656,11 @@ def _load_rows(source: _CellSource, wanted: dict[str, set[int]]) -> dict:
     return found
 
 
-def _load_sheet_rows(path: Path, sheet: str, rows: set[int]) -> dict:
+def _load_sheet_rows(path: Path, sheet: str, rows: set[int], columns: list[str]) -> dict:
     from finance_context.store.duckdb_io import _iter_parquet_rows
 
     if not path.is_file() or not rows:
         return {}
-    columns = list(_BUILD_FIELDS)
     where = "sheet = ? AND row IN (SELECT unnest(?::BIGINT[]))"
     found: dict = {}
     for names, batch in _iter_parquet_rows(
@@ -729,6 +743,7 @@ def _series_numbers(
     keep_cols = {header.col for header in value_headers}
     values: list[str | None] = []
     statuses: list[ValueStatus] = []
+    unmeasured: list[int] = []
     for header in headers:
         if header.col in layout_row.excluded_cols or (
             header.col not in keep_cols and not _transposed_value(layout_row, header)
@@ -738,6 +753,11 @@ def _series_numbers(
             continue
         cell = _value_cell(sheet_name, layout_row, header, by_addr, row_num)
         cached = None if cell is None else cell.get("cached_value")
+        if cell and cached and excludes_measure(cell):
+            unmeasured.append(len(values))
+            values.append(str(cached))
+            statuses.append("cached")
+            continue
         fmt = None if cell is None else cell.get("number_format")
         displayed = display_cell_text(
             cached if cached is not None else None,
@@ -753,7 +773,14 @@ def _series_numbers(
     # No denomination was proved. Do not publish the raw cache as a base amount.
     if layout_row.unresolved_scale and factor is None:
         return values, statuses, [None] * len(values)
-    return values, statuses, normalize_series(values, factor)
+    normalized = normalize_series(values, factor)
+    if unmeasured:
+        logging.getLogger("finance_context.pipeline").info(
+            "normalization_skip reason=non_numeric_cache cells=%s", len(unmeasured)
+        )
+        for index in unmeasured:
+            normalized[index] = None
+    return values, statuses, normalized
 
 
 
@@ -799,14 +826,18 @@ def _row_number_formats(
     layout_row: LayoutRow,
     headers: list,
     by_addr: dict[tuple[str, int, int], dict],
-) -> list[tuple[str | None, str | None]]:
+) -> tuple[list[tuple[str | None, str | None]], bool]:
     out = []
+    protected = False
     for header in headers:
         cell = _value_cell(sheet_name, layout_row, header, by_addr, row_num)
         if cell is not None:
+            if excludes_measure(cell):
+                protected = True
+                continue
             fmt = cell.get("number_format")
             out.append((str(fmt) if fmt else None, cell.get("cached_value")))
-    return out
+    return out, protected and not any(value and parse_number(value) is not None for _, value in out)
 
 
 def _formula_neighbors(
@@ -856,7 +887,7 @@ def _row_formula_and_numbers(
         if raw_first is None:
             raw_first = text
         raw_last = text
-        number = parse_number(text)
+        number = None if excludes_measure(cell) else parse_number(text)
         if number is None:
             continue
         numbers.append(number)
@@ -1077,13 +1108,13 @@ _BUILD_FIELDS = (
     "hidden",
     "number_format",
 )
-_BUILD_FIELD_SET = frozenset(_BUILD_FIELDS)
+_BUILD_FIELD_SET = frozenset((*_BUILD_FIELDS, "cache_type"))
 
 
 class _BuildCell:
     """One layout value cell. Dict-style reads, slot storage."""
 
-    __slots__ = _BUILD_FIELDS
+    __slots__ = (*_BUILD_FIELDS, "cache_type")
 
     def __init__(
         self,
@@ -1094,6 +1125,7 @@ class _BuildCell:
         cached_value: object,
         hidden: object,
         number_format: object,
+        cache_type: object = None,
     ) -> None:
         self.sheet = sheet
         self.row = row
@@ -1102,6 +1134,7 @@ class _BuildCell:
         self.cached_value = cached_value
         self.hidden = hidden
         self.number_format = number_format
+        self.cache_type = cache_type
 
     def get(self, key: str, default: object = None) -> object:
         if key not in _BUILD_FIELD_SET:
@@ -1119,7 +1152,7 @@ def _layout_value_cells(path: Path, layout: Layout) -> list[_BuildCell]:
 
     if not path.is_file():
         return []
-    columns = list(_BUILD_FIELDS)
+    columns = cache_columns(path, _BUILD_FIELDS)
     found: list[_BuildCell] = []
     where = "sheet = ? AND row IN (SELECT unnest(?::BIGINT[]))"
     for sheet, rows in _layout_rows(layout).items():

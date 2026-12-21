@@ -22,6 +22,7 @@ _LAYOUT_FIELDS = (
     "style_indent",
     "outline_level",
     "col_outline_level",
+    "cache_type",
 )
 _LAYOUT_FIELD_SET = frozenset(_LAYOUT_FIELDS)
 
@@ -46,6 +47,7 @@ class LayoutCell:
         style_indent: object = None,
         outline_level: object = None,
         col_outline_level: object = None,
+        cache_type: object = None,
     ) -> None:
         # One sheet name for the whole book. A derived address is not stored:
         # ``format_addr(col, row)`` rebuilds it, and the parquet string matched
@@ -63,6 +65,7 @@ class LayoutCell:
         self.style_indent = style_indent
         self.outline_level = outline_level
         self.col_outline_level = col_outline_level
+        self.cache_type = cache_type
 
     def _addr(self) -> object:
         stored = self.addr

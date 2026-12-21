@@ -371,6 +371,7 @@ def _ir_tuple(sheet: str, addr: str, value: str) -> tuple:
         None,
         None,
         None,
+        None,
     )
 
 
