@@ -1460,6 +1460,21 @@ def _publish_copy_chain(
     return settings, dest
 
 
+@pytest.mark.parametrize("currencies", [("USD", "RUB"), ("RUB", "USD"), ("USD", "USD")])
+def test_partial_units_require_consensus(currencies):
+    from finance_context.models.observation import Observation, ObservationUnit
+
+    chain = ["First!D9", "Last!D9"]
+    views = {
+        cell: [(Observation.model_construct(
+            value="12", unit=ObservationUnit(kind="money", currency=currency),
+        ), None)]
+        for cell, currency in zip(chain, currencies, strict=True)
+    }
+    expected = chain[0] if currencies[0] == currencies[1] else None
+    assert observations._money_context_origin(chain, views, {}) == expected
+
+
 def test_proven_sources_rejects_a_self_copy() -> None:
     assert observations._proven_sources("Debt!D9", {"Debt!D9": "Debt!D9"}) is None
 
