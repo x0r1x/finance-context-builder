@@ -6,6 +6,26 @@ from finance_context.context.assemble import _resolved_hints
 from finance_context.layout.models import LayoutRow
 
 
+@pytest.mark.parametrize("fmt", ['0" руб./т"', '0" USD/RUB"', '0" дней"'])
+def test_non_money_format_stops_copy_even_without_a_published_row(fmt: str) -> None:
+    from finance_context.context.copy_units import copy_cell_accepts
+
+    cache = {"number_format": fmt, "cached_value": "12"}
+    assert not copy_cell_accepts([], cache, "RUB", "k", 1000)
+    cache["number_format"] = '0" RUB";' + fmt
+    assert copy_cell_accepts([], cache, "RUB", "k", 1000)
+
+
+@pytest.mark.parametrize("caption", [None, "руб."])
+def test_currency_pair_keeps_its_denominator(caption: str | None) -> None:
+    hints = _resolved_hints(
+        LayoutRow(row=8, label="Курс USD/RUB", kind="fact"),
+        caption, unit_from_cell=caption, number_formats=[('0" RUB"', "90")],
+        report_unit="тыс. руб.",
+    )
+    assert (hints.unit, hints.currency, hints.scale) == ("ratio", None, None)
+
+
 def test_percent_unit_is_a_rate() -> None:
     row = LayoutRow(row=8, label="Inflation per year (costs) from beginning of concession")
     hints = _resolved_hints(row, "%", unit_from_cell="%")

@@ -10,6 +10,7 @@ from finance_context.context.measure import (
     _has_percent_operator,
     _number_format_currencies,
     _observed_numeric_formats,
+    _parse_format,
     format_named_scales,
     is_physical_unit_caption,
     parse_measure,
@@ -62,6 +63,11 @@ def copy_caches(path: Path, links: Sequence[FormulaLink]) -> tuple[dict, dict[st
 
 def _format_conflicts(fmt: str, cached: str, currency: str, scale: str | None) -> bool:
     for section in _observed_numeric_formats(fmt, cached):
+        if _parse_format(section).unit in {"ratio", "price"}:
+            _LOGGER.info(
+                "copy_unit_skip reason=non_monetary_format"
+            )
+            return True
         codes = _number_format_currencies(section)
         scales = format_named_scales(section, currency)
         if (

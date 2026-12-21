@@ -1883,3 +1883,42 @@ def test_conflicting_unit_columns_have_no_winner(
     assert row["scale_factor"] == (10**6 if other == "млн USD" else None)
     assert row["values"] == ["12"] * 3
     assert row["normalized_values"] == ["12000000" if other == "млн USD" else None] * 3
+
+
+@pytest.mark.parametrize("stream", [False, True])
+def test_active_dimensions_veto_money_banner(tmp_path: Path, stream: bool):
+    cases = [
+        ("Срок", '0" дней"', "30", None),
+        ("Отсрочка", '0" days";0" RUB"', "12", None),
+        ("Поставка", '0" RUB";0" шт."', "-5", None),
+        ("Остаток", '0" RUB";0" RUB";0" units"', "0", None),
+        ("Партия", '[>=10]0" units";0" RUB"', "12", None),
+        ("Выручка за 30 дней", '0" RUB";0" days"', "30", "money"),
+        ("Ставка", "0%", "0.5", "rate"),
+        ("Поступления", r"0\%", "30", "money"),
+        ("Курс USD/RUB", "General", "90", "ratio"),
+        ("Стоимость", '0" руб./т"', "50", "price"),
+    ]
+    cells = [_text("E3", "тыс. руб."), *_ruler(8, "B", "DEF")]
+    formats = {}
+    for i, (label, fmt, value, _) in enumerate(cases, 1):
+        formats[163 + i] = fmt
+        cells.append(_text(f"B{10 + i}", label))
+        cells.extend(CellSpec(f"{col}{10 + i}", value, style=i) for col in "DEF")
+    source = build_xlsx(
+        tmp_path / "formats.xlsx", sheets=[SheetSpec("Plan", cells)],
+        num_formats=formats, cell_xfs=[0, *formats],
+    )
+    _, dest = _publish_copy_chain(tmp_path, source, stream, columnar=stream)
+    doc = json.loads((dest / "context" / "context.json").read_text(encoding="utf-8"))
+    rows = {r["label"]: r for b in doc["blocks"] for r in b["rows"]}
+    for label, _, value, kind in cases:
+        row = rows[label]
+        assert row["unit"] == kind
+        if kind == "money":
+            assert row["scale_factor"] == 1000
+        else:
+            assert row["normalized_values"][0] == value
+            assert row["scale_factor"] is None
+            if kind != "price":
+                assert row["hints"]["currency"] is None

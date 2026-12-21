@@ -49,7 +49,7 @@ _YEARS_TEXT = re.compile(r"\byears?\b", re.I)
 _COUNT_TEXT = re.compile(r"\b(months?|days?|hours?|veh|mw|mwh|count)\b", re.I)
 _PER_YEAR = re.compile(r"per year|/year", re.I)
 _COUNT_PER = re.compile(r"^\s*(months?|days?|hours?|weeks?)\s+(per|in a|/)\s+", re.I)
-_PER_UNIT = re.compile(r"/\s*(mwh|mw|mwp|kwh|kw|gwh|unit|veh|tonne|t|bbl|m3)\b", re.I)
+_PER_UNIT = re.compile(r"/\s*(mwh|mw|mwp|kwh|kw|gwh|unit|veh|tonne|t|т|bbl|m3)\b", re.I)
 _THOUSANDS = re.compile(r"'000(?!')|\b000s\b|\(000\)", re.I)
 _MILLIONS = re.compile(r"'000'000|\bmn\b|\bmm\b", re.I)
 # ISO codes that are not ordinary English words. RUR is the old rouble code.
@@ -59,6 +59,7 @@ _SAFE_ISO = (
     "RON|BGN|UAH|KZT|BYN|AZN|AMD|INR|IDR|MYR|THB|VND|PHP|SGD|HKD|TWD|KRW|AED|"
     "SAR|QAR|ILS|EGP|ZAR|BRL|MXN|ARS|CLP|ISK|RSD|XAU|XAG"
 )
+_FX_PAIR = re.compile(rf"(?<!\w)(?:{_SAFE_ISO})\s*/\s*(?:{_SAFE_ISO})(?!\w)", re.I)
 _SCALED_ISO = _SAFE_ISO + "|TRY|ALL|PEN|COP|GEL|MAD|TOP|SOS|CUP"
 # Bare `000` is a number (`1000 USD`), not a scale. The quoted form is `RUB'000`.
 _SCALE_TOKEN = r"mn|mm|bn|k|m|'000"
@@ -113,7 +114,8 @@ _MAGNITUDE_PREFIX = (
     r"(?:(?:тыс\.?|млн\.?|млрд\.?|thousands?|millions?|billions?)\s+)?"
 )
 _DIMENSION_WITH_MAGNITUDE = rf"{_MAGNITUDE_PREFIX}{_DIMENSION_MARKER}"
-_DIMENSION_UNIT = re.compile(_DIMENSION_WITH_MAGNITUDE, re.IGNORECASE)
+_DURATION = r"(?:days?|weeks?|months?|hours?|день|дня|дней|дн\.?|час(?:а|ов)?|мес\.?)"
+_DIMENSION_UNIT = re.compile(rf"{_DIMENSION_WITH_MAGNITUDE}|{_DURATION}", re.IGNORECASE)
 _PHYSICAL_UNIT_CELL = re.compile(rf"{_MAGNITUDE_PREFIX}{_PHYSICAL_UNIT}", re.IGNORECASE)
 _DIMENSION_SUFFIX = re.compile(
     rf"(?:^|[,;]\s*|\(\s*){_DIMENSION_WITH_MAGNITUDE}\s*\)?\s*$", re.IGNORECASE,
@@ -193,6 +195,9 @@ def _combine_measure(
 
 
 def _fill(base: Measure, extra: Measure) -> Measure:
+    if base.unit == "ratio" and (extra.currency or extra.scale):
+        _LOGGER.info("measure_skip reason=ratio")
+        return base
     if base.currency and extra.currency and base.currency != extra.currency:
         _LOGGER.info("measure_skip reason=conflicting_currency")
         return base
@@ -211,9 +216,16 @@ def _fill(base: Measure, extra: Measure) -> Measure:
     )
 
 
+def is_currency_pair(text: str) -> bool:
+    return _FX_PAIR.search(text) is not None
+
+
 def _parse_text(text: str) -> Measure:
     if not text.strip():
         return Measure()
+    if is_currency_pair(text):
+        _LOGGER.info("measure reason=currency_pair")
+        return Measure(unit="ratio")
     currency = currency_code_from_text(text)
     scale = _scale_from(text, currency)
     unit = _unit_from(text, currency)
@@ -236,8 +248,15 @@ def _parse_format(fmt: str) -> Measure:
         return Measure()
     if _has_percent_operator(fmt):
         return Measure(unit="rate")
-    currency = currency_code_from_text(_without_format_spacing(fmt))
+    visible = _without_format_spacing(fmt)
+    currency = currency_code_from_text(visible)
     if currency:
+        if _FX_PAIR.search(visible):
+            _LOGGER.info("measure_format reason=currency_pair")
+            return Measure(unit="ratio")
+        if match := _PER_UNIT.search(visible):
+            _LOGGER.info("measure_format reason=price")
+            return Measure(unit="price", currency=currency, per=_per_label(match[1]))
         return Measure(unit="money", currency=currency)
     return Measure()
 
@@ -427,6 +446,7 @@ def is_iso_unit_caption(text: str | None) -> bool:
         return False
     return bool(
         _ISO_SCALED.fullmatch(blob) or _ISO_BARE.fullmatch(blob) or _LOCAL_SCALED.fullmatch(blob)
+        or _FX_PAIR.fullmatch(blob)
     )
 
 
