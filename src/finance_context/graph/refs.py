@@ -7,7 +7,9 @@ def parse_node_id(ref: str | None) -> tuple[str, int, int] | None:
     if not ref or "!" not in ref:
         return None
     sheet, addr = ref.rsplit("!", 1)
-    sheet = sheet.strip().strip("'").replace("''", "'")
+    sheet = (
+        sheet[1:-1].replace("''", "'") if sheet.startswith("'") and sheet.endswith("'") else sheet
+    )
     addr = addr.split(":")[0].replace("$", "")
     try:
         col, row = parse_addr(addr)

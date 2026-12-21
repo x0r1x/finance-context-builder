@@ -237,12 +237,14 @@ class TraceGraph:
         nodes_by_id = self._range_nodes
         ranges = self._ranges
 
-        starts = _resolve_origin(origin, index, context_path=self._context_path)
-        if not starts and origin.strip() in cells:
-            starts = [origin.strip()]
-        if not starts and ranges is not None and ranges.covers(origin.strip()):
+        # Пробел в начале имени листа отличает его от соседнего листа.
+        address = origin if "!" in origin else origin.strip()
+        starts = _resolve_origin(address, index, context_path=self._context_path)
+        if not starts and address in cells:
+            starts = [address]
+        if not starts and ranges is not None and ranges.covers(address):
             # A blank cell inside a range: what reads it is still a fair question.
-            starts = [origin.strip()]
+            starts = [address]
         if not starts:
             return TraceDocument(
                 origin=origin,
@@ -487,8 +489,7 @@ class _Ranges:
         }
 
 
-def _resolve_origin(origin: str, index: dict[str, dict], *, context_path: Path) -> list[str]:
-    text = origin.strip()
+def _resolve_origin(text: str, index: dict[str, dict], *, context_path: Path) -> list[str]:
     if not text:
         return []
     if text in index:
