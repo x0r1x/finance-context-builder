@@ -1,7 +1,9 @@
 from __future__ import annotations
 
 import pytest
+from tests.helpers.published import published_context
 
+from finance_context.context.observations import build_observations
 from finance_context.excel.a1 import parse_addr
 from finance_context.layout.detect import detect_layout
 
@@ -1216,3 +1218,33 @@ def test_mixed_numbers_without_a_header_word_stay_value() -> None:
     built = _params_rows(["Параметр", "Поле", "Значение"], body)
     assert built["headers"]["Поле"].role == "value"
     assert built["headers"]["Поле"].period_key == "поле"
+
+
+def test_scenario_columns_next_to_unanchored_quarters_have_no_invented_year():
+    cells = [_c("Plan", "B7", "Квартал"), _c("Plan", "B8", "Объем"), _c("Plan", "B9", "Сумма")]
+    for i, title in enumerate(("Q1", "Q2", "Q3", "Q4", "База", "Стресс")):
+        col = "EFGHIJ"[i]
+        cells.append(_c("Plan", f"{col}7", title))
+        for line in (8, 9):
+            cells.append(_c("Plan", f"{col}{line}", str(line * 10 + i)))
+    layout = detect_layout(cells)
+    sheet = layout.sheets[0]
+    context = published_context(
+        job_id="scenarios", workbook_meta={"sheets": [{"name": "Plan"}]},
+        cells=cells, layout=layout,
+    )
+    for line, label in ((8, "Объем"), (9, "Сумма")):
+        result = build_observations(context, [], q=label)
+        assert not result.truncated
+        assert sorted((x.source.cell, x.value) for x in result.observations) == [
+            (f"{col}{line}", str(line * 10 + i)) for i, col in enumerate("EFGHIJ")
+        ]
+    assert not any(
+        p.period_key[:4].isdigit() or p.col in (9, 10) for a in sheet.axes for p in a.periods
+    )
+    for line in (8, 9):
+        roles = [
+            (c.col, c.header) for block in sheet.blocks for row in block.rows if row.row == line
+            for c in row.cells if c.col in (9, 10) and c.role in {"value", "unknown"}
+        ]
+        assert sorted(roles) == [(9, "База"), (10, "Стресс")]

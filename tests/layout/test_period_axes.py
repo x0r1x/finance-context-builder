@@ -840,3 +840,48 @@ def test_a_vertical_ruler_can_reuse_a_horizontal_period_column() -> None:
         for row in block.rows
     ]
     assert vertical_labels == ["Debt", "Rate"]
+
+
+def test_quarter_groups_do_not_fill_missing_quarters_or_blank_column():
+    for quarters in [("1", "2"), ("I кв.", "II кв."), ("Q1", "Q2")]:
+        for merged in (False, True):
+            cells = [_c("Plan", "B7", "Квартал"), _c("Plan", "B9", "Продажи")]
+            for i, col in enumerate("EFHI"):
+                year = str(2022 + i // 2)
+                if not merged or i % 2 == 0:
+                    end = parse_addr(f"{col}6")[0] + 1 if merged else None
+                    cells.append(_c("Plan", f"{col}6", year, merge_end_col=end))
+                cells.append(_c("Plan", f"{col}7", quarters[i % 2]))
+                cells.append(_c("Plan", f"{col}9", str(100 + i)))
+            sheet = detect_layout(cells).sheets[0]
+            assert sorted((p.col, p.period_key) for a in sheet.axes for p in a.periods) == [
+                (5, "2022Q1"), (6, "2022Q2"), (8, "2023Q1"), (9, "2023Q2"),
+            ], (merged, quarters)
+
+
+def test_quarter_banner_does_not_replace_months():
+    cells = [_c("Plan", "B9", "Продажи")]
+    for i, col in enumerate("EFGHIJ"):
+        cells.extend([
+            _c("Plan", f"{col}6", f"{1 + i // 3} кв. 2025"),
+            _c("Plan", f"{col}7", f"01.0{i + 1}.2025"),
+            _c("Plan", f"{col}9", str(50 + i)),
+        ])
+    sheet = detect_layout(cells).sheets[0]
+    assert [p.period_key for a in sheet.axes for p in a.periods] == [
+        f"2025-0{i}" for i in range(1, 7)
+    ]
+
+
+def test_weekly_dates_require_every_interval_to_be_seven_days():
+    for days, weekly in [([1, 8, 15, 22], True), ([1, 8, 14, 22], False)]:
+        cells = [_c("Plan", "B6", "Неделя"), _c("Plan", "B7", "Продажи")]
+        for col, day in zip("EFGH", days, strict=True):
+            cells.extend([
+                _c("Plan", f"{col}6", f"{day:02d}.02.2025"),
+                _c("Plan", f"{col}7", str(100 + day)),
+            ])
+        sheet = detect_layout(cells).sheets[0]
+        axis, = sheet.axes
+        assert (axis.grain == "week") == weekly
+        assert [p.col for p in axis.periods] == [5, 6, 7, 8]

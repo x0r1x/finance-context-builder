@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import json
+import re
 from hashlib import sha256
 from pathlib import Path
 
@@ -46,6 +47,92 @@ def _amount(
         _text(f"{label}{row}", name),
         *[CellSpec(f"{col}{row}", str(i), style=style) for i, col in enumerate(values, 2)],
     ]
+
+
+@pytest.mark.parametrize("stream", [False, True])
+@pytest.mark.parametrize("case", ["months", "bare", "roman", "missing", "reversed", "shifted"])
+def test_compound_calendar_publication(
+    tmp_path: Path, stream: bool, case: str,
+) -> None:
+    """Сверяем справочник графа и наблюдения с координатами исходной книги."""
+    shifted = case == "shifted"
+    top = 10 if shifted else 6
+    row = top + 3
+    cells = [_text(f"B{row}", "Продажи")]
+    merges = []
+    expected = {}
+    if case == "months":
+        for i, month in enumerate(("Jan", "Feb", "Mar", "Apr", "May", "Jun")):
+            col = "EFGHIJ"[i]
+            cells.extend([
+                _text(f"{col}{top}", f"{1 + i // 3} кв. 2025"),
+                _text(f"{col}{top + 1}", month),
+                CellSpec(f"{col}{row}", str(50 + i)),
+            ])
+            expected[f"{col}{row}"] = (f"2025-{i + 1:02d}", str(50 + i))
+    else:
+        cells.append(_text(f"B{top + 1}", "Квартал"))
+        groups = ("HI", "KL") if shifted else ("EF", "HI")
+        years = {
+            "missing": (2022, None),
+            "reversed": (None, 2022),
+            "shifted": (2023, 2022),
+        }.get(case, (2022, 2023))
+        for group, (cols, year) in enumerate(zip(groups, years, strict=True)):
+            if year and case == "roman":
+                merges.append(f"{cols[0]}{top}:{cols[1]}{top}")
+            for i, col in enumerate(cols):
+                if year and (case != "roman" or i == 0):
+                    cells.append(CellSpec(f"{col}{top}", str(year)))
+                addr = f"{col}{top + 1}"
+                if case == "bare":
+                    cells.append(CellSpec(addr, str(i + 1)))
+                elif case == "roman":
+                    cells.append(_text(addr, ("I кв.", "II кв.")[i]))
+                else:
+                    cells.append(_text(addr, f"Q{i + 1}"))
+                value = str(50 + group * 2 + i)
+                cells.append(CellSpec(f"{col}{row}", value))
+                expected[f"{col}{row}"] = (f"{year}Q{i + 1}" if year else None, value)
+
+    source = build_xlsx(
+        tmp_path / "periods.xlsx", sheets=[SheetSpec("Plan", cells, merges=merges)]
+    )
+    settings = Settings(
+        _env_file=None, data_dir=tmp_path, embedded_worker=False, minio_endpoint="",
+        minio_bucket="", minio_access_key="", minio_secret_key=None,
+        redis_url=f"unix://{tmp_path}/unused.sock", parse_streaming=stream,
+        json_stream=stream, graph_stream=stream, layout_columnar_facts=stream,
+    )
+    dest = session_job_dir(tmp_path, _JOB)
+    shared = shared_book_dir(tmp_path, _JOB)
+    book = shared / "source/source.xlsx"
+    book.parent.mkdir(parents=True)
+    book.write_bytes(source.read_bytes())
+    Pipeline(settings).run(dest, job_id=_JOB, source_filename=source.name, shared_dir=shared)
+    index = pq.read_table(dest / "graph/index.parquet").to_pylist()
+    nodes = [x for x in index if x["sheet"] == "Plan" and x["addr"] in expected]
+    assert sorted(x["addr"] for x in nodes) == sorted(expected)
+    periods = {x["addr"]: x["period_id"] for x in nodes}
+    with TestClient(create_app(settings)) as client:
+        response = client.get(
+            f"/v1/context-jobs/{_JOB}/observations", params={"q": "Продажи", "limit": 48}
+        )
+        response.raise_for_status()
+        doc = response.json()
+        assert not doc["truncated"]
+        items = doc["observations"]
+        assert sorted(x["source"]["cell"] for x in items) == sorted(expected)
+        for item in items:
+            addr = item["source"]["cell"]
+            period, value = expected[addr]
+            assert item["source"]["sheet"] == "Plan" and item["value"] == value
+            if period is None:
+                # Только номер квартала не подтверждает год в соседнем блоке.
+                assert not re.search(r"\d{4}", item["period_id"])
+                assert not re.search(r"\d{4}", periods[addr] or "")
+            else:
+                assert item["period_id"] == periods[addr] == period
 
 
 def _workbook(path: Path, copy_formulas: tuple[str | None, ...] = ("D8", "E8", "F8")) -> Path:
