@@ -2363,6 +2363,10 @@ def test_pair_publication(tmp_path: Path, stream: bool):
         expected[label] = kind, currency, factor
 
     add("Источник", "money", "RUB", 1000)
+    add("Котировка", "ratio", unit="руб./USD", style=1)
+    add("Сумма, млн EUR", "ratio", unit="USD/руб.")
+    add("Тариф", "price", "RUB", 1, unit="руб./кВт·ч")
+    add("Цена", "price", "USD", 1000, unit="тыс. долл./барр.")
     for label, kind in PAIR_CASES:
         add(label, kind)
     add("Соседняя сумма", "money", "RUB", 1000)
@@ -2373,6 +2377,8 @@ def test_pair_publication(tmp_path: Path, stream: bool):
     copy = SheetSpec("Copy", [
         *_ruler(8, "B", "DEF"), _text("B9", "Перенос"),
         *[CellSpec(f"{col}9", "90", formula=f"Plan!{col}{middle}") for col in "DEF"],
+        _text("B10", "Копия котировки"),
+        *[CellSpec(f"{col}10", "90", formula=f"Plan!{col}10") for col in "DEF"],
     ])
     rate = SheetSpec("Rates", [
         *_ruler(8, "A", "EFG"), _text("A9", "Курс EUR/CHF"),
@@ -2389,6 +2395,11 @@ def test_pair_publication(tmp_path: Path, stream: bool):
     doc = json.loads((dest / "context/context.json").read_text(encoding="utf-8"))
     rows = {r["label"]: r for b in doc["blocks"] for r in b["rows"]}
     assert expected.keys() <= rows.keys()
+    assert rows["Тариф"]["hints"]["unit_per"] == "квт·ч"
+    assert rows["Цена"]["hints"]["unit_per"] == "барр."
+    markdown = (dest / "context/context.md").read_text(encoding="utf-8")
+    assert "| руб./USD |" in markdown
+    assert "| руб./кВт·ч |" in markdown
     with TestClient(create_app(settings)) as client:
         for label, (kind, currency, factor) in expected.items():
             row = rows[label]
@@ -2411,3 +2422,12 @@ def test_pair_publication(tmp_path: Path, stream: bool):
         copies = response.json()["observations"]
         assert len(copies) == 3
         assert all(item["scale_factor"] is None for item in copies)
+        key = rows["Копия котировки"]["row_key"]
+        response = client.get(f"/v1/context-jobs/{_JOB}/observations", params={"row_key": key})
+        response.raise_for_status()
+        copies = response.json()["observations"]
+        assert len(copies) == 3
+        for item in copies:
+            assert item["unit"]["kind"] is None
+            assert item["unit"]["currency"] is None
+            assert item["scale_factor"] is None
