@@ -30,10 +30,13 @@ from finance_context.layout.rows import (
 from finance_context.layout.units import is_unit_text
 
 
-def _name(cell, date1904):
+def _name(cell, date1904, *, field=False):
+    from finance_context.context.measure import parse_measure
+
     text = _label_piece(cell, date1904) if cell else None
     if (
-        not text or is_unit_text(text) or is_entry_instruction(text)
+        not text or is_entry_instruction(text)
+        or (is_unit_text(text) and not (field and parse_measure(text).unit == "money"))
         or _SERVICE_MARK.fullmatch(text.strip())
         or _CHECK.search(text)
     ):
@@ -49,7 +52,7 @@ def _measures(by_row, heading, first, last, date1904):
     """Require distinct captions, a section, and repeated name / unit / amount rows."""
     captions = by_row.get(heading, [])
     fields = [
-        _name(_cell_at(captions, col), date1904)
+        _name(_cell_at(captions, col), date1904, field=True)
         for col in range(first, last + 1)
     ]
     if not all(fields) or len({s.casefold() for s in fields}) != len(fields):
@@ -263,7 +266,7 @@ def snapshot_units(sheet, by_row, groups, blocks, physical_axes, date1904):
     An undated list has its own banner. In its absence each amount must
     independently prove that it has the denomination of the dated group.
     """
-    from finance_context.context.measure import is_iso_unit_caption, parse_measure
+    from finance_context.context.measure import bare_currency_matches, parse_measure
 
     for anchor, measures in groups:
         first = measures[0]
@@ -278,7 +281,28 @@ def snapshot_units(sheet, by_row, groups, blocks, physical_axes, date1904):
             needs_proof = False
             if block.kind == "timeline":
                 field = block.rows[0].section_path[-1]
-                if parse_measure(field).unit == "money":
+                measure = parse_measure(field)
+                if measure.unit == "money":
+                    for row in block.rows:
+                        unit = row.cells[0]
+                        own = _text(_cell_at(by_row[row.row], unit.col), date1904)
+                        local_unit = parse_measure(own)
+                        evidence = [field, own]
+                        if is_unit_text(field):
+                            evidence.append(shared)
+                        hints = [parse_measure(t) for t in evidence if t]
+                        if (
+                            len({(h.unit, h.currency) for h in hints}) > 1
+                            or len({h.scale for h in hints if h.scale not in (None, "unit")}) > 1
+                        ):
+                            row.unresolved_scale = True
+                            # Сравниваем с ячейкой сначала валюту, затем масштаб.
+                            unit.header = next((
+                                t for t in evidence if t
+                                and (parse_measure(t).unit != local_unit.unit
+                                     or parse_measure(t).currency != local_unit.currency)
+                            ), field)
+                if measure.unit == "money" and measure.scale not in (None, "unit"):
                     caption = field
             elif block.report_units:
                 caption = block.report_units[0]
@@ -291,17 +315,15 @@ def snapshot_units(sheet, by_row, groups, blocks, physical_axes, date1904):
             if not report.currency or report.scale in (None, "unit"):
                 continue
             for row in block.rows:
+                if row.unresolved_scale:
+                    continue
                 unit = row.cells[0]
                 cell = _cell_at(by_row[row.row], unit.col)
                 text = _text(cell, date1904)
-                explicit = parse_measure(text)
                 label = parse_measure(row.label)
                 if label.unit == "money" and (label != report or needs_proof):
                     continue
-                if (
-                    is_iso_unit_caption(text) and explicit.scale == "unit"
-                    and explicit.currency == report.currency
-                ):
+                if bare_currency_matches(text, report.currency):
                     if needs_proof and not _sums_group(sheet, by_row, first, block, row):
                         row.unresolved_scale = True
                         continue
@@ -331,5 +353,5 @@ def _sums_group(sheet, by_row, first, block, row):
     start, end = first.rows[0].row, first.rows[-1].row
     return (
         spans == [(start, end)] and end - start + 1 == len(first.rows)
-        and all(source.cells[0].header for source in first.rows)
+        and all(source.cells[0].header and not source.unresolved_scale for source in first.rows)
     )

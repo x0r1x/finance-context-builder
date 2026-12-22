@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import logging
 from collections.abc import Callable, Collection, Sequence
 from pathlib import Path
 
@@ -201,6 +202,7 @@ def _money_context_origin(
     """
     candidate: str | None = None
     partial: str | None = None
+    partial_currency: str | None = None
     spec: tuple[str, str, int] | None = None
     for cell in chain:
         unit = _published_unit(views, cell)
@@ -225,8 +227,12 @@ def _money_context_origin(
             kind == "money" and currency is not None and scale is None and factor is None
         )
         if bare_currency:
-            if spec is not None and currency != spec[0]:
+            if partial_currency not in (None, currency) or (spec and currency != spec[0]):
+                logging.getLogger("finance_context.pipeline").info(
+                    "copy_unit_skip reason=conflicting_currencies"
+                )
                 return None
+            partial_currency = currency
             partial = partial or cell
             continue
         if (kind, currency, scale, factor) != (None, None, None, None):

@@ -1647,7 +1647,26 @@ def _left_of_axis_label(
         include_hidden=include_hidden,
         span=None,
     )
-    if label[0] is not None or not unit_cols:
+    if label[0] is not None:
+        return label
+
+    # Подпись с пояснением может быть единственным именем числового ряда.
+    # Отдельные колонки единиц уже исключены из columns.
+    annotated = [
+        (cell, text)
+        for cell in row_cells
+        if int(cell["col"]) in columns
+        and (include_hidden or not cell.get("hidden"))
+        and (text := _text(cell, date1904))
+        and annotated_unit_caption(text)
+    ]
+    if len(annotated) == 1 and any(
+        int(cell["col"]) in period_cols and _is_number(_text(cell, date1904) or "")
+        for cell in row_cells
+    ):
+        cell, text = annotated[0]
+        return text, 0, cell, {int(cell["col"])}
+    if not unit_cols:
         return label
 
     # A short continuation can put its names in the former unit column.

@@ -1,5 +1,6 @@
 """Evidence for one observation that copies a monetary cell."""
 
+import logging
 from collections.abc import Sequence
 from pathlib import Path
 
@@ -20,6 +21,8 @@ from finance_context.layout.units import annotated_unit_caption
 from finance_context.models.context import BlockRow
 from finance_context.models.observation import Observation, ObservationUnit
 from finance_context.store.fs import read_parquet_dicts
+
+_LOGGER = logging.getLogger("finance_context.pipeline")
 
 
 def copy_caches(path: Path, links: Sequence[FormulaLink]) -> tuple[dict, dict[str, str]]:
@@ -126,6 +129,9 @@ def inherit_copy_unit(
     source_cache: dict,
 ) -> None:
     """Apply one checked source measurement, leaving the raw observation intact."""
+    if target.normalized_value is None and any(c.role == "unit" for c in target_row.cells):
+        _LOGGER.info("copy_skip reason=unresolved_target_unit")
+        return
     raw = target_cache.get("cached_value")
     original = source_cache.get("cached_value")
     if not (
@@ -156,6 +162,11 @@ def inherit_copy_unit(
         if not _compatible(target_row, target_cache, currency, None, None):
             return
         target.unit = ObservationUnit(kind="money", currency=currency)
+        # У итога может быть известна валюта без номинала. Копия такого
+        # кэша не подтверждает, что сам кэш выражен в базовых единицах.
+        if any(source.normalized_value is None for source, _ in viewed):
+            _LOGGER.info("copy_normalization_skip reason=source_not_normalized")
+            target.normalized_value = None
         return
     if scale is None or factor is None or scale_factor_for(scale) != factor:
         return

@@ -68,7 +68,14 @@ def _example(swap, *, closed=True):
 
 @pytest.mark.parametrize("stream", [False, True])
 @pytest.mark.parametrize("swap", [False, True])
-def test_merged_snapshot_and_local_amounts(tmp_path: Path, stream: bool, swap: bool):
+@pytest.mark.parametrize(("field", "unit", "currency"), [
+    ("Стоимость портфеля", "RUR", "RUB"),
+    ("млн USD", "RUR", None),
+    ("тыс. USD", "USDm", None),
+    ("тыс. RUB", "RUBm", "RUB"),
+    ("млн RUB", "RUR", "RUB"),
+])
+def test_merged_snapshot_and_local_amounts(tmp_path: Path, stream, swap, field, unit, currency):
     settings = Settings(
         _env_file=None, data_dir=tmp_path, embedded_worker=False,
         parse_streaming=stream, graph_stream=stream, json_stream=stream,
@@ -77,6 +84,10 @@ def test_merged_snapshot_and_local_amounts(tmp_path: Path, stream: bool, swap: b
     dest = session_job_dir(tmp_path, job)
     book = shared_book_dir(tmp_path, job)
     sheet, ref, amount, detail, total = _example(swap)
+    cells = {c.addr: c for c in sheet.cells}
+    cells[ref(detail, 6)].value = field
+    for i in (7, 8):
+        cells[ref(amount - 1, i)].value = unit
     build_xlsx(book / "source/source.xlsx", sheets=[sheet])
     Pipeline(settings).run(dest, job_id=job, shared_dir=book, source_filename="book.xlsx")
     context = json.loads((dest / "context/context.json").read_text())
@@ -104,6 +115,14 @@ def test_merged_snapshot_and_local_amounts(tmp_path: Path, stream: bool, swap: b
     for i, label in enumerate(("Облигации", "Займы"), 7):
         a, b, c = ref(amount, i), ref(detail, i), ref(total, i)
         assert {a, b, c} <= facts.keys()
+        assert field in rows[facts[b]["row_key"]]["label_path"]
+        if field != "Стоимость портфеля":
+            assert facts[a]["scale_factor"] == (1000 if unit == "RUR" else 10**6)
+            assert facts[b]["value"] == str(i)
+            assert facts[b]["unit"]["currency"] == currency
+            assert facts[b]["scale_factor"] is None
+            assert facts[b]["normalized_value"] is None
+            continue
         for addr in (a, b):
             item = facts[addr]
             assert item["value"] == str(i)
@@ -112,7 +131,6 @@ def test_merged_snapshot_and_local_amounts(tmp_path: Path, stream: bool, swap: b
             assert item["unit"]["currency"] == "RUB"
             assert item["scale_factor"] == 1000
         assert ref(amount - 1, i) not in facts
-        assert "Стоимость портфеля" in rows[facts[b]["row_key"]]["label_path"]
         assert "scenario" not in facts[b]
         assert links[f"Книга!{b}"]["value_source_cell"] == f"Книга!{a}"
         assert facts[b]["formula"]["precedents"][0]["row_key"] == facts[a]["row_key"]
@@ -160,6 +178,8 @@ def test_single_date_cannot_give_unrelated_cells_a_period(ambiguous):
     ("corner", [1000000, 1000000]),
     ("unit_heading", [1000000, 1000000]),
     ("unit", [1000000, 1000000]),
+    ("local_usd", [1000000, 1000000]),
+    ("local_rub", [1000000, 1000000]),
     ("field", [1000000, 1000]),
     ("label", [1000000, 1000000]),
     ("other_currency", [1, 1]),
@@ -185,6 +205,8 @@ def test_local_measurements_outrank_a_copied_date(override, expected):
         cells.append(_c("Книга", ref(amount - 1, 6), "RUBm"))
     if override == "unit":
         by_addr[ref(amount - 1, 7)]["cached_value"] = "RUBm"
+    if override in ("local_usd", "local_rub"):
+        by_addr[ref(amount - 1, 7)]["cached_value"] = f"млн {override[-3:].upper()}"
     if override == "field":
         by_addr[ref(amount, 6)]["cached_value"] = "Carrying amount (RUBm)"
     if override == "label":
@@ -204,7 +226,8 @@ def test_local_measurements_outrank_a_copied_date(override, expected):
     selected = {o.source.cell: o for o in found.observations}
     pair = [selected[ref(col, 7)] for col in (amount, detail)]
     assert [o.scale_factor for o in pair] == expected
-    assert all(o.unit.currency == ("USD" if override == "other_currency" else "RUB") for o in pair)
+    currency = "USD" if override in ("other_currency", "local_usd") else "RUB"
+    assert all(o.unit.currency == currency for o in pair)
 
 
 @pytest.mark.parametrize("swap", [False, True])
@@ -266,3 +289,65 @@ def test_amount_scale_needs_its_own_evidence(swap, formula, cached, local):
     else:
         assert after.scale_factor == (1_000_000 if local else None)
         assert after.normalized_value == ("15000" if local else None)
+
+
+@pytest.mark.parametrize("stream", [False, True])
+@pytest.mark.parametrize("swap", [False, True])
+def test_unknown_denomination_survives_copy(tmp_path: Path, stream: bool, swap: bool):
+    from tests.context.test_report_header_units import (
+        _JOB,
+        _legacy_observation_validator,
+        _publish_copy_chain,
+        _ruler,
+        _text,
+    )
+
+    spec, ref, amount, _, total = _example(swap)
+    spec.name = "Report"
+    cells = {c.addr: c for c in spec.cells}
+    for i in (7, 8):
+        cells[ref(total - 1, i)].value = "RUB"
+    plain, changed = (8, 7) if swap else (7, 8)
+    subtotal = f"SUM({ref(amount, 7)}:{ref(amount, 8)})"
+    origin = ref(total, changed)
+    cells[origin].formula = f"IF(1=0,{subtotal},{subtotal}*1000)"
+    cells[origin].value = "15000"
+    mirror = SheetSpec("Copy", [
+        *_ruler(8, "B", "DEF"), _text("B9", "Перенос"),
+        CellSpec("D9", "15000", formula=f"Report!{origin}"),
+        CellSpec("E9", "7"), CellSpec("F9", "8"),
+    ])
+    source = build_xlsx(tmp_path / "copy.xlsx", sheets=[spec, mirror])
+    settings, dest = _publish_copy_chain(tmp_path, source, stream, columnar=stream)
+    url = f"/v1/context-jobs/{_JOB}/observations"
+    context = json.loads((dest / "context/context.json").read_text())
+    keys = [r["row_key"] for b in context["blocks"] for r in b["rows"]
+            if r["label"] in ("Section total", "Other debt")]
+    assert len(keys) == 2
+    with TestClient(create_app(settings)) as client:
+        response = client.get(url, params={"row_key": keys})
+        response.raise_for_status()
+        assert not response.json()["truncated"]
+        rows = {r["source"]["cell"]: r for r in response.json()["observations"]}
+        assert rows[ref(total, plain)]["normalized_value"] == "15000"
+        assert rows[ref(total, plain)]["scale_factor"] == 1000
+        stale, _ = _legacy_observation_validator(
+            dest, shared_book_dir(tmp_path, _JOB), settings, row_key=None, q="Перенос",
+            period_id=None, limit=24, precedent_depth=0, representation_version=3,
+        )
+        params = {"q": "Перенос"}
+        fresh = client.get(url, params=params)
+        fresh.raise_for_status()
+        assert not fresh.json()["truncated"]
+        copies = {r["source"]["cell"]: r for r in fresh.json()["observations"]}
+        assert copies["E9"]["normalized_value"] == "7"
+        for item in (rows[origin], copies["D9"]):
+            assert item["value"] == "15000"
+            assert item["unit"] == {"kind": "money", "currency": "RUB", "scale": None}
+            assert item["scale_factor"] is None
+            assert item["normalized_value"] is None
+        for request in (client.get, client.head):
+            headers = {"If-None-Match": stale}
+            assert request(url, params=params, headers=headers).status_code == 200
+            headers = {"If-None-Match": fresh.headers["etag"]}
+            assert request(url, params=params, headers=headers).status_code == 304
