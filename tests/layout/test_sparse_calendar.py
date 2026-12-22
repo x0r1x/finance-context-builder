@@ -290,9 +290,7 @@ def test_value_under_blank_between_descending_headers_stays_local():
     assert [c.col for c in params[0].rows[0].cells if c.role == "value"] == [6]
 
 
-@pytest.mark.parametrize("copy", ["direct", "link", "lookup", "lookup_twin"])
-@pytest.mark.parametrize("error", [True, False])
-def test_conditional_dates_need_a_real_error_in_the_referenced_input(copy, error):
+def _conditional_dates(copy, error):
     source = "План" if copy == "direct" else "Источник"
     cells = [_cell(11, 2, "Шаг расчёта"), _cell(17, 2, "Год"), _cell(20, 2, "Продажи")]
     # The same dates and an unrelated error on another sheet cannot change
@@ -323,6 +321,13 @@ def test_conditional_dates_need_a_real_error_in_the_referenced_input(copy, error
                 )
             cells.append(dict(_cell(8, col, serial, formula), number_format="dd.mm.yyyy"))
     cells.append(_cell(2, 4, "#DIV/0!" if error else "2021", "=1/0" if error else "=2021", source))
+    return cells
+
+
+@pytest.mark.parametrize("copy", ["direct", "link", "lookup", "lookup_twin"])
+@pytest.mark.parametrize("error", [True, False])
+def test_conditional_dates_need_a_real_error_in_the_referenced_input(copy, error):
+    cells = _conditional_dates(copy, error)
     sheet = next(s for s in detect_layout(cells).sheets if s.name == "План")
     rejected = error and copy != "lookup_twin"
     assert [a.header_row for a in sheet.axes] == ([17] if rejected else [8, 17])
@@ -332,3 +337,63 @@ def test_conditional_dates_need_a_real_error_in_the_referenced_input(copy, error
             7,
             9,
         ]
+
+
+@pytest.mark.parametrize("error", [True, False])
+def test_split_parquet_date_evidence(tmp_path, monkeypatch, error):
+    from tests.context.test_report_header_units import _JOB, _publish_copy_chain
+    from tests.helpers.xlsx import CellSpec, SheetSpec, build_xlsx
+
+    from finance_context.layout import stage
+    from finance_context.layout.models import Layout
+    from finance_context.store.paths import shared_book_dir
+
+    sheets = {name: SheetSpec(name) for name in ("Ссылка", "Индекс", "Источник")}
+    for mode, name in (("link", "Ссылка"), ("lookup", "Индекс")):
+        for cell in _conditional_dates(mode, error):
+            sheet = cell["sheet"]
+            if sheet == "Архив" or (sheet == "Источник" and mode == "link"):
+                continue
+            value = cell["cached_value"]
+            formula = (cell["formula_raw"] or "").removeprefix("=") or None
+            kind = "e" if value.startswith("#") else None
+            style = 1 if cell["number_format"] else None
+            if cell["row"] == 17 and cell["col"] != 2:
+                value = str((date.fromisoformat(value) - date(1899, 12, 30)).days)
+                style = 1
+            if cell["col"] == 2:
+                kind = "inlineStr"
+            sheets[name if sheet == "План" else sheet].cells.append(
+                CellSpec(cell["addr"], value, formula=formula, type=kind, style=style)
+            )
+    source = build_xlsx(
+        tmp_path / "calendar.xlsx", sheets=list(sheets.values()),
+        cell_xfs=[0, 164], num_formats={164: "dd.mm.yyyy"},
+    )
+    batches = []
+    write = stage._SheetSpill.write_batch
+
+    def track(spill, batch):
+        if any(c["sheet"] == "Источник" and c["row"] == 8 for c in batch.to_pylist()):
+            batches.append(batch.num_rows)
+        write(spill, batch)
+
+    monkeypatch.setattr(stage._SheetSpill, "write_batch", track)
+    results = []
+    for stream in (False, True):
+        root = tmp_path / str(stream)
+        if stream:
+            monkeypatch.setattr(stage, "_PARQUET_BATCH", 2)
+        batches.clear()
+        _publish_copy_chain(root, source, stream)
+        if stream:
+            assert len(batches) > 1 and max(batches) <= 2
+        else:
+            assert len(batches) == 1
+        path = shared_book_dir(root, _JOB) / "layout/layout.json"
+        layout = Layout.model_validate_json(path.read_bytes())
+        results.append({
+            s.name: [a.header_row for a in s.axes] for s in layout.sheets if s.name != "Источник"
+        })
+    rows = [17] if error else [8, 17]
+    assert results[0] == results[1] == {"Ссылка": rows, "Индекс": rows}

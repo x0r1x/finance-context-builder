@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import json
+import re
 from hashlib import sha256
 from pathlib import Path
 
@@ -46,6 +47,126 @@ def _amount(
         _text(f"{label}{row}", name),
         *[CellSpec(f"{col}{row}", str(i), style=style) for i, col in enumerate(values, 2)],
     ]
+
+
+@pytest.mark.parametrize("stream", [False, True])
+@pytest.mark.parametrize(
+    "case", ["split_year", "split_q", "mixed", "gap", "hidden",
+             "months", "bare", "roman", "missing", "reversed", "shifted", "annual_quarters"]
+)
+def test_compound_calendar_publication(
+    tmp_path: Path, stream: bool, case: str,
+) -> None:
+    """Сверяем справочник графа и наблюдения с координатами исходной книги."""
+    shifted = case == "shifted"
+    top = 10 if shifted else 6
+    row = top + 3
+    cells = [_text(f"B{row}", "Продажи")]
+    merges = []
+    expected = {}
+    if case in {"gap", "hidden"}:
+        cells.extend([CellSpec("E6", "2022"), _text("B7", "Квартал")])
+        for i, col in enumerate("EFHI", 1):
+            cells.extend([_text(f"{col}7", f"Q{i}"), CellSpec(f"{col}9", str(10 * i))])
+            expected[f"{col}9"] = (f"2022Q{i}", str(10 * i))
+    elif case in {"split_year", "split_q", "mixed"}:
+        quarter = "1 кв. 2025"
+        if case == "mixed":
+            cells.extend([_text("H6", "2 кв. 2025"), CellSpec("H7", "100"), CellSpec("H9", "53")])
+            expected["H9"] = ("2025Q2", "53")
+        else:
+            quarter = "Q1" if case == "split_q" else "1 кв."
+            merges.append("E5:G5")
+            cells.append(CellSpec("E5", "2025"))
+        for i, month in enumerate(("Jan", "Feb", "Mar")):
+            col = "EFG"[i]
+            cells.extend([
+                _text(f"{col}6", quarter), _text(f"{col}7", month),
+                CellSpec(f"{col}9", str(50 + i)),
+            ])
+            expected[f"{col}9"] = (f"2025-0{i + 1}", str(50 + i))
+    elif case == "annual_quarters":
+        for i, col in enumerate("EFG"):
+            year = 2026 - i
+            cells.extend([
+                _text(f"{col}{top}", f"3 кв. {year}"),
+                CellSpec(f"{col}{row}", str(50 + i)),
+            ])
+            expected[f"{col}{row}"] = (f"{year}Q3", str(50 + i))
+    elif case == "months":
+        for i, month in enumerate(("Jan", "Feb", "Mar", "Apr", "May", "Jun")):
+            col = "EFGHIJ"[i]
+            cells.extend([
+                _text(f"{col}{top}", f"{1 + i // 3} кв. 2025"),
+                _text(f"{col}{top + 1}", month),
+                CellSpec(f"{col}{row}", str(50 + i)),
+            ])
+            expected[f"{col}{row}"] = (f"2025-{i + 1:02d}", str(50 + i))
+    else:
+        cells.append(_text(f"B{top + 1}", "Квартал"))
+        groups = ("HI", "KL") if shifted else ("EF", "HI")
+        years = {
+            "missing": (2022, None),
+            "reversed": (None, 2022),
+            "shifted": (2023, 2022),
+        }.get(case, (2022, 2023))
+        for group, (cols, year) in enumerate(zip(groups, years, strict=True)):
+            if year and case == "roman":
+                merges.append(f"{cols[0]}{top}:{cols[1]}{top}")
+            for i, col in enumerate(cols):
+                if year and (case != "roman" or i == 0):
+                    cells.append(CellSpec(f"{col}{top}", str(year)))
+                addr = f"{col}{top + 1}"
+                if case == "bare":
+                    cells.append(CellSpec(addr, str(i + 1)))
+                elif case == "roman":
+                    cells.append(_text(addr, ("I кв.", "II кв.")[i]))
+                else:
+                    cells.append(_text(addr, f"Q{i + 1}"))
+                value = str(50 + group * 2 + i)
+                cells.append(CellSpec(f"{col}{row}", value))
+                expected[f"{col}{row}"] = (f"{year}Q{i + 1}" if year else None, value)
+
+    source = build_xlsx(
+        tmp_path / "periods.xlsx", sheets=[
+            SheetSpec("Plan", cells, merges=merges, hidden_cols=[7] if case == "hidden" else [])
+        ]
+    )
+    settings = Settings(
+        _env_file=None, data_dir=tmp_path, embedded_worker=False, minio_endpoint="",
+        minio_bucket="", minio_access_key="", minio_secret_key=None,
+        redis_url=f"unix://{tmp_path}/unused.sock", parse_streaming=stream,
+        json_stream=stream, graph_stream=stream, layout_columnar_facts=stream,
+    )
+    dest = session_job_dir(tmp_path, _JOB)
+    shared = shared_book_dir(tmp_path, _JOB)
+    book = shared / "source/source.xlsx"
+    book.parent.mkdir(parents=True)
+    book.write_bytes(source.read_bytes())
+    Pipeline(settings).run(dest, job_id=_JOB, source_filename=source.name, shared_dir=shared)
+    index = pq.read_table(dest / "graph/index.parquet").to_pylist()
+    nodes = [x for x in index if x["sheet"] == "Plan" and x["addr"] in expected]
+    assert sorted(x["addr"] for x in nodes) == sorted(expected)
+    periods = {x["addr"]: x["period_id"] for x in nodes}
+    with TestClient(create_app(settings)) as client:
+        response = client.get(
+            f"/v1/context-jobs/{_JOB}/observations", params={"q": "Продажи", "limit": 48}
+        )
+        response.raise_for_status()
+        doc = response.json()
+        assert not doc["truncated"]
+        items = doc["observations"]
+        assert sorted(x["source"]["cell"] for x in items) == sorted(expected)
+        for item in items:
+            addr = item["source"]["cell"]
+            period, value = expected[addr]
+            assert item["source"]["sheet"] == "Plan" and item["value"] == value
+            if period is None:
+                # Только номер квартала не подтверждает год в соседнем блоке.
+                assert not re.search(r"\d{4}", item["period_id"])
+                assert not re.search(r"\d{4}", periods[addr] or "")
+            else:
+                assert item["period_id"] == periods[addr] == period
 
 
 def _workbook(path: Path, copy_formulas: tuple[str | None, ...] = ("D8", "E8", "F8")) -> Path:

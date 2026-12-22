@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import logging
 import re
 import unicodedata
 from dataclasses import dataclass, replace
@@ -965,6 +966,12 @@ def infer_grain(keys: list[str]) -> str | None:
                     # Semiannual month ends become halves; sparse "2025Q1, 2025Q3" stay quarters.
                     return "half_year"
                 if 11 <= med <= 13:
+                    if quarters:
+                        # Годовой шаг между одноимёнными кварталами не меняет тип периода.
+                        logging.getLogger("finance_context.pipeline").info(
+                            "grain_keep reason=explicit_quarters step_months=%s", med
+                        )
+                        return "quarter"
                     return "year"
             return None
     if all(_QUARTER_KEY.fullmatch(key) for key in calendar):

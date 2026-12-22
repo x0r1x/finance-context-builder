@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import logging
 import re
 from calendar import monthrange
 from collections import defaultdict
@@ -18,7 +19,13 @@ from finance_context.layout.cells import (
 )
 from finance_context.layout.format_words import is_total_word
 from finance_context.layout.markers import DerivedScan, _fill_banner, apply_axis_markers
-from finance_context.layout.models import AxisHeader, AxisPeriod, TimeAxis, is_series_column
+from finance_context.layout.models import (
+    AxisHeader,
+    AxisPeriod,
+    PeriodHit,
+    TimeAxis,
+    is_series_column,
+)
 from finance_context.layout.periods import (
     _HALF_KEY,
     LAYER_BOUNDS,
@@ -28,6 +35,7 @@ from finance_context.layout.periods import (
     LAYER_QUARTER,
     LAYER_YEAR,
     HeaderAtom,
+    _month_number,
     apply_grain,
     classify_atom,
     classify_header,
@@ -943,6 +951,42 @@ def _next_band_row(bands: list[list[int]], header_row: int) -> int | None:
     return min(later) if later else None
 
 
+_LOGGER = logging.getLogger("finance_context.pipeline")
+
+
+def _quarter_months(
+    upper: list[dict], lower: list[dict], date1904: bool, banner: list[dict] | None = None,
+) -> dict[int, int]:
+    """Месяцы уточняют повторённый квартал только в его собственных колонках."""
+    months: dict[int, int] = {}
+    years: dict[int, str | None] = {}
+    year_by_col = _year_banner_by_column(banner, date1904) if banner else {}
+    for cell in lower:
+        text = _text(cell, date1904)
+        if not text:
+            continue
+        col = int(cell["col"])
+        month = _month_number(text.strip())
+        if not month:
+            if _is_number(text) and _cell_covering(upper, col):
+                _LOGGER.info("header_skip reason=numeric_under_quarter col=%s", col)
+            continue
+        above = _cell_covering(upper, col)
+        atom = classify_atom(_text(above, date1904)) if above else None
+        if atom and atom.quarter == (month - 1) // 3 + 1:
+            months[col] = month
+            years[col] = atom.year or year_by_col.get(col)
+    return {
+        col: month for col, month in months.items()
+        if any(
+            months.get(col + offset) == month + offset
+            and years.get(col + offset) == years[col]
+            and (month - 1) // 3 == (month + offset - 1) // 3
+            for offset in (-1, 1)
+        )
+    }
+
+
 def _header_bands(by_row: dict[int, list[dict]], date1904: bool) -> list[list[int]]:
     rows = sorted(by_row)
     bands: list[list[int]] = []
@@ -1001,6 +1045,13 @@ def _header_bands(by_row: dict[int, list[dict]], date1904: bool) -> list[list[in
             if _is_empty_row(cells, date1904) or _is_counter_row(cells, date1904):
                 j += 1
                 continue
+            if LAYER_QUARTER in layers and _quarter_months(
+                by_row[band[-1]], cells, date1904, by_row[band[-2]] if len(band) > 1 else None,
+            ):
+                _LOGGER.info("header_join reason=months_under_quarter row=%s", nxt)
+                band.append(nxt)
+                j += 1
+                break
             if _is_data_row(cells, date1904):
                 break
             # A year ruler and a row of bare quarters are two axes, whichever
@@ -1341,7 +1392,8 @@ def _cell_iso_date(cell: dict | None, date1904: bool) -> str | None:
 
 
 def _period_columns(row_cells: list[dict], date1904: bool) -> set[int]:
-    cols: set[int] = set()
+    # При проверке флагов и чисел под шапкой учитываем всю ширину объединения.
+    cols = set(_year_banner_by_column(row_cells, date1904))
     for cell in row_cells:
         atom = classify_atom(_text(cell, date1904))
         if atom is None or atom.kind in {"marker", "noise"}:
@@ -1475,6 +1527,16 @@ def _axes_from_band(
     composed: list[AxisHeader] = []
     year_hint: str | None = None
     drop_dates = _partial_date_layer(band_rows, by_row, date1904)
+    partial_quarters = allow_q and any(
+        _is_year_banner_row(by_row[row_n], date1904) for row_n in band_rows
+    )
+    named_months = (
+        _quarter_months(
+            by_row[band_rows[-2]], by_row[header_row], date1904,
+            by_row[band_rows[-3]] if len(band_rows) > 2 else None,
+        )
+        if len(band_rows) >= 2 else {}
+    )
     captions = _side_year_caption(band_rows, by_row, date1904)
     for col in cols:
         if col in captions:
@@ -1514,6 +1576,11 @@ def _axes_from_band(
                 if not (atom.day and atom.month and atom.year)
             ]
         atoms = _keep_explicit_quarter(atoms)
+        if composed and col > composed[-1].col + 1 and year_hint:
+            quarter = next((a.quarter for a in atoms if a.quarter), None)
+            if not quarter or composed[-1].period_key != f"{year_hint}Q{quarter - 1}":
+                _LOGGER.info("header_year_clear reason=column_gap col=%s", col)
+                year_hint = None
         # A bare quarter, half, or month borrows a year from the same column,
         # up to three rows up or down. A later column keeps that year until
         # its own column has one. The run is kept only when the step is steady.
@@ -1526,6 +1593,15 @@ def _axes_from_band(
             elif year_hint:
                 borrowed = True
         hit = compose_period(atoms, year_hint=year_hint)
+        if hit and col in named_months and hit.period_key[:4].isdigit():
+            hit = hit.model_copy(update={
+                "period_key": f"{hit.period_key[:4]}-{named_months[col]:02d}"
+            })
+        if hit is None and partial_quarters and not year_hint and not any(a.year for a in atoms):
+            quarter = next((a.quarter for a in atoms if a.quarter), None)
+            if quarter:
+                _LOGGER.info("header_relative reason=no_local_year col=%s", col)
+                hit = PeriodHit(kind="period", period_key=f"Q{quarter}")
         if hit is None:
             continue
         if hit.period_key[:4].isdigit():
@@ -1538,6 +1614,9 @@ def _axes_from_band(
             prefer_end=prefer_end,
             start_row=start_row,
         )
+        if col in named_months:
+            month_cell = _cell_at(by_row[header_row], col)
+            text = f"{text} {_text(month_cell, date1904)}".strip()
         kind, variant, explicit_role = _column_mark(atoms, hit)
         composed.append(
             AxisHeader(

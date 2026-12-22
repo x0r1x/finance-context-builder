@@ -1108,3 +1108,26 @@ def test_wide_merged_year_layer_checks_coverage_about_linearly() -> None:
     small, middle, large = (measured(width) for width in (80, 160, 320))
     assert middle < small * 3, (small, middle, large)
     assert large < middle * 3, (small, middle, large)
+
+
+@pytest.mark.parametrize("first", ["На начало периода", "Год ввода", "Код ОКОФ"])
+def test_first_fact_and_error_label_do_not_change_next_fact(first: str):
+    cells = [_c("Plan", "B5", "Год"), _c("Plan", "B6", first),
+             _c("Plan", "B7", "Шаблон"), _c("Plan", "B8", "#N/A", formula="NA()"),
+             _c("Plan", "B9", "Поступления")]
+    for i, col in enumerate("DEFG"):
+        cells.extend([
+            _c("Plan", f"{col}5", str(2022 + i)),
+            _c("Plan", f"{col}6", "31.03.2020" if i == 1 else str(50 + i)),
+            _c("Plan", f"{col}9", str(80 + i)),
+        ])
+    layout = detect_layout(cells)
+    doc = build_context(
+        job_id="first", workbook_meta={"sheets": [{"name": "Plan"}]}, cells=cells, layout=layout,
+    )
+    opening, = [r for b in doc.blocks for r in b.rows if r.row == 6]
+    assert (opening.label, opening.kind) == (first, "fact")
+    assert opening.values == ["50", "31.03.2020", "52", "53"]
+    sales, = [r for b in doc.blocks for r in b.rows if r.row == 9]
+    assert sales.label == "Поступления" and sales.values == ["80", "81", "82", "83"]
+    assert "#N/A" not in sales.label_path and sales.parent_label != "#N/A"
