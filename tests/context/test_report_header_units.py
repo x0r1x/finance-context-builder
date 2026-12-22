@@ -1443,13 +1443,14 @@ def reordered_copy_chain_book(tmp_path_factory: pytest.TempPathFactory) -> Path:
 
 
 def _publish_copy_chain(
-    tmp_path: Path, source: Path, stream: bool, *, columnar: bool = True,
+    tmp_path: Path, source: Path, stream: bool, *, columnar: bool | None = None,
 ) -> tuple[Settings, Path]:
     settings = Settings(
         data_dir=tmp_path, embedded_worker=False, _env_file=None,
+        minio_endpoint="", minio_bucket="", minio_access_key="", minio_secret_key=None,
+        layout_columnar_facts=stream if columnar is None else columnar,
         parse_streaming=stream, graph_stream=stream, json_stream=stream,
-        layout_columnar_facts=columnar, minio_endpoint="", minio_bucket="",
-        minio_access_key="", minio_secret_key=None,
+        redis_url=f"unix://{tmp_path}/unused.sock",
     )
     dest = session_job_dir(tmp_path, _JOB)
     shared = shared_book_dir(tmp_path, _JOB)
@@ -1458,6 +1459,45 @@ def _publish_copy_chain(
     book.write_bytes(source.read_bytes())
     Pipeline(settings).run(dest, job_id=_JOB, source_filename=source.name, shared_dir=shared)
     return settings, dest
+
+
+@pytest.mark.parametrize("stream", [False, True])
+def test_unit_like_row_names_keep_period_values(tmp_path: Path, stream: bool) -> None:
+    labels = ["USD (ЦБ)", "млн USD (факт)", "% (план)", "EUR/USD, прогноз", "USD/RUB (ЦБ)"]
+    cells = [
+        *_ruler(8, "B", "DEF"),
+        _text("C8", "Ед. изм."),
+        *_amount(9, "B", "DEF", "Доход"),
+        _text("B10", "тыс. руб."),
+        _text("B11", "USD (справочно)"),
+    ]
+    for row, label in enumerate(labels, 12):
+        cells.append(_text(f"B{row}", label))
+        cells.extend(CellSpec(f"{col}{row}", str(n)) for n, col in enumerate("DEF", row))
+    cells.extend(_amount(17, "B", "DEF", "Расход"))
+    cells.append(_text("C17", "млн USD (факт)"))
+    source = build_xlsx(tmp_path / "labels.xlsx", sheets=[SheetSpec("Plan", cells)])
+    _, dest = _publish_copy_chain(tmp_path, source, stream, columnar=stream)
+    doc = json.loads((dest / "context/context.json").read_text(encoding="utf-8"))
+    facts = [r for b in doc["blocks"] for r in b["rows"] if r["kind"] == "fact"]
+    assert [r["label"] for r in facts] == ["Доход", *labels, "Расход"]
+    for row, fact in enumerate(facts[1:-1], 12):
+        assert fact["values"] == [str(row), str(row + 1), str(row + 2)]
+
+
+@pytest.mark.parametrize("currencies", [("USD", "RUB"), ("RUB", "USD"), ("USD", "USD")])
+def test_partial_units_require_consensus(currencies):
+    from finance_context.models.observation import Observation, ObservationUnit
+
+    chain = ["First!D9", "Last!D9"]
+    views = {
+        cell: [(Observation.model_construct(
+            label="Сумма", value="12", unit=ObservationUnit(kind="money", currency=currency),
+        ), None)]
+        for cell, currency in zip(chain, currencies, strict=True)
+    }
+    expected = chain[0] if currencies[0] == currencies[1] else None
+    assert observations._money_context_origin(chain, views, {}) == expected
 
 
 def test_proven_sources_rejects_a_self_copy() -> None:
@@ -1796,6 +1836,244 @@ def test_self_copy_does_not_lend_its_scale(tmp_path: Path, stream: bool) -> None
 
 
 @pytest.mark.parametrize("stream", [False, True])
+@pytest.mark.parametrize("shift", [False, True])
+def test_local_currency_captions_override_report(tmp_path: Path, stream: bool, shift: bool) -> None:
+    cases = [
+        ("Выручка", "млн USD", "USD", 10**6),
+        ("Выручка экспорт", "USD mn", "USD", 10**6),
+        ("Выручка (млн USD)", None, "USD", 10**6),
+        ("Выручка розницы", "млн долл. США", "USD", 10**6),
+        ("Выручка опта", "млрд EUR", "EUR", 10**9),
+        ("Выручка местная", "тыс. RUB", "RUB", 1000),
+        ("Выручка общая", None, "RUB", 1000),
+        ("Выручка (млн руб.)", "USD", "USD", 1),
+    ]
+    name, unit, cols, first = ("D", "E", "FGH", 12) if shift else ("B", "C", "DEF", 9)
+    if shift:
+        cases.reverse()
+    cells = [_text(f"{cols[1]}{first - 6}", "тыс. руб."), _text(f"{name}{first - 1}", "Год")]
+    cells.extend(_ruler(first - 1, name, cols)[1:])
+    for line, (label, caption, _, _) in enumerate(cases, first):
+        cells.append(_text(f"{name}{line}", label))
+        if caption:
+            cells.append(_text(f"{unit}{line}", caption))
+        cells.extend(CellSpec(f"{col}{line}", "12") for col in cols)
+    source = build_xlsx(tmp_path / "money.xlsx", sheets=[SheetSpec("Plan", cells)])
+    settings, dest = _publish_copy_chain(tmp_path, source, stream, columnar=stream)
+    ctx = json.loads((dest / "context/context.json").read_text(encoding="utf-8"))
+    rows = {r["row"]: r for b in ctx["blocks"] for r in b["rows"]}
+    with TestClient(create_app(settings)) as client:
+        response = client.get(
+            f"/v1/context-jobs/{_JOB}/observations", params={"q": "Выручка", "limit": 48}
+        )
+        response.raise_for_status()
+        doc = response.json()
+        assert not doc["truncated"]
+        assert len(doc["observations"]) == len(cases) * 3
+        items = {x["source"]["cell"]: x for x in doc["observations"]}
+        for line, (label, caption, currency, factor) in enumerate(cases, first):
+            assert rows[line]["label"] == label
+            if caption:
+                assert (f"{unit}{line}", "unit", caption) in [
+                    (c["addr"], c["role"], c["cached_value"]) for c in rows[line]["cells"]
+                ]
+            for col in cols:
+                item = items[f"{col}{line}"]
+                assert item["value"] == "12"
+                assert item["unit"]["currency"] == currency
+                assert item["scale_factor"] == factor
+                assert item["normalized_value"] == str(12 * factor)
+
+
+@pytest.mark.parametrize("stream", [False, True])
+@pytest.mark.parametrize("other", ["EUR bn", "USD bn", "млн USD"])
+@pytest.mark.parametrize("reverse", [False, True])
+def test_conflicting_unit_columns_have_no_winner(
+    tmp_path: Path, stream: bool, other: str, reverse: bool,
+):
+    units = ("USD mn", other)
+    if reverse:
+        units = units[::-1]
+    source = build_xlsx(tmp_path / "mixed.xlsx", sheets=[SheetSpec("Report", [
+        _text("F3", "тыс. руб."), *_ruler(8, "A", "EFG"), _text("A9", "Продажи"),
+        _text("B8", "Ед. изм."), _text("C8", "Ед. изм."),
+        _text("B9", units[0]), _text("C9", units[1]),
+        *[CellSpec(f"{col}9", "12") for col in "EFG"],
+    ])])
+    _, dest = _publish_copy_chain(tmp_path, source, stream, columnar=stream)
+    doc = json.loads((dest / "context" / "context.json").read_text(encoding="utf-8"))
+    row, = [r for b in doc["blocks"] for r in b["rows"] if r["label"] == "Продажи"]
+    assert {c["addr"] for c in row["cells"] if c["role"] == "unit"} == {"B9", "C9"}
+    assert row["hints"]["currency"] == (None if other == "EUR bn" else "USD")
+    assert row["scale_factor"] == (10**6 if other == "млн USD" else None)
+    assert row["values"] == ["12"] * 3
+    assert row["normalized_values"] == ["12000000" if other == "млн USD" else None] * 3
+
+
+@pytest.mark.parametrize("stream", [False, True])
+def test_active_dimensions_veto_money_banner(tmp_path: Path, stream: bool):
+    cases = [
+        ("Срок", '0" дней"', "30", None),
+        ("Отсрочка", '0" days";0" RUB"', "12", None),
+        ("Поставка", '0" RUB";0" шт."', "-5", None),
+        ("Остаток", '0" RUB";0" RUB";0" units"', "0", None),
+        ("Партия", '[>=10]0" units";0" RUB"', "12", None),
+        ("Выручка за 30 дней", '0" RUB";0" days"', "30", "money"),
+        ("Ставка", "0%", "0.5", "rate"),
+        ("Поступления", r"0\%", "30", "money"),
+        ("Курс USD/RUB", "General", "90", "ratio"),
+        ("Стоимость", '0" руб./т"', "50", "price"),
+    ]
+    cells = [_text("E3", "тыс. руб."), *_ruler(8, "B", "DEF")]
+    formats = {}
+    for i, (label, fmt, value, _) in enumerate(cases, 1):
+        formats[163 + i] = fmt
+        cells.append(_text(f"B{10 + i}", label))
+        cells.extend(CellSpec(f"{col}{10 + i}", value, style=i) for col in "DEF")
+    source = build_xlsx(
+        tmp_path / "formats.xlsx", sheets=[SheetSpec("Plan", cells)],
+        num_formats=formats, cell_xfs=[0, *formats],
+    )
+    _, dest = _publish_copy_chain(tmp_path, source, stream, columnar=stream)
+    doc = json.loads((dest / "context" / "context.json").read_text(encoding="utf-8"))
+    rows = {r["label"]: r for b in doc["blocks"] for r in b["rows"]}
+    for label, _, value, kind in cases:
+        row = rows[label]
+        assert row["unit"] == kind
+        if kind == "money":
+            assert row["scale_factor"] == 1000
+        else:
+            assert row["normalized_values"][0] == value
+            assert row["scale_factor"] is None
+            if kind != "price":
+                assert row["hints"]["currency"] is None
+
+
+@pytest.mark.parametrize("stream", [False, True])
+@pytest.mark.parametrize("reverse", [False, True])
+@pytest.mark.parametrize("case", [
+    "exact", "fold", "cycle", "self", "mismatch", "space", "if", "else", "usd", "own",
+    "missing", "error", "unknown", "leading",
+])
+def test_sheet_spelling_in_proven_copy_chain(
+    tmp_path: Path, case: str, stream: bool, reverse: bool,
+):
+    name = {"space": "Data Set ", "leading": " Data Set"}.get(case, "Data Set")
+    spelling = name if case == "exact" else name.swapcase()
+    anchor = "'mID'!D9" if case == "cycle" else None
+    if case == "self":
+        anchor = "'data set'!D9"
+    middle = f"'{spelling}'!D9"
+    if case in {"if", "else", "unknown"}:
+        middle = f'IF(taIL!B2=tail!B3,{middle},tail!D9)'
+    origin = "13" if case == "cycle" else "2"
+    value = "7" if case == "mismatch" else origin
+    cache = {"missing": None, "error": "#N/A"}.get(case, value)
+    test = CellSpec("B2", "2") if case == "unknown" else _text("B2", "Да")
+    sheets = [
+        SheetSpec(name, [
+            *_ruler(8, "B", "DEF"), _text("B9", "Долг (тыс. руб.)"),
+            CellSpec("D9", origin, formula=anchor),
+            CellSpec("E9", "3"), CellSpec("F9", "4"),
+        ]),
+        SheetSpec("Mid", [
+            *_ruler(8, "B", "DEF"), _text("B9", "Обязательства"),
+            CellSpec("D9", cache, formula=middle, style=1 if case == "usd" else None,
+                     type="e" if case == "error" else None),
+            CellSpec("E9", "3"), CellSpec("F9", "4"),
+        ]),
+        SheetSpec("Tail", [
+            test, _text("B3", "Нет" if case == "else" else "Да"),
+            *_ruler(8, "B", "DEF"), _text("B9", "Копия долга"),
+            CellSpec("D9", value, formula="Mid!D9" if case == "exact" else "mid!D9",
+                     style=1 if case == "own" else None),
+            CellSpec("E9", "3"), CellSpec("F9", "4"),
+        ]),
+    ]
+    if case in {"space", "leading"}:
+        sheets.append(SheetSpec("Data Set", [CellSpec("D9", "9")]))
+    source = build_xlsx(
+        tmp_path / "chain.xlsx", sheets=sheets[::-1] if reverse else sheets,
+        cell_xfs=[0, 164], num_formats={164: '0.00 "USD"'},
+    )
+    settings, dest = _publish_copy_chain(tmp_path, source, stream)
+    context = json.loads((dest / "context/context.json").read_text(encoding="utf-8"))
+    units = {
+        row["sheet"]: (row["hints"].get("currency"), row["scale_factor"])
+        for block in context["blocks"] for row in block["rows"] if row["row"] == 9
+    }
+    assert units[name] == ("RUB", 1000)
+    assert units["Mid"] == ("USD" if case == "usd" else None, None)
+    assert units["Tail"] == ("USD" if case == "own" else None, None)
+    graph = json.loads((dest / "graph" / "graph.json").read_text(encoding="utf-8"))
+    links = {item["cell"]: item for item in graph["links"]}
+    assert links["Mid!D9"]["formula"] == middle
+    assert f"{name}!D9" in links["Mid!D9"]["refs"]
+    assert links["Tail!D9"]["refs"] == ["Mid!D9"]
+    assert links["Tail!D9"].get("value_source_cell") == (None if case == "error" else "Mid!D9")
+    expected = {
+        "mismatch": None, "else": "Tail!D9", "error": None, "unknown": None,
+    }.get(case, f"{name}!D9")
+    assert links["Mid!D9"].get("value_source_cell") == expected
+    if case == "self":
+        assert links[f"{name}!D9"].get("value_source_cell") is None
+    with TestClient(create_app(settings)) as client:
+        trace = client.get(f"/v1/context-jobs/{_JOB}/graph/trace", params={"from": "Tail!D9"})
+        trace.raise_for_status()
+        edges = {(edge["source"], edge["target"]) for edge in trace.json()["edges"]}
+        assert {("Tail!D9", "Mid!D9"), ("Mid!D9", f"{name}!D9")} <= edges
+        if case in {"space", "leading", "exact"}:
+            route = f"/v1/context-jobs/{_JOB}/graph/trace"
+            for addr, target in (("Mid!D9", f"{name}!D9"), (f"{name}!D9", "Mid!D9")):
+                direction = "precedents" if addr == "Mid!D9" else "dependents"
+                params = {"from": addr + "  ", "direction": direction}
+                result = client.get(route, params=params)
+                result.raise_for_status()
+                assert target in {node["node_id"] for node in result.json()["nodes"]}
+                markdown = client.get(route + ".md", params=params)
+                markdown.raise_for_status()
+                assert target in markdown.text
+        if case in {"space", "leading"}:
+            back = client.get(
+                f"/v1/context-jobs/{_JOB}/graph/trace",
+                params={"from": f"{name}!D9", "direction": "dependents"},
+            )
+            back.raise_for_status()
+            assert {node["node_id"] for node in back.json()["nodes"]} == {
+                f"{name}!D9", "Mid!D9", "Tail!D9",
+            }
+        route = f"/v1/context-jobs/{_JOB}/observations"
+        params = {"q": "Копия долга", "precedent_depth": 3, "limit": 24}
+        headers = {}
+        if case == "leading":
+            stale, _ = _legacy_observation_validator(
+                dest, shared_book_dir(tmp_path, _JOB), settings, row_key=None, period_id=None,
+                representation_version=3, **params,
+            )
+            headers = {"If-None-Match": stale}
+        response = client.get(route, params=params, headers=headers)
+        assert response.status_code == 200, response.text
+        assert not response.json()["truncated"]
+        if case == "leading":
+            headers = {"If-None-Match": response.headers["etag"]}
+            for request in (client.get, client.head):
+                assert request(route, params=params, headers=headers).status_code == 304
+        item, = [x for x in response.json()["observations"] if x["source"]["cell"] == "D9"]
+        assert item["value"] == value
+        assert item["period_id"] == "2023"
+        assert item["formula"]["text"] == ("Mid!D9" if case == "exact" else "mid!D9")
+        if case == "own":
+            assert item["unit"]["currency"] == "USD"
+            assert item["scale_factor"] is None and item["normalized_value"] == value
+        elif case in {"cycle", "self", "mismatch", "else", "usd", "missing", "error", "unknown"}:
+            assert item["normalized_value"] == value
+            assert item["unit"]["currency"] is None and item["scale_factor"] is None
+        else:
+            assert item["normalized_value"] == "2000"
+            assert item["unit"]["currency"] == "RUB" and item["scale_factor"] == 1000
+
+
+@pytest.mark.parametrize("stream", [False, True])
 @pytest.mark.parametrize("date1904", [False, True])
 def test_boolean_caches_never_become_amounts(tmp_path: Path, stream: bool, date1904: bool):
     from xml.etree import ElementTree
@@ -1944,3 +2222,71 @@ def test_boolean_caches_never_become_amounts(tmp_path: Path, stream: bool, date1
         assert typed["G10"] == ("e", "#N/A")
         assert typed["D16"] == ("str", "1") and typed["E16"] == ("str", "0")
         assert typed["F16"] == ("str", "") and typed["G16"] == (None, None)
+
+
+@pytest.mark.parametrize("stream", [False, True])
+def test_pair_publication(tmp_path: Path, stream: bool):
+    from tests.context.test_hints import PAIR_CASES
+
+    cells = [_text("E3", "тыс. руб."), *_ruler(8, "B", "DEF"), _text("C8", "Ед. изм.")]
+    expected = {}
+
+    def add(label, kind, currency=None, factor=None, *, unit=None, style=None):
+        row = 9 + len(expected)
+        cells.append(_text(f"B{row}", label))
+        if unit:
+            cells.append(_text(f"C{row}", unit))
+        for col in "DEF":
+            formula = f"{col}9" if row > 9 else None
+            cells.append(CellSpec(f"{col}{row}", "90", formula=formula, style=style))
+        expected[label] = kind, currency, factor
+
+    add("Источник", "money", "RUB", 1000)
+    for label, kind in PAIR_CASES:
+        add(label, kind)
+    add("Соседняя сумма", "money", "RUB", 1000)
+    add("Переоценка USD/RUB, тыс. руб.", "money", "RUB", 1000)
+    add("Позиция CAD/JPY", "money", "USD", 10**6, unit="млн USD")
+    add("Позиция AUD/NZD", "money", "RUB", style=1)
+    middle = 8 + len(expected)
+    copy = SheetSpec("Copy", [
+        *_ruler(8, "B", "DEF"), _text("B9", "Перенос"),
+        *[CellSpec(f"{col}9", "90", formula=f"Plan!{col}{middle}") for col in "DEF"],
+    ])
+    rate = SheetSpec("Rates", [
+        *_ruler(8, "A", "EFG"), _text("A9", "Курс EUR/CHF"),
+        _text("B8", "Ед. изм."), _text("C8", "Ед. изм."),
+        _text("B9", "EUR"), _text("C9", "CHF"),
+        *[CellSpec(f"{col}9", "90") for col in "EFG"],
+    ])
+    expected["Курс EUR/CHF"] = "ratio", None, None
+    source = build_xlsx(
+        tmp_path / "pairs.xlsx", sheets=[SheetSpec("Plan", cells), copy, rate],
+        num_formats={164: '0" RUB"'}, cell_xfs=[0, 164],
+    )
+    settings, dest = _publish_copy_chain(tmp_path, source, stream, columnar=stream)
+    doc = json.loads((dest / "context/context.json").read_text(encoding="utf-8"))
+    rows = {r["label"]: r for b in doc["blocks"] for r in b["rows"]}
+    assert expected.keys() <= rows.keys()
+    with TestClient(create_app(settings)) as client:
+        for label, (kind, currency, factor) in expected.items():
+            row = rows[label]
+            normalized = None if kind is None else str(90 * (factor or 1))
+            assert row["normalized_values"] == [normalized] * 3, label
+            response = client.get(
+                f"/v1/context-jobs/{_JOB}/observations", params={"row_key": row["row_key"]},
+            )
+            response.raise_for_status()
+            items = response.json()["observations"]
+            assert len(items) == 3
+            for item in items:
+                assert item["value"] == "90"
+                assert item["normalized_value"] == normalized, label
+                assert item["scale_factor"] == factor, label
+                assert item["unit"]["kind"] == kind, label
+                assert item["unit"]["currency"] == currency, label
+        response = client.get(f"/v1/context-jobs/{_JOB}/observations", params={"q": "Перенос"})
+        response.raise_for_status()
+        copies = response.json()["observations"]
+        assert len(copies) == 3
+        assert all(item["scale_factor"] is None for item in copies)

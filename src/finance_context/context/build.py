@@ -13,7 +13,7 @@ from finance_context.context.assemble import (
     _resolved_hints,
     _row_for_layout,
 )
-from finance_context.context.measure import parse_measure
+from finance_context.context.measure import bare_currency_matches, has_currency_pair, parse_measure
 from finance_context.context.series import (
     excludes_measure,
     format_number,
@@ -82,6 +82,7 @@ from finance_context.vocab import ValueStatus
 
 # context.json written by build_context. The returned document does not keep rows.
 _CONTEXT_DIRS: dict[int, Path] = {}
+_LOGGER = logging.getLogger("finance_context.pipeline")
 
 
 def build_context(
@@ -447,15 +448,15 @@ def _stream_one_block(
                 if parent and parent not in label_path:
                     label_path = [*label_path, parent]
                 role_cells = _role_cells(sheet.name, layout_row, block_cells, date1904)
-                own_unit = next(
-                    (
-                        item.cached_value
-                        for item in role_cells
-                        if item.role == "unit" and item.cached_value
-                    ),
-                    None,
-                )
-                if is_block_unit_caption(layout_row.label):
+                units = {
+                    item.cached_value for item in role_cells
+                    if item.role == "unit" and item.cached_value
+                }
+                if layout_row.unresolved_scale:
+                    units.update(c.header for c in role_cells if c.role == "unit" and c.header)
+                own_unit = min(units, default=None)
+                pair = has_currency_pair(layout_row.label)
+                if not pair and is_block_unit_caption(layout_row.label):
                     running_unit = layout_row.label.strip()
                     body_unit = True
                 elif body_unit and layout_row.kind == "abstract":
@@ -484,24 +485,20 @@ def _stream_one_block(
                     headers=hint_headers,
                     by_addr=block_cells,
                 )
-                unit_from_cell = next(
-                    (
-                        item.cached_value
-                        for item in role_cells
-                        if item.role == "unit"
-                    ),
-                    None,
-                )
-                # A local currency code beneath a confirmed same-currency scale
-                # is part of that declaration. Keep the active-format safeguards.
-                if report_unit and any(
-                    item.role == "unit" and item.header == report_unit for item in role_cells
+                # Код валюты под локальным масштабом той же валюты дополняет шапку.
+                if not pair and len(units) == 1 and report_unit and any(
+                    item.role == "unit" and item.header == report_unit
+                    and bare_currency_matches(
+                        item.cached_value, parse_measure(report_unit).currency,
+                    )
+                    for item in role_cells
                 ):
-                    unit_text = unit_from_cell = None
+                    _LOGGER.info("row_units reason=confirmed_header")
+                    unit_text = own_unit = None
                 hints = _resolved_hints(
                     layout_row,
                     None if header_banner else unit_text,
-                    unit_from_cell=unit_from_cell,
+                    unit_from_cell=own_unit,
                     number_formats=formats,
                     report_unit=(
                         block_unit if header_banner
@@ -509,12 +506,19 @@ def _stream_one_block(
                         else None
                     ),
                 )
+                conflict = False
+                if len(units) > 1 and not (pair and hints.unit == "ratio"):
+                    hints, conflict = _common_unit_hints(units, hints)
                 if unmeasured:
                     logging.getLogger("finance_context.pipeline").info(
                         "row_unit_skip reason=non_numeric_cache row=%s", layout_row.row
                     )
                     hints = RowHints()
+                if pair and hints.unit is None:
+                    _LOGGER.info("row_units_skip reason=ambiguous_currency_pair")
+                    conflict = True
                 if layout_row.unresolved_scale and hints.unit == "money":
+                    _LOGGER.info("row_scale_skip reason=unresolved_denomination")
                     hints.scale = None
                 allow_plain_text = not (hints.unit or hints.currency or hints.scale)
                 series_unit = hints.unit
@@ -541,6 +545,7 @@ def _stream_one_block(
                         by_addr=block_cells,
                         date1904=date1904,
                         factor=scale_factor_for(hints.scale),
+                        conflicting_units=conflict,
                     )
                     series.append(
                         RowSeries(
@@ -743,6 +748,7 @@ def _series_numbers(
     by_addr: dict[tuple[str, int, int], dict],
     date1904: bool,
     factor: int | None,
+    conflicting_units: bool = False,
 ) -> tuple[list[str | None], list[ValueStatus], list[str | None]]:
     keep_cols = {header.col for header in value_headers}
     values: list[str | None] = []
@@ -775,7 +781,8 @@ def _series_numbers(
         structural = layout_row.kind not in _SERIES_KINDS and text is None
         statuses.append(value_status(text, applicable=not structural))
     # No denomination was proved. Do not publish the raw cache as a base amount.
-    if layout_row.unresolved_scale and factor is None:
+    if conflicting_units or (layout_row.unresolved_scale and factor is None):
+        _LOGGER.info("series_normalization_skip reason=uncertain_measure")
         return values, statuses, [None] * len(values)
     normalized = normalize_series(values, factor)
     if unmeasured:
@@ -945,6 +952,24 @@ def _role_cells(
             )
         )
     return out
+
+
+def _common_unit_hints(units: set[str], hints: RowHints) -> tuple[RowHints, bool]:
+    """Равноправные подписи могут подтвердить валюту без общего масштаба."""
+    measures = {parse_measure(text) for text in units}
+    if len(measures) == 1:
+        _LOGGER.info("row_units reason=equivalent")
+        return hints, False
+    _LOGGER.info("row_units reason=conflicting_units")
+    kinds = {(m.unit, m.per) for m in measures}
+    if len(kinds) != 1:
+        _LOGGER.info("row_units_skip reason=dimensions")
+        return RowHints(), True
+    kind, per = kinds.pop()
+    currencies = {m.currency for m in measures}
+    return RowHints(
+        unit=kind, unit_per=per, currency=currencies.pop() if len(currencies) == 1 else None,
+    ), True
 
 
 def _header_unit(sheet, block, by_addr: dict, date1904: bool) -> str | None:

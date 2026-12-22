@@ -1,8 +1,10 @@
 import json
+import zipfile
 from pathlib import Path
+from xml.etree import ElementTree
 
 import pytest
-from tests.helpers.xlsx import CellSpec, SheetSpec, build_xlsx
+from tests.helpers.xlsx import CellSpec, SheetSpec, build_xlsx, write_zip
 
 from finance_context.app.pipeline import Pipeline
 from finance_context.graph.value_sources import value_sources
@@ -182,3 +184,69 @@ def test_graph_markdown_publishes_value_source(tmp_path, stream):
         line = next(line for line in markdown if line.startswith(f"| {link['cell']} |"))
         source = link.get('value_source_cell', '').replace('|', r'\|')
         assert line.removesuffix(' |').rsplit(' | ', 1)[-1] == source
+
+
+def test_case_ambiguous_sheet_is_not_chosen_by_order():
+    from finance_context.formulas.csr import sheet_usage
+
+    for names in (["Ab", "aB"], ["aB", "Ab"]):
+        usage = sheet_usage([f"{name}!D9" for name in names])
+        assert usage.sheet_name("AB") == "AB"
+        assert usage.sheet_name("Ab") == "Ab"
+        assert usage.sheet_name("ab ") == "ab "
+
+
+@pytest.mark.parametrize("stream", [False, True])
+def test_shared_and_array_refs_use_only_known_local_sheets(tmp_path: Path, stream: bool):
+    dest = tmp_path / "out"
+    book = build_xlsx(dest / "source/source.xlsx", sheets=[
+        SheetSpec("Model", [
+            CellSpec("G13", "2", formula="data!G13", shared_si=7, shared_ref="G13:H13"),
+            CellSpec("H13", "4", shared_si=7),
+            CellSpec("G14", "2", formula="DATA!G13"),
+            CellSpec("G15", "2", formula="[Other.xlsx]data!G13"),
+            CellSpec("G16", "2", formula="'Data '!G13"),
+            CellSpec("G17", "2", formula="'it''s!here'!G13"),
+            CellSpec("G18", "2", formula="AB!G13"),
+            CellSpec("G19", "2", formula="SUM(data!G13:G13)"),
+        ]),
+        SheetSpec("Data", [CellSpec("G13", "2"), CellSpec("H13", "4")]),
+        SheetSpec("It's!Here", [CellSpec("G13", "2")]),
+        SheetSpec("aB", [CellSpec("G13", "2")]),
+        SheetSpec("Ab", [CellSpec("G13", "2")]),
+    ])
+    with zipfile.ZipFile(book) as archive:
+        members = {name: archive.read(name) for name in archive.namelist()}
+    sheet = "xl/worksheets/sheet1.xml"
+    members[sheet] = members[sheet].replace(
+        b"<f>DATA!G13</f>", b'<f t="array" ref="G14">DATA!G13</f>',
+    )
+    write_zip(book, members)
+    xml = ElementTree.fromstring(members[sheet])
+    cells = {cell.get("r"): cell for cell in xml.iterfind(".//{*}c")}
+    assert cells["G14"].find("{*}f").get("t") == "array"
+    assert cells["G14"].findtext("{*}v") == "2"
+    assert cells["H13"].find("{*}f").get("t") == "shared"
+    assert cells["H13"].findtext("{*}v") == "4"
+    settings = Settings(
+        _env_file=None, data_dir=tmp_path, embedded_worker=False,
+        parse_streaming=stream, json_stream=stream, graph_stream=stream,
+        layout_columnar_facts=stream, parquet_row_group_rows=3,
+        minio_endpoint="", minio_bucket="", minio_access_key="", minio_secret_key=None,
+        redis_url=f"unix://{tmp_path}/unused.sock",
+    )
+    Pipeline(settings).run(dest, job_id="synthetic", source_filename=book.name)
+    graph = json.loads((dest / "graph/graph.json").read_text(encoding="utf-8"))
+    links = {item["cell"]: item for item in graph["links"]}
+    for cell, target in {
+        "G13": "Data!G13", "H13": "Data!H13", "G14": "Data!G13", "G17": "It's!Here!G13",
+    }.items():
+        link = links[f"Model!{cell}"]
+        assert link["refs"] == [target]
+        assert link["value_source_cell"] == target
+    for cell in ("G15", "G16", "G18", "G19"):
+        assert "value_source_cell" not in links[f"Model!{cell}"]
+    assert links["Model!G15"]["refs"] == ["[Other.xlsx]data!G13"]
+    assert links["Model!G16"]["refs"] == ["Data !G13"]
+    assert links["Model!G18"]["refs"] == ["AB!G13"]
+    assert links["Model!G19"]["refs"] == ["Data!G13:G13"]

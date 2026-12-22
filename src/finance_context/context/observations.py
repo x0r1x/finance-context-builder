@@ -12,6 +12,7 @@ from finance_context.context.copy_units import (
     copy_cell_accepts,
     inherit_copy_unit,
 )
+from finance_context.context.measure import has_currency_pair
 from finance_context.context.series import excludes_measure, scale_factor_for
 from finance_context.excel.a1 import format_addr, parse_addr, value_coord
 from finance_context.graph.models import FormulaLink
@@ -225,6 +226,7 @@ def _money_context_origin(
     """
     candidate: str | None = None
     partial: str | None = None
+    partial_currency: str | None = None
     spec: tuple[str, str, int] | None = None
     for cell in chain:
         unit = _published_unit(views, cell)
@@ -245,12 +247,21 @@ def _money_context_origin(
             elif spec != found:
                 return None
             continue
+        if any(has_currency_pair(source.label) for source, _ in views.get(cell, ())):
+            logging.getLogger("finance_context.pipeline").info(
+                "copy_unit_skip reason=incomplete_currency_pair_unit"
+            )
+            return None
         bare_currency = (
             kind == "money" and currency is not None and scale is None and factor is None
         )
         if bare_currency:
-            if spec is not None and currency != spec[0]:
+            if partial_currency not in (None, currency) or (spec and currency != spec[0]):
+                logging.getLogger("finance_context.pipeline").info(
+                    "copy_unit_skip reason=conflicting_currencies"
+                )
                 return None
+            partial_currency = currency
             partial = partial or cell
             continue
         if (kind, currency, scale, factor) != (None, None, None, None):

@@ -1,12 +1,15 @@
 from __future__ import annotations
 
+import logging
 import operator
 import re
 from dataclasses import dataclass
 from functools import lru_cache
 
 from finance_context.layout.cells import parse_number
-from finance_context.layout.units import annotated_unit_caption
+from finance_context.layout.units import annotated_unit_caption, is_unit_text
+
+_LOGGER = logging.getLogger("finance_context.pipeline")
 
 _CURRENCY_SYM = {"GBP": "£", "EUR": "€", "USD": "$", "RUB": "₽"}
 _CURRENCY_PATTERNS: tuple[tuple[str, re.Pattern[str]], ...] = (
@@ -46,7 +49,7 @@ _YEARS_TEXT = re.compile(r"\byears?\b", re.I)
 _COUNT_TEXT = re.compile(r"\b(months?|days?|hours?|veh|mw|mwh|count)\b", re.I)
 _PER_YEAR = re.compile(r"per year|/year", re.I)
 _COUNT_PER = re.compile(r"^\s*(months?|days?|hours?|weeks?)\s+(per|in a|/)\s+", re.I)
-_PER_UNIT = re.compile(r"/\s*(mwh|mw|mwp|kwh|kw|gwh|unit|veh|tonne|t|bbl|m3)\b", re.I)
+_PER_UNIT = re.compile(r"/\s*(mwh|mw|mwp|kwh|kw|gwh|unit|veh|tonne|t|т|bbl|m3)\b", re.I)
 _THOUSANDS = re.compile(r"'000(?!')|\b000s\b|\(000\)", re.I)
 _MILLIONS = re.compile(r"'000'000|\bmn\b|\bmm\b", re.I)
 # ISO codes that are not ordinary English words. RUR is the old rouble code.
@@ -57,12 +60,19 @@ _SAFE_ISO = (
     "SAR|QAR|ILS|EGP|ZAR|BRL|MXN|ARS|CLP|ISK|RSD|XAU|XAG"
 )
 _SCALED_ISO = _SAFE_ISO + "|TRY|ALL|PEN|COP|GEL|MAD|TOP|SOS|CUP"
+# В паре код ограничен разделителем. В старых отчётах встречается также BYR.
+_PAIR_ISO = _SCALED_ISO + "|BYR"
+_FX_PAIR = re.compile(rf"(?<!\w)(?:{_PAIR_ISO})\s*/\s*(?:{_PAIR_ISO})(?!\w)", re.I)
 # Bare `000` is a number (`1000 USD`), not a scale. The quoted form is `RUB'000`.
 _SCALE_TOKEN = r"mn|mm|bn|k|m|'000"
 _ISO_SCALED = re.compile(
     rf"(?<![A-Za-z])(?:(?P<pre>{_SCALE_TOKEN})\s*)?(?P<code>{_SCALED_ISO})"
     rf"(?:\s*(?P<post>{_SCALE_TOKEN}))(?![A-Za-z0-9])"
     rf"|(?<![A-Za-z])(?P<pre2>{_SCALE_TOKEN})\s*(?P<code2>{_SCALED_ISO})(?![A-Za-z0-9])",
+    re.IGNORECASE,
+)
+_LOCAL_SCALED = re.compile(
+    rf"(?:тыс|млн|млрд)(?:\.\s*|\s+)(?:{_SAFE_ISO}|долл(?:ар(?:ов|а|ы)?)?\.?\s+США)",
     re.IGNORECASE,
 )
 _ISO_BARE = re.compile(
@@ -106,7 +116,8 @@ _MAGNITUDE_PREFIX = (
     r"(?:(?:тыс\.?|млн\.?|млрд\.?|thousands?|millions?|billions?)\s+)?"
 )
 _DIMENSION_WITH_MAGNITUDE = rf"{_MAGNITUDE_PREFIX}{_DIMENSION_MARKER}"
-_DIMENSION_UNIT = re.compile(_DIMENSION_WITH_MAGNITUDE, re.IGNORECASE)
+_DURATION = r"(?:days?|weeks?|months?|hours?|день|дня|дней|дн\.?|час(?:а|ов)?|мес\.?)"
+_DIMENSION_UNIT = re.compile(rf"{_DIMENSION_WITH_MAGNITUDE}|{_DURATION}", re.IGNORECASE)
 _PHYSICAL_UNIT_CELL = re.compile(rf"{_MAGNITUDE_PREFIX}{_PHYSICAL_UNIT}", re.IGNORECASE)
 _DIMENSION_SUFFIX = re.compile(
     rf"(?:^|[,;]\s*|\(\s*){_DIMENSION_WITH_MAGNITUDE}\s*\)?\s*$", re.IGNORECASE,
@@ -186,6 +197,12 @@ def _combine_measure(
 
 
 def _fill(base: Measure, extra: Measure) -> Measure:
+    if base.unit == "ratio" and (extra.currency or extra.scale):
+        _LOGGER.info("measure_skip reason=ratio")
+        return base
+    if base.currency and extra.currency and base.currency != extra.currency:
+        _LOGGER.info("measure_skip reason=conflicting_currency")
+        return base
     if base.unit:
         return Measure(
             unit=base.unit,
@@ -201,9 +218,52 @@ def _fill(base: Measure, extra: Measure) -> Measure:
     )
 
 
+def has_currency_pair(text: str | None) -> bool:
+    """Само упоминание пары исключает заимствование единицы."""
+    return bool(text and "/" in text and _FX_PAIR.search(text))
+
+
+def is_currency_pair(text: str) -> bool:
+    """Самостоятельная котировка или название курса с пояснением."""
+    pair = _FX_PAIR.search(text)
+    if not pair:
+        return False
+    before = text[:pair.start()].casefold().strip(" ()[]:.,").split()
+    after = text[pair.end():].casefold().strip(" ()[]:.,").split()
+    # Метки котировок могут стоять по обе стороны пары.
+    modifiers = {"av", "avg", "average", "eop", "bop", "spot"}
+    if all(word in modifiers for word in before + after):
+        return True
+    # Название курса должно быть главным словом, а не упоминанием в середине суммы.
+    if not before:
+        # После запятой у названия может быть пояснение.
+        before = text[pair.end():].casefold().partition(",")[0].strip(" ()[]:.").split()
+    if before in (["rate"], ["exchange", "rate"], ["fx", "rate"]):
+        return True
+    if "курс" not in before:
+        return False
+    pos = before.index("курс")
+    if pos == len(before) - 1:
+        return not pos or (pos == 1 and before[0].endswith(("ый", "ий", "ой")))
+    # В развёрнутом названии сама котировка бывает пояснением в скобках.
+    _, opening, note = text[:pair.start()].rpartition("(")
+    return bool(opening and note.strip().casefold() in modifiers)
+
+
 def _parse_text(text: str) -> Measure:
     if not text.strip():
         return Measure()
+    if has_currency_pair(text):
+        if is_currency_pair(text):
+            _LOGGER.info("measure reason=currency_pair")
+            return Measure(unit="ratio")
+        # Валюту вне пары принимаем только как отдельную подпись единицы.
+        rest = _FX_PAIR.sub(" ", text).strip()
+        caption = re.split(r"[,;:(]", rest)[-1].strip(" )")
+        if not is_unit_text(caption):
+            _LOGGER.info("measure_skip reason=ambiguous_currency_pair")
+            return Measure()
+        text = caption
     currency = currency_code_from_text(text)
     scale = _scale_from(text, currency)
     unit = _unit_from(text, currency)
@@ -226,8 +286,15 @@ def _parse_format(fmt: str) -> Measure:
         return Measure()
     if _has_percent_operator(fmt):
         return Measure(unit="rate")
-    currency = currency_code_from_text(_without_format_spacing(fmt))
+    visible = _without_format_spacing(fmt)
+    if has_currency_pair(visible):
+        _LOGGER.info("measure_format reason=currency_pair")
+        return Measure(unit="ratio")
+    currency = currency_code_from_text(visible)
     if currency:
+        if match := _PER_UNIT.search(visible):
+            _LOGGER.info("measure_format reason=price")
+            return Measure(unit="price", currency=currency, per=_per_label(match[1]))
         return Measure(unit="money", currency=currency)
     return Measure()
 
@@ -404,12 +471,21 @@ def _normalize_iso(code: str) -> str:
     return upper
 
 
+def bare_currency_matches(text: str | None, currency: str | None) -> bool:
+    """Шапку дополняет только код той же валюты без своего масштаба."""
+    match = _ISO_BARE.fullmatch((text or "").strip())
+    return match is not None and _normalize_iso(match["code"]) == currency
+
+
 def is_iso_unit_caption(text: str | None) -> bool:
-    """A cell that is only an ISO currency, optionally with a scale (`RURm`, `USD bn`)."""
+    """Вся подпись обозначает валюту, возможно с масштабом на русском или английском."""
     blob = (text or "").strip()
     if not blob:
         return False
-    return bool(_ISO_SCALED.fullmatch(blob) or _ISO_BARE.fullmatch(blob))
+    return bool(
+        _ISO_SCALED.fullmatch(blob) or _ISO_BARE.fullmatch(blob) or _LOCAL_SCALED.fullmatch(blob)
+        or _FX_PAIR.fullmatch(blob)
+    )
 
 
 def _iso_scale(text: str) -> str | None:
