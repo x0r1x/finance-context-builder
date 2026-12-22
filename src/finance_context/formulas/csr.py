@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import bisect
+import logging
 import re
 from collections.abc import Iterable, Mapping, Sequence
 from contextvars import ContextVar, Token
@@ -11,6 +12,7 @@ from finance_context.excel.a1 import col_to_index, format_addr, index_to_col
 from finance_context.formulas.models import Edge
 from finance_context.settings import DEFAULT_RANGE_EXPAND_CAP, DEFAULT_RANGE_NODE_MIN_CELLS
 
+_LOGGER = logging.getLogger("finance_context.pipeline")
 _RANGE_CAP: ContextVar[int | None] = ContextVar("finance_range_expand_cap", default=None)
 # A whole column or row, or a rectangle over this many cells, is one range node.
 # The formula gets one edge to the node and nothing else is written for it: its
@@ -34,7 +36,7 @@ def split_sheet_ref(target: str) -> tuple[str, str]:
         return target[1:end], target[end + 2 :]
     if "!" not in target:
         raise ValueError(target)
-    sheet, body = target.split("!", 1)
+    sheet, body = target.rsplit("!", 1)
     return sheet, body
 
 
@@ -136,21 +138,33 @@ def sheet_usage(nodes: Iterable[str]) -> SheetUsage:
     return sheet_usage_spans(spans)
 
 
+def canonical_sheets(names: Iterable[str]) -> dict[str, str]:
+    """Индекс однозначных имён. Пробелы входят в имя листа."""
+    unique = {}
+    ambiguous = set()
+    for name in names:
+        key = name.casefold()
+        if unique.setdefault(key, name) != name:
+            ambiguous.add(key)
+    for key in ambiguous:
+        _LOGGER.warning("sheet_alias_skip reason=ambiguous_case")
+        del unique[key]
+    return unique
+
+
 def sheet_usage_spans(spans: Iterable[tuple[str, int, int, int]]) -> SheetUsage:
     """Index ``(sheet, col, row_start, row_end)`` runs. Adjacent runs merge."""
     by_col: dict[str, dict[int, list[tuple[int, int]]]] = {}
-    canonical: dict[str, str] = {}
     for sheet, col, start, end in spans:
         if start > end:
             start, end = end, start
-        canonical.setdefault(sheet.casefold(), sheet)
         by_col.setdefault(sheet, {}).setdefault(col, []).append((start, end))
     return SheetUsage(
         rows_by_col={
             sheet: {col: _merge_spans(items) for col, items in cols.items()}
             for sheet, cols in by_col.items()
         },
-        canonical=canonical,
+        canonical=canonical_sheets(by_col),
     )
 
 
@@ -316,7 +330,8 @@ def range_node_for(target: str, usage: SheetUsage | None) -> RangeNode | None:
         sheet, body = split_sheet_ref(target)
     except ValueError:
         return None
-    if sheet.casefold() not in usage.canonical:
+    if usage.sheet_name(sheet) not in usage.rows_by_col:
+        _LOGGER.info("range_node_skip reason=no_indexed_sheet")
         return None
     rect = _rectangle(body)
     if rect is None:
@@ -757,7 +772,10 @@ def _classified(
 
 
 def _edge_rows(edge: Edge, usage: SheetUsage | None) -> Iterable[_EdgeRow]:
-    """Cell-edge rows for one formula edge. A large range is one row to its node."""
+    """Каноническая цель общая для ребра формулы и развёрнутых рёбер ячеек."""
+    if edge.target and edge.kind in {"ref", "cross_sheet", "range"} and not edge.unresolved:
+        # После обхода исходное ребро также записывается в edges.parquet.
+        edge.target = _canonical_target(edge.target, usage)
     if (
         edge.kind == "range"
         and edge.target
@@ -811,15 +829,22 @@ def _expanded_targets(edge: Edge, usage: SheetUsage | None = None) -> list[tuple
             edge.truncated = True
         return [(cell, False, trunc) for cell in cells]
     if edge.kind in {"ref", "cross_sheet"}:
-        return [(_canonical_target(edge.target, usage), edge.unresolved, edge.truncated)]
+        return [(edge.target, edge.unresolved, edge.truncated)]
     return [(edge.target, True, edge.truncated)]
 
 
 def _canonical_target(target: str, usage: SheetUsage | None) -> str:
     if usage is None:
+        _LOGGER.info("sheet_alias_skip reason=no_usage")
         return target
     try:
         sheet, body = split_sheet_ref(target)
     except ValueError:
+        _LOGGER.warning("sheet_alias_skip reason=bad_address")
         return target
-    return f"{usage.sheet_name(sheet)}!{body}"
+    resolved = usage.sheet_name(sheet)
+    if resolved == sheet and not target.startswith("'"):
+        _LOGGER.debug("sheet_alias_skip reason=unchanged")
+        return target
+    _LOGGER.info("sheet_alias reason=unique_case_match")
+    return f"{resolved}!{body}"

@@ -1647,7 +1647,26 @@ def _left_of_axis_label(
         include_hidden=include_hidden,
         span=None,
     )
-    if label[0] is not None or not unit_cols:
+    if label[0] is not None:
+        return label
+
+    # Подпись с пояснением может быть единственным именем числового ряда.
+    # Отдельные колонки единиц уже исключены из columns.
+    annotated = [
+        (cell, text)
+        for cell in row_cells
+        if int(cell["col"]) in columns
+        and (include_hidden or not cell.get("hidden"))
+        and (text := _text(cell, date1904))
+        and annotated_unit_caption(text)
+    ]
+    if len(annotated) == 1 and any(
+        int(cell["col"]) in period_cols and _is_number(_text(cell, date1904) or "")
+        for cell in row_cells
+    ):
+        cell, text = annotated[0]
+        return text, 0, cell, {int(cell["col"])}
+    if not unit_cols:
         return label
 
     # A short continuation can put its names in the former unit column.
@@ -1784,14 +1803,16 @@ def _row_kind(
     *,
     label: str,
     check_row: bool,
+    money_report: bool = False,
 ) -> str:
     if check_row or _PLACEHOLDER_LABEL.fullmatch(label.strip()):
         return "helper"
-    if _is_index_values(row_cells, period_cols, date1904):
+    if _is_index_values(row_cells, period_cols, date1904, money_report=money_report):
         return "index"
     has_formula = False
     has_number = False
     has_text = False
+    has_boolean = False
     binary_vals: set[int] = set()
     binary_ok = True
     binary_n = 0
@@ -1801,9 +1822,11 @@ def _row_kind(
         if cell.get("formula_raw"):
             has_formula = True
         text = _text(cell, date1904)
-        if text and not _is_number(text):
+        has_boolean |= cell.get("cache_type") == "b"
+        if text and (cell.get("cache_type") not in (None, "n") or not _is_number(text)):
             has_text = True
-        if text and _is_number(text):
+            continue
+        if text:
             has_number = True
             if binary_ok:
                 value = parse_number(text)
@@ -1813,11 +1836,13 @@ def _row_kind(
                     binary_vals.add(int(value))
                     binary_n += 1
     flag_label = bool(_SCENARIO_LABEL.search(label) or _FLAG_BODY.search(label))
+    if has_boolean and not has_number:
+        return "flag"
     if not has_formula and not has_number:
         return "flag" if flag_label and has_text else "abstract"
     if flag_label and (binary_ok or not has_number):
         return "flag"
-    if binary_ok and binary_n >= 2 and binary_vals == {0, 1}:
+    if not money_report and binary_ok and binary_n >= 2 and binary_vals == {0, 1}:
         return "flag"
     return "fact"
 
@@ -1826,6 +1851,8 @@ def _is_index_values(
     row_cells: list[dict],
     period_cols: set[int],
     date1904: bool,
+    *,
+    money_report: bool,
 ) -> bool:
     nums: list[int] = []
     has_formula = False
@@ -1834,6 +1861,8 @@ def _is_index_values(
             continue
         if cell.get("formula_raw") or cell.get("formula_template"):
             has_formula = True
+        if cell.get("cache_type") not in (None, "n"):
+            continue
         text = _text(cell, date1904)
         if not text:
             continue
@@ -1854,7 +1883,8 @@ def _is_index_values(
     label = _row_label(row_cells, date1904) or ""
     if _COUNTER_LABEL.search(label) or _INDEX_LABEL.fullmatch(label.strip()):
         return True
-    return not has_formula
+    # Пара 0, 1 без подписи счётчика может быть суммами под денежной шапкой.
+    return not has_formula and not (money_report and nums == [0, 1])
 
 
 def _indent(label: str) -> int:

@@ -353,7 +353,7 @@ def _flag_on(
         raw = cell.get("cached_value")
         text = str(raw) if raw is not None else None
     blob = (text or "").strip().replace(",", ".")
-    if blob in {"1", "1.0", "true", "yes"}:
+    if blob.lower() in {"1", "1.0", "true", "yes"}:
         return True
     number = parse_number(blob)
     return number is not None and abs(number - 1.0) < 1e-9

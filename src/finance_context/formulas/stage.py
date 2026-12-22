@@ -7,7 +7,9 @@ from pathlib import Path
 
 from finance_context.excel.a1 import format_addr, parse_addr
 from finance_context.formulas.csr import (
+    SheetUsage,
     active_range_node_min_cells,
+    canonical_sheets,
     expand_cell_edges,
     expand_cell_edges_column_batches,
 )
@@ -46,6 +48,7 @@ IR_CELL_COLUMNS = (
     ("number_format", "VARCHAR"),
     ("comment", "VARCHAR"),
     ("ast_json", "VARCHAR"),
+    ("cache_type", "VARCHAR"),
 )
 
 IR_EDGE_COLUMNS = (
@@ -115,6 +118,9 @@ def compile_workbook(
     presence = load_presence(dest_dir / "raw" / "cell_presence.parquet", pool=pool)
     if usage is None:
         usage = usage_from_presence(presence)
+    if sheets and isinstance(usage, SheetUsage):
+        # У пустого листа нет интервалов, но его имя тоже участвует в разрешении ссылок.
+        usage = SheetUsage(usage.rows_by_col, canonical_sheets(sheets))
     try:
         if spill is not None and chosen.graph_stream:
             # The spill is the edge list. Expand from it, then publish edges.
@@ -349,6 +355,7 @@ def _take_cell(
             formula_template=template,
             unparsed=unparsed,
             cached_value=row.get("cached_value"),
+            cache_type=row.get("cache_type"),
             hidden=row.get("hidden"),
             number_format=row.get("number_format"),
             comment=row.get("comment"),
@@ -474,7 +481,8 @@ def compile_schema_id() -> str:
     # RANGE_NODE_MIN_CELLS decides which ranges compile to one node edge, so IR
     # compiled under another threshold is stale.
     node_min = f"range-node-min={active_range_node_min_cells()}"
-    payload = "\n".join([*names, "name-edges-1", "range-nodes-2", node_min])
+    # Прежняя версия сохраняла разное написание цели в двух списках рёбер.
+    payload = "\n".join([*names, "name-edges-2", "range-nodes-2", node_min])
     return hashlib.sha256(payload.encode()).hexdigest()
 
 

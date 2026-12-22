@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import json
+import logging
 import os
 from collections import Counter
 from collections.abc import Callable, Iterator
@@ -12,8 +13,9 @@ from finance_context.context.assemble import (
     _resolved_hints,
     _row_for_layout,
 )
-from finance_context.context.measure import parse_measure
+from finance_context.context.measure import bare_currency_matches, has_currency_pair, parse_measure
 from finance_context.context.series import (
+    excludes_measure,
     format_number,
     normalize_series,
     scale_factor_for,
@@ -58,6 +60,7 @@ from finance_context.models.context import (
     GraphPointer,
     NumericSummary,
     RoleCell,
+    RowHints,
     RowSeries,
     WorkbookRaw,
 )
@@ -68,11 +71,18 @@ from finance_context.render.markdown import (
     _markdown_tables,
     _relations_section,
 )
-from finance_context.store.fs import JsonItems, _iter_json, atomic_replace, temporary_path
+from finance_context.store.fs import (
+    JsonItems,
+    _iter_json,
+    atomic_replace,
+    cache_columns,
+    temporary_path,
+)
 from finance_context.vocab import ValueStatus
 
 # context.json written by build_context. The returned document does not keep rows.
 _CONTEXT_DIRS: dict[int, Path] = {}
+_LOGGER = logging.getLogger("finance_context.pipeline")
 
 
 def build_context(
@@ -438,15 +448,15 @@ def _stream_one_block(
                 if parent and parent not in label_path:
                     label_path = [*label_path, parent]
                 role_cells = _role_cells(sheet.name, layout_row, block_cells, date1904)
-                own_unit = next(
-                    (
-                        item.cached_value
-                        for item in role_cells
-                        if item.role == "unit" and item.cached_value
-                    ),
-                    None,
-                )
-                if is_block_unit_caption(layout_row.label):
+                units = {
+                    item.cached_value for item in role_cells
+                    if item.role == "unit" and item.cached_value
+                }
+                if layout_row.unresolved_scale:
+                    units.update(c.header for c in role_cells if c.role == "unit" and c.header)
+                own_unit = min(units, default=None)
+                pair = has_currency_pair(layout_row.label)
+                if not pair and is_block_unit_caption(layout_row.label):
                     running_unit = layout_row.label.strip()
                     body_unit = True
                 elif body_unit and layout_row.kind == "abstract":
@@ -468,31 +478,27 @@ def _stream_one_block(
                     and not body_unit
                     and unit_text == block_unit
                 )
-                formats = _row_number_formats(
+                formats, unmeasured = _row_number_formats(
                     sheet_name=sheet.name,
                     row_num=layout_row.row,
                     layout_row=layout_row,
                     headers=hint_headers,
                     by_addr=block_cells,
                 )
-                unit_from_cell = next(
-                    (
-                        item.cached_value
-                        for item in role_cells
-                        if item.role == "unit"
-                    ),
-                    None,
-                )
-                # A local currency code beneath a confirmed same-currency scale
-                # is part of that declaration. Keep the active-format safeguards.
-                if report_unit and any(
-                    item.role == "unit" and item.header == report_unit for item in role_cells
+                # Код валюты под локальным масштабом той же валюты дополняет шапку.
+                if not pair and len(units) == 1 and report_unit and any(
+                    item.role == "unit" and item.header == report_unit
+                    and bare_currency_matches(
+                        item.cached_value, parse_measure(report_unit).currency,
+                    )
+                    for item in role_cells
                 ):
-                    unit_text = unit_from_cell = None
+                    _LOGGER.info("row_units reason=confirmed_header")
+                    unit_text = own_unit = None
                 hints = _resolved_hints(
                     layout_row,
                     None if header_banner else unit_text,
-                    unit_from_cell=unit_from_cell,
+                    unit_from_cell=own_unit,
                     number_formats=formats,
                     report_unit=(
                         block_unit if header_banner
@@ -500,8 +506,21 @@ def _stream_one_block(
                         else None
                     ),
                 )
+                conflict = False
+                if len(units) > 1 and not (pair and hints.unit == "ratio"):
+                    hints, conflict = _common_unit_hints(units, hints)
+                if unmeasured:
+                    logging.getLogger("finance_context.pipeline").info(
+                        "row_unit_skip reason=non_numeric_cache row=%s", layout_row.row
+                    )
+                    hints = RowHints()
+                if pair and hints.unit is None:
+                    _LOGGER.info("row_units_skip reason=ambiguous_currency_pair")
+                    conflict = True
                 if layout_row.unresolved_scale and hints.unit == "money":
+                    _LOGGER.info("row_scale_skip reason=unresolved_denomination")
                     hints.scale = None
+                allow_plain_text = not (hints.unit or hints.currency or hints.scale)
                 series_unit = hints.unit
                 series: list[RowSeries] = []
                 for axis_id, headers in views:
@@ -509,6 +528,7 @@ def _stream_one_block(
                     if layout_row.row in switches.get(sheet.name, ()):
                         row_headers = [header for header in headers if header.role == "value"]
                     fingerprint, exceptions, summary = _row_formula_and_numbers(
+                        allow_plain_text=allow_plain_text,
                         sheet_name=sheet.name,
                         row_num=layout_row.row,
                         layout_row=layout_row,
@@ -516,6 +536,7 @@ def _stream_one_block(
                         by_addr=block_cells,
                     )
                     values, statuses, normalized = _series_numbers(
+                        allow_plain_text=allow_plain_text,
                         sheet_name=sheet.name,
                         row_num=layout_row.row,
                         layout_row=layout_row,
@@ -524,6 +545,7 @@ def _stream_one_block(
                         by_addr=block_cells,
                         date1904=date1904,
                         factor=scale_factor_for(hints.scale),
+                        conflicting_units=conflict,
                     )
                     series.append(
                         RowSeries(
@@ -597,12 +619,13 @@ class _CellSource:
     def __init__(self, path: Path | None, memory: dict | None) -> None:
         self.path = path
         self.memory = memory
+        self.columns = cache_columns(path, _BUILD_FIELDS) if path and path.is_file() else []
 
     def load(self, sheet: str, rows: set[int]) -> dict:
         if not rows:
             return {}
         if self.path is not None:
-            return _load_sheet_rows(self.path, sheet, rows)
+            return _load_sheet_rows(self.path, sheet, rows, self.columns)
         assert self.memory is not None
         return {
             key: cell
@@ -641,12 +664,11 @@ def _load_rows(source: _CellSource, wanted: dict[str, set[int]]) -> dict:
     return found
 
 
-def _load_sheet_rows(path: Path, sheet: str, rows: set[int]) -> dict:
+def _load_sheet_rows(path: Path, sheet: str, rows: set[int], columns: list[str]) -> dict:
     from finance_context.store.duckdb_io import _iter_parquet_rows
 
     if not path.is_file() or not rows:
         return {}
-    columns = list(_BUILD_FIELDS)
     where = "sheet = ? AND row IN (SELECT unnest(?::BIGINT[]))"
     found: dict = {}
     for names, batch in _iter_parquet_rows(
@@ -717,6 +739,7 @@ def _block_views(
 
 def _series_numbers(
     *,
+    allow_plain_text: bool,
     sheet_name: str,
     row_num: int,
     layout_row: LayoutRow,
@@ -725,10 +748,12 @@ def _series_numbers(
     by_addr: dict[tuple[str, int, int], dict],
     date1904: bool,
     factor: int | None,
+    conflicting_units: bool = False,
 ) -> tuple[list[str | None], list[ValueStatus], list[str | None]]:
     keep_cols = {header.col for header in value_headers}
     values: list[str | None] = []
     statuses: list[ValueStatus] = []
+    unmeasured: list[int] = []
     for header in headers:
         if header.col in layout_row.excluded_cols or (
             header.col not in keep_cols and not _transposed_value(layout_row, header)
@@ -738,6 +763,11 @@ def _series_numbers(
             continue
         cell = _value_cell(sheet_name, layout_row, header, by_addr, row_num)
         cached = None if cell is None else cell.get("cached_value")
+        if cell and cached and excludes_measure(cell, allow_plain_text=allow_plain_text):
+            unmeasured.append(len(values))
+            values.append(str(cached))
+            statuses.append("cached")
+            continue
         fmt = None if cell is None else cell.get("number_format")
         displayed = display_cell_text(
             cached if cached is not None else None,
@@ -751,9 +781,17 @@ def _series_numbers(
         structural = layout_row.kind not in _SERIES_KINDS and text is None
         statuses.append(value_status(text, applicable=not structural))
     # No denomination was proved. Do not publish the raw cache as a base amount.
-    if layout_row.unresolved_scale and factor is None:
+    if conflicting_units or (layout_row.unresolved_scale and factor is None):
+        _LOGGER.info("series_normalization_skip reason=uncertain_measure")
         return values, statuses, [None] * len(values)
-    return values, statuses, normalize_series(values, factor)
+    normalized = normalize_series(values, factor)
+    if unmeasured:
+        logging.getLogger("finance_context.pipeline").info(
+            "normalization_skip reason=non_numeric_cache cells=%s", len(unmeasured)
+        )
+        for index in unmeasured:
+            normalized[index] = None
+    return values, statuses, normalized
 
 
 
@@ -799,14 +837,18 @@ def _row_number_formats(
     layout_row: LayoutRow,
     headers: list,
     by_addr: dict[tuple[str, int, int], dict],
-) -> list[tuple[str | None, str | None]]:
+) -> tuple[list[tuple[str | None, str | None]], bool]:
     out = []
+    protected = False
     for header in headers:
         cell = _value_cell(sheet_name, layout_row, header, by_addr, row_num)
         if cell is not None:
+            if excludes_measure(cell):
+                protected = True
+                continue
             fmt = cell.get("number_format")
             out.append((str(fmt) if fmt else None, cell.get("cached_value")))
-    return out
+    return out, protected and not any(value and parse_number(value) is not None for _, value in out)
 
 
 def _formula_neighbors(
@@ -831,6 +873,7 @@ def _formula_neighbors(
 
 def _row_formula_and_numbers(
     *,
+    allow_plain_text: bool,
     sheet_name: str,
     row_num: int,
     layout_row: LayoutRow,
@@ -856,6 +899,8 @@ def _row_formula_and_numbers(
         if raw_first is None:
             raw_first = text
         raw_last = text
+        if excludes_measure(cell, allow_plain_text=allow_plain_text):
+            continue
         number = parse_number(text)
         if number is None:
             continue
@@ -907,6 +952,24 @@ def _role_cells(
             )
         )
     return out
+
+
+def _common_unit_hints(units: set[str], hints: RowHints) -> tuple[RowHints, bool]:
+    """Равноправные подписи могут подтвердить валюту без общего масштаба."""
+    measures = {parse_measure(text) for text in units}
+    if len(measures) == 1:
+        _LOGGER.info("row_units reason=equivalent")
+        return hints, False
+    _LOGGER.info("row_units reason=conflicting_units")
+    kinds = {(m.unit, m.per) for m in measures}
+    if len(kinds) != 1:
+        _LOGGER.info("row_units_skip reason=dimensions")
+        return RowHints(), True
+    kind, per = kinds.pop()
+    currencies = {m.currency for m in measures}
+    return RowHints(
+        unit=kind, unit_per=per, currency=currencies.pop() if len(currencies) == 1 else None,
+    ), True
 
 
 def _header_unit(sheet, block, by_addr: dict, date1904: bool) -> str | None:
@@ -1077,13 +1140,13 @@ _BUILD_FIELDS = (
     "hidden",
     "number_format",
 )
-_BUILD_FIELD_SET = frozenset(_BUILD_FIELDS)
+_BUILD_FIELD_SET = frozenset((*_BUILD_FIELDS, "cache_type"))
 
 
 class _BuildCell:
     """One layout value cell. Dict-style reads, slot storage."""
 
-    __slots__ = _BUILD_FIELDS
+    __slots__ = (*_BUILD_FIELDS, "cache_type")
 
     def __init__(
         self,
@@ -1094,6 +1157,7 @@ class _BuildCell:
         cached_value: object,
         hidden: object,
         number_format: object,
+        cache_type: object = None,
     ) -> None:
         self.sheet = sheet
         self.row = row
@@ -1102,6 +1166,7 @@ class _BuildCell:
         self.cached_value = cached_value
         self.hidden = hidden
         self.number_format = number_format
+        self.cache_type = cache_type
 
     def get(self, key: str, default: object = None) -> object:
         if key not in _BUILD_FIELD_SET:
@@ -1119,7 +1184,7 @@ def _layout_value_cells(path: Path, layout: Layout) -> list[_BuildCell]:
 
     if not path.is_file():
         return []
-    columns = list(_BUILD_FIELDS)
+    columns = cache_columns(path, _BUILD_FIELDS)
     found: list[_BuildCell] = []
     where = "sheet = ? AND row IN (SELECT unnest(?::BIGINT[]))"
     for sheet, rows in _layout_rows(layout).items():

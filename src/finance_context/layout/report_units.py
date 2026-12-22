@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import logging
 import re
 from collections import defaultdict
 from dataclasses import dataclass
@@ -10,6 +11,7 @@ from finance_context.excel.a1 import index_to_col
 from finance_context.layout.cells import _cell_at, _text, parse_number
 from finance_context.layout.models import Block, TimeAxis, is_series_column
 from finance_context.layout.periods import classify_header, is_calendar_hit
+from finance_context.layout.rows import _row_kind
 from finance_context.layout.units import is_block_unit_caption
 
 _DECLARATION = re.compile(r"^(?:units?|currency|единиц[аы] (?:расч[её]та|измерения))\s*:\s*", re.I)
@@ -143,6 +145,21 @@ def report_units(
             band.block.report_units = list(
                 inheritable.get(source.block_id, source.report_units)
             )
+
+    # Только теперь известна локальная или унаследованная шапка. Снимаем
+    # эвристику по числам, сохраняя явные флаги, счётчики и текстовые ряды.
+    for band in bands:
+        if len(band.block.report_units) == 1 and not any(a.transposed for a in band.axes):
+            cols = {p.col for axis in band.axes for p in axis.periods}
+            for row in band.block.rows:
+                if row.kind in {"flag", "index"} and _row_kind(
+                    by_row.get(row.row, []), cols, date1904,
+                    label=row.label, check_row=row.check_row, money_report=True,
+                ) == "fact":
+                    logging.getLogger("finance_context.pipeline").info(
+                        "row_kind_change reason=money_report previous=%s row=%s", row.kind, row.row
+                    )
+                    row.kind = "fact"
 
 
 def _has_data_value(cells: list[dict], band: _HeaderBand, date1904: bool) -> bool:
