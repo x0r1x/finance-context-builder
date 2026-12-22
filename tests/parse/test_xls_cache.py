@@ -76,6 +76,7 @@ def test_overlay_restores_numbers_text_bool_date_and_formula_cache(tmp_path: Pat
     assert float(cached[("Inputs", "D1")] or "nan") == serial
     # xlwt stores the formula with an empty cache. The invented xlsx value is removed.
     assert cached[("Inputs", "E1")] is None
+    assert sheet_xml.find(".//{*}c[@r='E1']/{*}v") is None
     assert _formulas(xlsx_path)[("Inputs", "E1")] == "1+1"
 
 
