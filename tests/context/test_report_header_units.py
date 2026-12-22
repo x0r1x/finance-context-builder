@@ -1460,6 +1460,30 @@ def _publish_copy_chain(
     return settings, dest
 
 
+@pytest.mark.parametrize("stream", [False, True])
+def test_unit_like_row_names_keep_period_values(tmp_path: Path, stream: bool) -> None:
+    labels = ["USD (ЦБ)", "млн USD (факт)", "% (план)", "EUR/USD, прогноз", "USD/RUB (ЦБ)"]
+    cells = [
+        *_ruler(8, "B", "DEF"),
+        _text("C8", "Ед. изм."),
+        *_amount(9, "B", "DEF", "Доход"),
+        _text("B10", "тыс. руб."),
+        _text("B11", "USD (справочно)"),
+    ]
+    for row, label in enumerate(labels, 12):
+        cells.append(_text(f"B{row}", label))
+        cells.extend(CellSpec(f"{col}{row}", str(n)) for n, col in enumerate("DEF", row))
+    cells.extend(_amount(17, "B", "DEF", "Расход"))
+    cells.append(_text("C17", "млн USD (факт)"))
+    source = build_xlsx(tmp_path / "labels.xlsx", sheets=[SheetSpec("Plan", cells)])
+    _, dest = _publish_copy_chain(tmp_path, source, stream, columnar=stream)
+    doc = json.loads((dest / "context/context.json").read_text(encoding="utf-8"))
+    facts = [r for b in doc["blocks"] for r in b["rows"] if r["kind"] == "fact"]
+    assert [r["label"] for r in facts] == ["Доход", *labels, "Расход"]
+    for row, fact in enumerate(facts[1:-1], 12):
+        assert fact["values"] == [str(row), str(row + 1), str(row + 2)]
+
+
 @pytest.mark.parametrize("currencies", [("USD", "RUB"), ("RUB", "USD"), ("USD", "USD")])
 def test_partial_units_require_consensus(currencies):
     from finance_context.models.observation import Observation, ObservationUnit
