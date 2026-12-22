@@ -898,3 +898,17 @@ def test_weekly_dates_require_every_interval_to_be_seven_days():
         axis, = sheet.axes
         assert (axis.grain == "week") == weekly
         assert [p.col for p in axis.periods] == [5, 6, 7, 8]
+
+
+def test_quarter_months_require_matching_number_and_year():
+    cells = [_c("Plan", "B9", "Продажи"), _c("Plan", "E5", "2025", merge_end_col=8)]
+    for col, month, quarter in zip("EFGH", ("Jan", "Feb", "Apr", "May"), (1, 1, 3, 3),
+                                   strict=True):
+        cells.extend([
+            _c("Plan", f"{col}6", f"Q{quarter}"),
+            _c("Plan", f"{col}7", month),
+            _c("Plan", f"{col}9", "10"),
+        ])
+    periods = {p.col: p.period_key for a in detect_layout(cells).sheets[0].axes for p in a.periods}
+    assert periods.get(5) == "2025-01" and periods.get(6) == "2025-02"
+    assert not {"2025-04", "2025-05"} & set(periods.values())

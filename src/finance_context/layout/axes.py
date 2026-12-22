@@ -954,10 +954,13 @@ def _next_band_row(bands: list[list[int]], header_row: int) -> int | None:
 _LOGGER = logging.getLogger("finance_context.pipeline")
 
 
-def _quarter_months(upper: list[dict], lower: list[dict], date1904: bool) -> dict[int, int]:
+def _quarter_months(
+    upper: list[dict], lower: list[dict], date1904: bool, banner: list[dict] | None = None,
+) -> dict[int, int]:
     """Месяцы уточняют повторённый квартал только в его собственных колонках."""
     months: dict[int, int] = {}
-    years: dict[int, str] = {}
+    years: dict[int, str | None] = {}
+    year_by_col = _year_banner_by_column(banner, date1904) if banner else {}
     for cell in lower:
         text = _text(cell, date1904)
         if not text:
@@ -967,13 +970,12 @@ def _quarter_months(upper: list[dict], lower: list[dict], date1904: bool) -> dic
         if not month:
             if _is_number(text) and _cell_covering(upper, col):
                 _LOGGER.info("header_skip reason=numeric_under_quarter col=%s", col)
-                return {}
             continue
         above = _cell_covering(upper, col)
         atom = classify_atom(_text(above, date1904)) if above else None
-        if atom and atom.year and atom.quarter == (month - 1) // 3 + 1:
+        if atom and atom.quarter == (month - 1) // 3 + 1:
             months[col] = month
-            years[col] = atom.year
+            years[col] = atom.year or year_by_col.get(col)
     return {
         col: month for col, month in months.items()
         if any(
@@ -1043,7 +1045,9 @@ def _header_bands(by_row: dict[int, list[dict]], date1904: bool) -> list[list[in
             if _is_empty_row(cells, date1904) or _is_counter_row(cells, date1904):
                 j += 1
                 continue
-            if LAYER_QUARTER in layers and _quarter_months(by_row[band[-1]], cells, date1904):
+            if LAYER_QUARTER in layers and _quarter_months(
+                by_row[band[-1]], cells, date1904, by_row[band[-2]] if len(band) > 1 else None,
+            ):
                 _LOGGER.info("header_join reason=months_under_quarter row=%s", nxt)
                 band.append(nxt)
                 j += 1
@@ -1527,7 +1531,10 @@ def _axes_from_band(
         _is_year_banner_row(by_row[row_n], date1904) for row_n in band_rows
     )
     named_months = (
-        _quarter_months(by_row[band_rows[-2]], by_row[header_row], date1904)
+        _quarter_months(
+            by_row[band_rows[-2]], by_row[header_row], date1904,
+            by_row[band_rows[-3]] if len(band_rows) > 2 else None,
+        )
         if len(band_rows) >= 2 else {}
     )
     captions = _side_year_caption(band_rows, by_row, date1904)
@@ -1570,8 +1577,10 @@ def _axes_from_band(
             ]
         atoms = _keep_explicit_quarter(atoms)
         if composed and col > composed[-1].col + 1 and year_hint:
-            _LOGGER.info("header_year_clear reason=column_gap col=%s", col)
-            year_hint = None
+            quarter = next((a.quarter for a in atoms if a.quarter), None)
+            if not quarter or composed[-1].period_key != f"{year_hint}Q{quarter - 1}":
+                _LOGGER.info("header_year_clear reason=column_gap col=%s", col)
+                year_hint = None
         # A bare quarter, half, or month borrows a year from the same column,
         # up to three rows up or down. A later column keeps that year until
         # its own column has one. The run is kept only when the step is steady.

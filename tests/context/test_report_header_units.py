@@ -51,7 +51,8 @@ def _amount(
 
 @pytest.mark.parametrize("stream", [False, True])
 @pytest.mark.parametrize(
-    "case", ["months", "bare", "roman", "missing", "reversed", "shifted", "annual_quarters"]
+    "case", ["split_year", "split_q", "mixed", "gap", "hidden",
+             "months", "bare", "roman", "missing", "reversed", "shifted", "annual_quarters"]
 )
 def test_compound_calendar_publication(
     tmp_path: Path, stream: bool, case: str,
@@ -63,7 +64,28 @@ def test_compound_calendar_publication(
     cells = [_text(f"B{row}", "Продажи")]
     merges = []
     expected = {}
-    if case == "annual_quarters":
+    if case in {"gap", "hidden"}:
+        cells.extend([CellSpec("E6", "2022"), _text("B7", "Квартал")])
+        for i, col in enumerate("EFHI", 1):
+            cells.extend([_text(f"{col}7", f"Q{i}"), CellSpec(f"{col}9", str(10 * i))])
+            expected[f"{col}9"] = (f"2022Q{i}", str(10 * i))
+    elif case in {"split_year", "split_q", "mixed"}:
+        quarter = "1 кв. 2025"
+        if case == "mixed":
+            cells.extend([_text("H6", "2 кв. 2025"), CellSpec("H7", "100"), CellSpec("H9", "53")])
+            expected["H9"] = ("2025Q2", "53")
+        else:
+            quarter = "Q1" if case == "split_q" else "1 кв."
+            merges.append("E5:G5")
+            cells.append(CellSpec("E5", "2025"))
+        for i, month in enumerate(("Jan", "Feb", "Mar")):
+            col = "EFG"[i]
+            cells.extend([
+                _text(f"{col}6", quarter), _text(f"{col}7", month),
+                CellSpec(f"{col}9", str(50 + i)),
+            ])
+            expected[f"{col}9"] = (f"2025-0{i + 1}", str(50 + i))
+    elif case == "annual_quarters":
         for i, col in enumerate("EFG"):
             year = 2026 - i
             cells.extend([
@@ -106,7 +128,9 @@ def test_compound_calendar_publication(
                 expected[f"{col}{row}"] = (f"{year}Q{i + 1}" if year else None, value)
 
     source = build_xlsx(
-        tmp_path / "periods.xlsx", sheets=[SheetSpec("Plan", cells, merges=merges)]
+        tmp_path / "periods.xlsx", sheets=[
+            SheetSpec("Plan", cells, merges=merges, hidden_cols=[7] if case == "hidden" else [])
+        ]
     )
     settings = Settings(
         _env_file=None, data_dir=tmp_path, embedded_worker=False, minio_endpoint="",
