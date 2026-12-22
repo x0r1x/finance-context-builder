@@ -34,6 +34,24 @@ _PERIOD_BANNER = re.compile(
     r"^(?:years?|months?|quarters?|weeks?|days?|dates?|год(?:а|ов)?|лет)$",
     re.IGNORECASE,
 )
+_PERIOD_UNIT = re.compile(r"yr|мес\.?|месяц|квартал|недел[яю]|день|сутки", re.I)
+_UNIT_SEPARATOR = re.compile(r"/|(?<=\s)(?:за|per)(?=\s)", re.I)
+_DENOMINATOR = re.compile(rf"{_RU_PER_UNIT}|[^\W\d_][\w·*^.-]*|[£$€₽]", re.I)
+
+
+def unit_parts(text: str) -> tuple[str, str] | None:
+    """Разделяем единицу целиком, сохраняя прежнюю трактовку сумм за период."""
+    parts = _UNIT_SEPARATOR.split(text, maxsplit=1)
+    if len(parts) != 2:
+        return None
+    numerator, denominator = (part.strip() for part in parts)
+    if not numerator or not _DENOMINATOR.fullmatch(denominator):
+        return None
+    if _PERIOD_BANNER.fullmatch(denominator) or _PERIOD_UNIT.fullmatch(denominator):
+        return None
+    return numerator, denominator
+
+
 # A scale marker or a symbol. A bare word such as ``Euro`` or ``Year`` is a line item.
 _UNIT_BANNER = re.compile(r"[£$€₽%#]|'000|\d|тыс|млн|млрд|руб", re.IGNORECASE)
 
@@ -66,6 +84,7 @@ def is_block_unit_caption(text: str | None) -> bool:
 
 def is_unit_text(text: str | None) -> bool:
     from finance_context.context.measure import (
+        compound_measure,
         is_iso_unit_caption,
         is_physical_unit_caption,
         unit_caption,
@@ -78,7 +97,10 @@ def is_unit_text(text: str | None) -> bool:
         return True
     if _UNIT_TEXT.fullmatch(caption) or _UNIT_TOKEN.fullmatch(caption):
         return True
-    return is_iso_unit_caption(caption) or is_physical_unit_caption(caption)
+    return (
+        is_iso_unit_caption(caption) or is_physical_unit_caption(caption)
+        or compound_measure(caption) is not None
+    )
 
 
 def annotated_unit_caption(text: str | None) -> str | None:
@@ -91,7 +113,11 @@ def annotated_unit_caption(text: str | None) -> str | None:
 
 
 def unit_kind_from_text(text: str | None) -> str | None:
-    from finance_context.context.measure import currency_code_from_text, unit_caption
+    from finance_context.context.measure import (
+        compound_measure,
+        currency_code_from_text,
+        unit_caption,
+    )
 
     caption = unit_caption(text)
     if caption is None:
@@ -103,6 +129,8 @@ def unit_kind_from_text(text: str | None) -> str | None:
         return "count"
     if "%" in blob or blob in {"per year", "of margin"}:
         return "rate"
+    if compound := compound_measure(caption):
+        return compound.unit
     if currency_code_from_text(caption):
         return "money"
     if any(token in blob for token in ("year", "month", "day", "veh", "mw", "count")):
