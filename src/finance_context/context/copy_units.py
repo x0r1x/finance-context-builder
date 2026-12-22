@@ -16,35 +16,39 @@ from finance_context.context.measure import (
     is_physical_unit_caption,
     parse_measure,
 )
-from finance_context.context.series import normalize_value, scale_factor_for
+from finance_context.context.series import excludes_measure, normalize_value, scale_factor_for
 from finance_context.graph.models import FormulaLink
 from finance_context.graph.value_sources import matching_numeric_caches, value_sources
 from finance_context.layout.units import annotated_unit_caption
 from finance_context.models.context import BlockRow
 from finance_context.models.observation import Observation, ObservationUnit
-from finance_context.store.fs import read_parquet_dicts
+from finance_context.store.fs import cache_columns, read_parquet_dicts
 
 _LOGGER = logging.getLogger("finance_context.pipeline")
 
 
-def copy_caches(path: Path, links: Sequence[FormulaLink]) -> tuple[dict, dict[str, str]]:
-    """Fetch only required cache/format rows, then verify even older graph claims."""
+def cached_cells(path: Path, refs: Sequence[str]) -> list[dict]:
+    """Читаем только выбранные физические позиции, включая тип в новых публикациях."""
     wanted: dict[str, set[str]] = {}
-    for link in links:
-        for ref in (link.cell, *link.refs):
-            sheet, sep, addr = ref.rpartition("!")
-            if sep:
-                wanted.setdefault(sheet, set()).add(addr)
+    for ref in refs:
+        sheet, sep, addr = ref.rpartition("!")
+        if sep:
+            wanted.setdefault(sheet, set()).add(addr)
     if not wanted:
-        return {}, {}
+        return []
     where = " OR ".join("(sheet = ? AND addr = ANY(?))" for _ in wanted)
     params = [item for sheet, addrs in wanted.items() for item in (sheet, sorted(addrs))]
-    rows = read_parquet_dicts(
+    return read_parquet_dicts(
         path,
-        ["sheet", "addr", "cached_value", "number_format", "formula_raw"],
+        cache_columns(path, ["sheet", "addr", "cached_value", "number_format", "formula_raw"]),
         where=where,
         params=params,
     )
+
+
+def copy_caches(path: Path, links: Sequence[FormulaLink]) -> tuple[dict, dict[str, str]]:
+    """Повторно проверяем происхождение, в том числе у старых публикаций."""
+    rows = cached_cells(path, [ref for link in links for ref in (link.cell, *link.refs)])
     by_cell = {f"{row['sheet']}!{row['addr']}": row for row in rows}
     confirmed = value_sources(
         path.parent.parent,
@@ -118,6 +122,9 @@ def copy_cell_accepts(
     factor: int | None,
 ) -> bool:
     """True when this hop can sit in front of a later money unit."""
+    if excludes_measure(cache):
+        logging.getLogger("finance_context.pipeline").info("copy_skip reason=non_numeric_hop")
+        return False
     if rows:
         return all(_compatible(row, cache, currency, scale, factor) for row in rows)
     return not _format_conflicts(
@@ -141,6 +148,9 @@ def inherit_copy_unit(
         return
     if target.normalized_value is None and any(c.role == "unit" for c in target_row.cells):
         _LOGGER.info("copy_skip reason=unresolved_target_unit")
+        return
+    if excludes_measure(target_cache) or excludes_measure(source_cache):
+        logging.getLogger("finance_context.pipeline").info("copy_skip reason=non_numeric_cache")
         return
     raw = target_cache.get("cached_value")
     original = source_cache.get("cached_value")

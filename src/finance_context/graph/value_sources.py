@@ -7,6 +7,7 @@ from pathlib import Path
 from finance_context.excel.a1 import format_addr
 from finance_context.formulas.csr import canonical_sheets
 from finance_context.formulas.engine import FormulaEngine
+from finance_context.store.fs import cache_columns
 
 _LOGGER = logging.getLogger("finance_context.pipeline")
 
@@ -25,8 +26,7 @@ def _copy_ref(node: dict, sheet: str, names: dict[str, str]) -> str | None:
     return _ref(node, sheet, names)
 
 
-# Cell IR stores caches as text without their Excel types. Conservatively
-# exclude error-like values from confirmation, even for identical branches.
+# Старые публикации не хранят тип. Строки, похожие на ошибки, не доказывают копию.
 _EXCEL_ERROR_CACHE = {
     "#NULL!", "#DIV/0!", "#VALUE!", "#REF!", "#NAME?", "#NUM!", "#N/A",
     "#GETTING_DATA", "#GETTING_DATA!", "#SPILL!", "#CALC!", "#FIELD!", "#BLOCKED!",
@@ -36,21 +36,24 @@ _EXCEL_ERROR_CACHE = {
 
 def _cached_values(
     rows: Iterable[dict], wanted: set[str],
-) -> tuple[dict[str, str], set[str]]:
+) -> tuple[dict[str, str], set[str], dict[str, str]]:
     found = {}
     sheets = set()
+    types = {}
     for row in rows:
         sheets.add(row["sheet"])
         value = row.get("cached_value")
         cell = f"{row['sheet']}!{row['addr']}"
         if cell in wanted and isinstance(value, str):
             found[cell] = value
-    return found, sheets
+            kind = row.get("cache_type")
+            if kind:
+                types[cell] = "str" if kind in {"inlineStr", "s"} else kind
+    return found, sheets, types
 
 
 def _is_condition_text(value: str) -> bool:
-    # IR does not distinguish a number from text that looks numeric. Restrict
-    # equality to unambiguous alphabetic labels.
+    # У старых публикаций тип не известен, условие доказываем только по словам.
     return value.isalpha() and value.casefold() not in {
         "true", "false", "inf", "infinity", "nan", "snan",
     }
@@ -108,7 +111,8 @@ def _cache_rows(book: Path) -> Iterator[dict]:
 
     path = book / 'ir' / 'cells.parquet'
     if path.is_file():
-        for batch in pq.ParquetFile(path).iter_batches(columns=['sheet', 'addr', 'cached_value']):
+        fields = cache_columns(path, ["sheet", "addr", "cached_value"])
+        for batch in pq.ParquetFile(path).iter_batches(columns=fields):
             yield from batch.to_pylist()
 
 
@@ -165,10 +169,14 @@ def value_sources(
             wanted.update(target for target in choices if target is not None)
     if not wanted:
         return direct
-    cached, sheets = _cached_values(cells if cells is not None else _cache_rows(book), wanted)
+    rows = cells if cells is not None else _cache_rows(book)
+    cached, sheets, types = _cached_values(rows, wanted)
     for cell, (left, right, (yes, no)) in conditional.items():
         a, b = cached.get(left, ""), cached.get(right, "")
         result = cached.get(cell, "")
+        if any(types.get(ref) == "e" for ref in (left, right, cell)):
+            logging.getLogger("finance_context.pipeline").info("source_skip reason=error_cache")
+            continue
         if any(_is_error_cache(value) for value in (result, a, b)):
             continue
         if yes is not None and yes == no:
@@ -191,7 +199,15 @@ def value_sources(
         if target.rpartition("!")[0] not in sheets:
             _LOGGER.info("copy_source_skip reason=unconfirmed_sheet")
             continue
-        if _cache_conflicts(cached.get(cell, ""), cached.get(target, "")):
+        kind, origin = types.get(cell), types.get(target)
+        if "e" in (kind, origin) or (kind and origin and kind != origin):
+            logging.getLogger("finance_context.pipeline").info("source_skip reason=cache_type")
+            continue
+        result, source = cached.get(cell, ""), cached.get(target, "")
+        if kind == origin == "str" and result != source:
+            logging.getLogger("finance_context.pipeline").info("source_skip reason=cache_text")
+            continue
+        if _cache_conflicts(result, source):
             _LOGGER.info("copy_source_skip reason=conflicting_caches")
             continue
         proven[cell] = target

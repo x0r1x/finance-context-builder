@@ -6,6 +6,7 @@ that list. They are not a second cell catalog.
 
 from __future__ import annotations
 
+import logging
 import math
 
 from finance_context.layout.cells import parse_number
@@ -54,6 +55,18 @@ def normalize_value(text: str | None, factor: int | None) -> str | None:
     if not math.isfinite(scaled):
         return None
     return format_number(scaled)
+
+
+def excludes_measure(cell: dict, *, allow_plain_text: bool = False) -> bool:
+    """Флаги, ошибки и числоподобные строки не подтверждают размерность суммы."""
+    kind = cell.get("cache_type")
+    # Введённые как текст числа проходят штатный разбор групп и запятой.
+    if allow_plain_text and kind in ("s", "inlineStr"):
+        logging.getLogger("finance_context.pipeline").info("cache_parse reason=unscaled_input")
+        return False
+    if kind in (None, "n"):
+        return False
+    return kind in ("b", "e") or _parse_number(cell.get("cached_value") or "") is not None
 
 
 def normalize_series(values: list[str | None], factor: int | None) -> list[str | None]:

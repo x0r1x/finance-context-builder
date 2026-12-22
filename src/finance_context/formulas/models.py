@@ -47,6 +47,7 @@ _IR_CELL_FIELDS = (
     "style_indent",
     "outline_level",
     "col_outline_level",
+    "cache_type",
 )
 _IR_CELL_FIELD_SET = frozenset(_IR_CELL_FIELDS)
 _shared_sheets: dict[str, str] = {}
@@ -76,6 +77,7 @@ class IrCell:
     style_indent: int | None = None
     outline_level: int | None = None
     col_outline_level: int | None = None
+    cache_type: str | None = None
 
     def __post_init__(self) -> None:
         self.sheet = _share_sheet(self.sheet)
@@ -130,6 +132,7 @@ def as_ir_cell(value: IrCell | Mapping[str, Any]) -> IrCell:
         style_indent=_opt_int(value.get("style_indent")),
         outline_level=_opt_int(value.get("outline_level")),
         col_outline_level=_opt_int(value.get("col_outline_level")),
+        cache_type=_opt_text(value.get("cache_type")),
     )
 
 
@@ -156,6 +159,7 @@ def cell_parquet_row(cell: IrCell) -> tuple[object, ...]:
         cell.number_format,
         cell.comment,
         ast_json_text(cell.ast_json),
+        cell.cache_type,
     )
 
 

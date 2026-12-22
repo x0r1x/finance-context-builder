@@ -6,9 +6,14 @@ import logging
 from collections.abc import Callable, Collection, Sequence
 from pathlib import Path
 
-from finance_context.context.copy_units import copy_caches, copy_cell_accepts, inherit_copy_unit
+from finance_context.context.copy_units import (
+    cached_cells,
+    copy_caches,
+    copy_cell_accepts,
+    inherit_copy_unit,
+)
 from finance_context.context.measure import has_currency_pair
-from finance_context.context.series import scale_factor_for
+from finance_context.context.series import excludes_measure, scale_factor_for
 from finance_context.excel.a1 import format_addr, parse_addr, value_coord
 from finance_context.graph.models import FormulaLink
 from finance_context.graph.value_sources import populated_caches_agree
@@ -59,6 +64,24 @@ def build_observations(
     selected = found[:limit]
     if cell_cache is not None:
         _inherit_copy_units(context, axes, selected, by_cell.values(), cell_cache)
+        # В смешанном ряду единица строки относится только к числовым соседям.
+        ambiguous = [
+            item for item, _ in selected
+            if item.value is not None and item.normalized_value is None
+            and (item.unit.kind is not None or item.scale_factor is not None)
+        ]
+        if ambiguous:
+            rows = cached_cells(cell_cache, [_cell_id(item) for item in ambiguous])
+            protected = {
+                f"{r['sheet']}!{r['addr']}" for r in rows if excludes_measure(r)
+            }
+            for item in ambiguous:
+                if _cell_id(item) in protected:
+                    logging.getLogger("finance_context.pipeline").info(
+                        "observation_unit_skip reason=non_numeric_cache"
+                    )
+                    item.unit = ObservationUnit()
+                    item.scale_factor = None
     kept = [item for item, _row in selected]
     if precedent_depth > 0 and precedents is not None:
         labels = _row_labels(context)

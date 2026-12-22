@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import fcntl
 import json
+import logging
 import os
 import tempfile
 from collections.abc import Callable, Iterable, Iterator, Sequence
@@ -365,7 +366,36 @@ RAW_CELL_TYPES = (
     ("style_indent", "INTEGER"),
     ("outline_level", "INTEGER"),
     ("col_outline_level", "INTEGER"),
+    ("cache_type", "VARCHAR"),
 )
+
+
+def raw_needs_reparse(raw: Path) -> bool:
+    """Без типа исходной ячейки кэш нельзя использовать для новой сборки."""
+    cells = raw / "cells.parquet"
+    meta = raw / "workbook.json"
+    if not cells.is_file() and not meta.is_file():
+        return False
+    logger = logging.getLogger("finance_context.pipeline")
+    if not cells.is_file() or not meta.is_file():
+        logger.warning("cache_rebuild reason=incomplete_raw")
+        return True
+    try:
+        if "cache_type" in pq.read_schema(cells).names:
+            return False
+    except pa.ArrowInvalid:
+        logger.warning("cache_rebuild reason=invalid_raw_schema")
+        return True
+    logger.info("cache_rebuild reason=missing_excel_types")
+    return True
+
+
+def cache_columns(path: Path, fields: Sequence[str]) -> list[str]:
+    """У старой публикации нет исходного типа. Не восстанавливаем его по цифрам."""
+    if "cache_type" in pq.read_schema(path).names:
+        return [*fields, "cache_type"]
+    logging.getLogger("finance_context.pipeline").info("cache_type_skip reason=legacy_schema")
+    return list(fields)
 
 
 def write_cells_parquet(path: Path, rows: list[dict[str, Any]]) -> None:
@@ -373,7 +403,7 @@ def write_cells_parquet(path: Path, rows: list[dict[str, Any]]) -> None:
     write_parquet(
         path,
         RAW_CELL_TYPES,
-        [tuple(row[col] for col in _CELL_COLUMNS) for row in rows],
+        [tuple(row[col] for col in _CELL_COLUMNS) + (row.get("cache_type"),) for row in rows],
         row_group_rows=0,
     )
 

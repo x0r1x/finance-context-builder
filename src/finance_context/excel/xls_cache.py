@@ -150,6 +150,10 @@ def _from_xlrd(cell: xlrd.sheet.Cell, xls_datemode: int, xlsx_1904: bool) -> _Ca
     if cell.ctype in {xlrd.XL_CELL_EMPTY, xlrd.XL_CELL_BLANK}:
         return _Cache("empty", "")
     if cell.ctype == xlrd.XL_CELL_TEXT:
+        # xlrd передаёт пустой результат формулы как текст нулевой длины.
+        if cell.value == "":
+            _LOGGER.info("xls_cache_skip reason=empty_text")
+            return _Cache("empty", "")
         return _Cache("text", str(cell.value))
     if cell.ctype == xlrd.XL_CELL_BOOLEAN:
         return _Cache("bool", "1" if cell.value else "0")
@@ -184,6 +188,9 @@ def _serial_in_system(value: float, *, xls_1904: bool, xlsx_1904: bool) -> float
 
 def _same(element: etree._Element, desired: _Cache, sst: list[str]) -> bool:
     current = _current(element, sst)
+    if desired.kind == "empty" and find_child(element, "v") is not None:
+        _LOGGER.info("xls_cache_replace reason=empty_source")
+        return False
     if current.kind != desired.kind:
         return False
     if desired.kind == "number":

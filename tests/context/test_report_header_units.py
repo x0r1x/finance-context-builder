@@ -2074,6 +2074,157 @@ def test_sheet_spelling_in_proven_copy_chain(
 
 
 @pytest.mark.parametrize("stream", [False, True])
+@pytest.mark.parametrize("date1904", [False, True])
+def test_boolean_caches_never_become_amounts(tmp_path: Path, stream: bool, date1904: bool):
+    from xml.etree import ElementTree
+    from zipfile import ZipFile
+
+    serials = ("0", "59", "60", "61", "61.5")
+    dates = SheetSpec("Dates", [
+        CellSpec(f"{col}{row}", value, type="n", style=style)
+        for row, value in enumerate(serials, 1)
+        for style, col in enumerate("ABC")
+    ])
+    source = build_xlsx(tmp_path / "flags.xlsx", date1904=date1904, sheets=[
+        SheetSpec("Plan", [
+            _text("E3", "тыс. руб."), *_ruler(8, "B", "DEFG"),
+            _text("B9", "Продажи в регионе"),
+            CellSpec("D9", "1", type="b"), CellSpec("E9", "0", type="b"),
+            CellSpec("F9", "1", formula="1=1", type="b"),
+            CellSpec("G9", "0", formula="1=2", type="b"),
+            _text("B10", "Продажи оптом"),
+            CellSpec("D10", "1", formula="2-1", type="n"),
+            CellSpec("E10", "0", formula="1-1", type="n"),
+            CellSpec("G10", "#N/A", formula="NA()", type="e"),
+            _text("B11", "Продажи в розницу"),
+            CellSpec("D11", "0", formula="1=2", type="b"),
+            CellSpec("E11", "1", type="n"), CellSpec("F11", "0", type="n"),
+            _text("B12", "Продажи за период"),
+            CellSpec("D12", "0", type="n"), CellSpec("E12", "1", type="n"),
+            _text("B13", "Продажи flag"),
+            CellSpec("D13", "1"), CellSpec("E13", "0"),
+            _text("B14", "Продажи всего"), CellSpec("D14", "12", type="n"),
+            _text("B15", "Продажи номер периода"),
+            CellSpec("D15", "0"), CellSpec("E15", "1"),
+            _text("B16", "Продажи по коду"),
+            CellSpec("D16", "1", formula='"1"', type="str"),
+            CellSpec("E16", "0", formula='"0"', type="str"),
+            CellSpec("F16", formula='""', type="str", empty_cache=True),
+            CellSpec("G16", formula="D10"),
+            _text("B17", "Продажи по ссылке"),
+            CellSpec("D17", "1", formula="D10", type="str"),
+            CellSpec("E17", "1", formula="D9", type="b"),
+            CellSpec("F17", "1", formula="D10", type="n"),
+            CellSpec("G17", "0", formula="E10", type="n"),
+            _text("B18", "Продажи по коду текстом"),
+            _text("D18", "0"), CellSpec("E18", "1", type="n"),
+            CellSpec("F18", "0", formula="D18", type="str"),
+            CellSpec("G18", "0", formula="F18", type="str"),
+        ]),
+        dates,
+    ], num_formats={164: "yyyy-mm-dd", 165: "[>=61]yyyy-mm-dd;0"}, cell_xfs=[0, 164, 165])
+    with ZipFile(source) as book:
+        xml = ElementTree.fromstring(book.read("xl/worksheets/sheet1.xml"))
+    cells = {c.get("r"): c for c in xml.iterfind(".//{*}c")}
+    for addr, typ, raw, formula in [
+        ("D9", "b", "1", None), ("E9", "b", "0", None),
+        ("F9", "b", "1", "1=1"), ("G9", "b", "0", "1=2"),
+        ("D10", "n", "1", "2-1"), ("E10", "n", "0", "1-1"),
+        ("G10", "e", "#N/A", "NA()"), ("D11", "b", "0", "1=2"),
+        ("E11", "n", "1", None), ("F11", "n", "0", None),
+        ("D12", "n", "0", None), ("E12", "n", "1", None),
+        ("D14", "n", "12", None),
+        ("D16", "str", "1", '"1"'), ("E16", "str", "0", '"0"'),
+        ("F16", "str", "", '""'), ("G16", None, None, "D10"),
+        ("D17", "str", "1", "D10"), ("E17", "b", "1", "D9"),
+        ("F17", "n", "1", "D10"), ("G17", "n", "0", "E10"),
+    ]:
+        cell = cells[addr]
+        assert (cell.get("t"), cell.findtext("{*}v"), cell.findtext("{*}f")) == (typ, raw, formula)
+    settings, dest = _publish_copy_chain(tmp_path, source, stream, columnar=stream)
+    shared = shared_book_dir(tmp_path, _JOB)
+    context = json.loads((dest / "context" / "context.json").read_text(encoding="utf-8"))
+    row, = [r for b in context["blocks"] for r in b["rows"] if r["label"] == "Продажи в регионе"]
+    assert row["scale_factor"] is None
+    with TestClient(create_app(settings)) as client:
+        response = client.get(
+            f"/v1/context-jobs/{_JOB}/observations", params={"q": "Продажи", "limit": 48}
+        )
+        response.raise_for_status()
+        items = {x["source"]["cell"]: x for x in response.json()["observations"]}
+    for addr in ("D9", "E9", "F9", "G9", "D11"):
+        item = items[addr]
+        assert item["value"] == ("TRUE" if addr in ("D9", "F9") else "FALSE")
+        assert item["value_status"] == "cached"
+        assert item["normalized_value"] is None
+        assert item["scale_factor"] is None and item["unit"]["currency"] is None
+    assert items["F9"]["formula"]["text"] == "1=1"
+    for addr, value in (("D16", "1"), ("E16", "0"), ("D17", "1"),
+                        ("D18", "0"), ("F18", "0"), ("G18", "0")):
+        item = items[addr]
+        assert item["value"] == value and item["value_status"] == "cached"
+        assert item["normalized_value"] is None
+        assert item["scale_factor"] is None and item["unit"]["currency"] is None
+    for addr in ("F16", "G16"):
+        assert items[addr]["value_status"] == "empty"
+        assert items[addr]["formula"]["text"] is not None
+    assert items["G10"]["scale_factor"] is None
+    assert items["E17"]["value"] == "TRUE" and items["E17"]["scale_factor"] is None
+    assert items["F17"]["normalized_value"] == items["E18"]["normalized_value"] == "1000"
+    graph = json.loads((dest / "graph" / "graph.json").read_text(encoding="utf-8"))
+    links = {item["cell"]: item for item in graph["links"]}
+    assert "Plan!D10" in links["Plan!D17"]["refs"]
+    assert links["Plan!D17"].get("value_source_cell") is None
+    assert links["Plan!E17"]["value_source_cell"] == "Plan!D9"
+    assert links["Plan!F17"]["value_source_cell"] == "Plan!D10"
+    assert links["Plan!F18"]["value_source_cell"] == "Plan!D18"
+    assert links["Plan!G18"]["value_source_cell"] == "Plan!F18"
+    assert links["Plan!G16"]["value_source_cell"] == "Plan!D10"
+    assert not response.json()["truncated"]
+    assert len(items) == len(response.json()["observations"])
+    assert items["D13"]["scale_factor"] is None
+    assert items["D15"]["scale_factor"] is None
+    assert items["D14"]["normalized_value"] == "12000"
+    for addr in ("D10", "E11", "E12"):
+        assert items[addr]["normalized_value"] == "1000"
+        assert items[addr]["unit"]["currency"] == "RUB"
+    for addr in ("E10", "F11", "D12"):
+        assert items[addr]["value_status"] == "zero_explicit"
+        assert items[addr]["normalized_value"] == "0"
+        assert items[addr]["scale_factor"] == 1000
+    assert items["F10"]["value_status"] == "empty"
+    assert items["G10"]["value"] == "#N/A"
+    from finance_context.layout.stage import _load_layout_sheet_cells
+
+    _, sheets = _load_layout_sheet_cells(shared)
+    for stage in ("raw", "ir"):
+        records = pq.read_table(shared / stage / "cells.parquet").to_pylist()
+        dates_by_cell = {
+            r["addr"]: (r["cache_type"], r["cached_value"]) for r in records
+            if r["sheet"] == "Dates"
+        }
+        assert dates_by_cell == {
+            f"{col}{row}": ("n", value)
+            for row, value in enumerate(serials, 1) for col in "ABC"
+        }
+    for records in (
+        pq.read_table(shared / "raw" / "cells.parquet").to_pylist(),
+        pq.read_table(shared / "ir" / "cells.parquet").to_pylist(),
+        sheets["Plan"],
+    ):
+        typed = {
+            r["addr"]: (r["cache_type"], r["cached_value"]) for r in records
+            if r["sheet"] == "Plan"
+        }
+        assert typed["D9"] == typed["F9"] == ("b", "TRUE")
+        assert typed["E9"] == typed["G9"] == ("b", "FALSE")
+        assert typed["D10"] == ("n", "1") and typed["E10"] == ("n", "0")
+        assert typed["G10"] == ("e", "#N/A")
+        assert typed["D16"] == ("str", "1") and typed["E16"] == ("str", "0")
+        assert typed["F16"] == ("str", "") and typed["G16"] == (None, None)
+
+
+@pytest.mark.parametrize("stream", [False, True])
 def test_pair_publication(tmp_path: Path, stream: bool):
     from tests.context.test_hints import PAIR_CASES
 

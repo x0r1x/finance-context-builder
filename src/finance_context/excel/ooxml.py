@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import logging
 import posixpath
 import zipfile
 from collections.abc import Sequence
@@ -11,6 +12,7 @@ from lxml import etree
 from finance_context.errors import ContextError
 from finance_context.excel.a1 import format_addr, parse_addr, shift_formula
 from finance_context.excel.models import (
+    BOOLEAN_CACHES,
     CellPresence,
     DefinedName,
     RawCell,
@@ -75,6 +77,7 @@ class _PendingCell:
     formula: str | None
     shared_si: int | None
     cached: str | None
+    cache_type: str | None
     hidden: bool
     number_format: str | None
     comment: str | None
@@ -517,6 +520,7 @@ def _parse_sheet(
                 addr=item.addr,
                 formula_raw=formula or None,
                 cached_value=item.cached,
+                cache_type=item.cache_type,
                 hidden=item.hidden,
                 number_format=item.number_format,
                 comment=item.comment,
@@ -718,6 +722,7 @@ def _pending_from_cell(
             formula=formula,
             shared_si=shared_si,
             cached=cached,
+            cache_type=(cell_el.get("t") or "n") if cached is not None else None,
             hidden=hidden,
             number_format=number_format,
             comment=comment,
@@ -738,9 +743,25 @@ def _cached_value(cell_el: etree._Element, sst: list[str]) -> str | None:
         text = "".join(node.text or "" for node in iter_local(is_el, "t"))
         return text or None
     v_el = find_child(cell_el, "v")
-    if v_el is None or v_el.text is None:
+    if v_el is None:
+        return None
+    if v_el.text is None:
+        # Пустая строка формулы отличается от отсутствующего результата.
+        if cell_type == "str":
+            logging.getLogger("finance_context.pipeline").debug("cache_read reason=empty_string")
+            return ""
         return None
     raw = v_el.text
+    if cell_type == "b":
+        # Только тип XML позволяет отличить логический кэш от денежного нуля.
+        value = BOOLEAN_CACHES.get(raw.strip().casefold())
+        if value is None:
+            logging.getLogger("finance_context.pipeline").warning(
+                "cache_skip reason=invalid_boolean"
+            )
+            return None
+        logging.getLogger("finance_context.pipeline").debug("cache_read reason=boolean")
+        return value
     if cell_type == "s":
         try:
             idx = int(raw)
@@ -1036,6 +1057,7 @@ def _parse_sheet_stream(
                             built.style_indent,
                             built.outline_level,
                             built.col_outline_level,
+                            built.cache_type,
                         )
                     )
                     if si is not None and own is None and si not in masters:

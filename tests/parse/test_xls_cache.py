@@ -66,10 +66,17 @@ def test_overlay_restores_numbers_text_bool_date_and_formula_cache(tmp_path: Pat
     cached = _cells(xlsx_path)
     assert cached[("Inputs", "A1")] == "Объем закупок полувагонов"
     assert float(cached[("Inputs", "B1")] or "nan") == _PRECISE
-    assert cached[("Inputs", "C1")] == "1"
+    from xml.etree import ElementTree
+
+    with open_xlsx_zip(xlsx_path) as archive:
+        sheet_xml = ElementTree.fromstring(archive.read("xl/worksheets/sheet1.xml"))
+    flag = sheet_xml.find(".//{*}c[@r='C1']")
+    assert flag is not None and flag.get("t") == "b" and flag.findtext("{*}v") == "1"
+    assert cached[("Inputs", "C1")] == "TRUE"
     assert float(cached[("Inputs", "D1")] or "nan") == serial
     # xlwt stores the formula with an empty cache. The invented xlsx value is removed.
     assert cached[("Inputs", "E1")] is None
+    assert sheet_xml.find(".//{*}c[@r='E1']/{*}v") is None
     assert _formulas(xlsx_path)[("Inputs", "E1")] == "1+1"
 
 
