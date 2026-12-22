@@ -859,6 +859,19 @@ def test_quarter_groups_do_not_fill_missing_quarters_or_blank_column():
             ], (merged, quarters)
 
 
+def test_named_months_need_one_local_quarter():
+    cells = [_c("Plan", "B8", "Продажи"), _c("Plan", "J7", "99")]
+    for col, year, name in zip("EFHI", (2024, 2024, 2024, 2025),
+                               ("Jan", "Feb", "Jan", "Feb"), strict=True):
+        cells.extend([
+            _c("Plan", f"{col}6", f"1 кв. {year}"),
+            _c("Plan", f"{col}7", name),
+            _c("Plan", f"{col}8", "5"),
+        ])
+    periods = {p.col: p.period_key for a in detect_layout(cells).sheets[0].axes for p in a.periods}
+    assert periods == {5: "2024-01", 6: "2024-02", 8: "2024Q1", 9: "2025Q1"}
+
+
 def test_quarter_banner_does_not_replace_months():
     cells = [_c("Plan", "B9", "Продажи")]
     for i, col in enumerate("EFGHIJ"):
