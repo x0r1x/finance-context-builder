@@ -50,7 +50,9 @@ def _amount(
 
 
 @pytest.mark.parametrize("stream", [False, True])
-@pytest.mark.parametrize("case", ["months", "bare", "roman", "missing", "reversed", "shifted"])
+@pytest.mark.parametrize(
+    "case", ["months", "bare", "roman", "missing", "reversed", "shifted", "annual_quarters"]
+)
 def test_compound_calendar_publication(
     tmp_path: Path, stream: bool, case: str,
 ) -> None:
@@ -61,7 +63,15 @@ def test_compound_calendar_publication(
     cells = [_text(f"B{row}", "Продажи")]
     merges = []
     expected = {}
-    if case == "months":
+    if case == "annual_quarters":
+        for i, col in enumerate("EFG"):
+            year = 2026 - i
+            cells.extend([
+                _text(f"{col}{top}", f"3 кв. {year}"),
+                CellSpec(f"{col}{row}", str(50 + i)),
+            ])
+            expected[f"{col}{row}"] = (f"{year}Q3", str(50 + i))
+    elif case == "months":
         for i, month in enumerate(("Jan", "Feb", "Mar", "Apr", "May", "Jun")):
             col = "EFGHIJ"[i]
             cells.extend([

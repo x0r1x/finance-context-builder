@@ -365,6 +365,16 @@ def test_year_row_over_marker_tagged_quarter_keeps_the_marker() -> None:
     assert marker_token(hit.variant) == "план"
 
 
+@pytest.mark.parametrize("number", range(1, 5))
+@pytest.mark.parametrize("years", [(2024, 2025), (2026, 2025, 2024)])
+def test_same_quarter_in_different_years_keeps_its_number(number, years) -> None:
+    keys = [f"{year}Q{number}" for year in years]
+    grain = infer_grain(keys)
+    assert grain == "quarter"
+    assert [apply_grain(key, grain) for key in keys] == keys
+    assert infer_grain([f"{year}-01-01" for year in years]) == "year"
+
+
 def test_sparse_quarter_and_half_keys_keep_their_identity() -> None:
     quarters = ["2025Q1", "2025Q3", "2026Q1"]
     grain = infer_grain(quarters)
