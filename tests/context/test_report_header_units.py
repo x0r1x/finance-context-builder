@@ -1443,13 +1443,14 @@ def reordered_copy_chain_book(tmp_path_factory: pytest.TempPathFactory) -> Path:
 
 
 def _publish_copy_chain(
-    tmp_path: Path, source: Path, stream: bool, *, columnar: bool = True,
+    tmp_path: Path, source: Path, stream: bool, *, columnar: bool | None = None,
 ) -> tuple[Settings, Path]:
     settings = Settings(
         data_dir=tmp_path, embedded_worker=False, _env_file=None,
         minio_endpoint="", minio_bucket="", minio_access_key="", minio_secret_key=None,
-        layout_columnar_facts=columnar,
+        layout_columnar_facts=stream if columnar is None else columnar,
         parse_streaming=stream, graph_stream=stream, json_stream=stream,
+        redis_url=f"unix://{tmp_path}/unused.sock",
     )
     dest = session_job_dir(tmp_path, _JOB)
     shared = shared_book_dir(tmp_path, _JOB)
@@ -1946,6 +1947,130 @@ def test_active_dimensions_veto_money_banner(tmp_path: Path, stream: bool):
             assert row["scale_factor"] is None
             if kind != "price":
                 assert row["hints"]["currency"] is None
+
+
+@pytest.mark.parametrize("stream", [False, True])
+@pytest.mark.parametrize("reverse", [False, True])
+@pytest.mark.parametrize("case", [
+    "exact", "fold", "cycle", "self", "mismatch", "space", "if", "else", "usd", "own",
+    "missing", "error", "unknown", "leading",
+])
+def test_sheet_spelling_in_proven_copy_chain(
+    tmp_path: Path, case: str, stream: bool, reverse: bool,
+):
+    name = {"space": "Data Set ", "leading": " Data Set"}.get(case, "Data Set")
+    spelling = name if case == "exact" else name.swapcase()
+    anchor = "'mID'!D9" if case == "cycle" else None
+    if case == "self":
+        anchor = "'data set'!D9"
+    middle = f"'{spelling}'!D9"
+    if case in {"if", "else", "unknown"}:
+        middle = f'IF(taIL!B2=tail!B3,{middle},tail!D9)'
+    origin = "13" if case == "cycle" else "2"
+    value = "7" if case == "mismatch" else origin
+    cache = {"missing": None, "error": "#N/A"}.get(case, value)
+    test = CellSpec("B2", "2") if case == "unknown" else _text("B2", "Да")
+    sheets = [
+        SheetSpec(name, [
+            *_ruler(8, "B", "DEF"), _text("B9", "Долг (тыс. руб.)"),
+            CellSpec("D9", origin, formula=anchor),
+            CellSpec("E9", "3"), CellSpec("F9", "4"),
+        ]),
+        SheetSpec("Mid", [
+            *_ruler(8, "B", "DEF"), _text("B9", "Обязательства"),
+            CellSpec("D9", cache, formula=middle, style=1 if case == "usd" else None,
+                     type="e" if case == "error" else None),
+            CellSpec("E9", "3"), CellSpec("F9", "4"),
+        ]),
+        SheetSpec("Tail", [
+            test, _text("B3", "Нет" if case == "else" else "Да"),
+            *_ruler(8, "B", "DEF"), _text("B9", "Копия долга"),
+            CellSpec("D9", value, formula="Mid!D9" if case == "exact" else "mid!D9",
+                     style=1 if case == "own" else None),
+            CellSpec("E9", "3"), CellSpec("F9", "4"),
+        ]),
+    ]
+    if case in {"space", "leading"}:
+        sheets.append(SheetSpec("Data Set", [CellSpec("D9", "9")]))
+    source = build_xlsx(
+        tmp_path / "chain.xlsx", sheets=sheets[::-1] if reverse else sheets,
+        cell_xfs=[0, 164], num_formats={164: '0.00 "USD"'},
+    )
+    settings, dest = _publish_copy_chain(tmp_path, source, stream)
+    context = json.loads((dest / "context/context.json").read_text(encoding="utf-8"))
+    units = {
+        row["sheet"]: (row["hints"].get("currency"), row["scale_factor"])
+        for block in context["blocks"] for row in block["rows"] if row["row"] == 9
+    }
+    assert units[name] == ("RUB", 1000)
+    assert units["Mid"] == ("USD" if case == "usd" else None, None)
+    assert units["Tail"] == ("USD" if case == "own" else None, None)
+    graph = json.loads((dest / "graph" / "graph.json").read_text(encoding="utf-8"))
+    links = {item["cell"]: item for item in graph["links"]}
+    assert links["Mid!D9"]["formula"] == middle
+    assert f"{name}!D9" in links["Mid!D9"]["refs"]
+    assert links["Tail!D9"]["refs"] == ["Mid!D9"]
+    assert links["Tail!D9"].get("value_source_cell") == (None if case == "error" else "Mid!D9")
+    expected = {
+        "mismatch": None, "else": "Tail!D9", "error": None, "unknown": None,
+    }.get(case, f"{name}!D9")
+    assert links["Mid!D9"].get("value_source_cell") == expected
+    if case == "self":
+        assert links[f"{name}!D9"].get("value_source_cell") is None
+    with TestClient(create_app(settings)) as client:
+        trace = client.get(f"/v1/context-jobs/{_JOB}/graph/trace", params={"from": "Tail!D9"})
+        trace.raise_for_status()
+        edges = {(edge["source"], edge["target"]) for edge in trace.json()["edges"]}
+        assert {("Tail!D9", "Mid!D9"), ("Mid!D9", f"{name}!D9")} <= edges
+        if case in {"space", "leading", "exact"}:
+            route = f"/v1/context-jobs/{_JOB}/graph/trace"
+            for addr, target in (("Mid!D9", f"{name}!D9"), (f"{name}!D9", "Mid!D9")):
+                direction = "precedents" if addr == "Mid!D9" else "dependents"
+                params = {"from": addr + "  ", "direction": direction}
+                result = client.get(route, params=params)
+                result.raise_for_status()
+                assert target in {node["node_id"] for node in result.json()["nodes"]}
+                markdown = client.get(route + ".md", params=params)
+                markdown.raise_for_status()
+                assert target in markdown.text
+        if case in {"space", "leading"}:
+            back = client.get(
+                f"/v1/context-jobs/{_JOB}/graph/trace",
+                params={"from": f"{name}!D9", "direction": "dependents"},
+            )
+            back.raise_for_status()
+            assert {node["node_id"] for node in back.json()["nodes"]} == {
+                f"{name}!D9", "Mid!D9", "Tail!D9",
+            }
+        route = f"/v1/context-jobs/{_JOB}/observations"
+        params = {"q": "Копия долга", "precedent_depth": 3, "limit": 24}
+        headers = {}
+        if case == "leading":
+            stale, _ = _legacy_observation_validator(
+                dest, shared_book_dir(tmp_path, _JOB), settings, row_key=None, period_id=None,
+                representation_version=3, **params,
+            )
+            headers = {"If-None-Match": stale}
+        response = client.get(route, params=params, headers=headers)
+        assert response.status_code == 200, response.text
+        assert not response.json()["truncated"]
+        if case == "leading":
+            headers = {"If-None-Match": response.headers["etag"]}
+            for request in (client.get, client.head):
+                assert request(route, params=params, headers=headers).status_code == 304
+        item, = [x for x in response.json()["observations"] if x["source"]["cell"] == "D9"]
+        assert item["value"] == value
+        assert item["period_id"] == "2023"
+        assert item["formula"]["text"] == ("Mid!D9" if case == "exact" else "mid!D9")
+        if case == "own":
+            assert item["unit"]["currency"] == "USD"
+            assert item["scale_factor"] is None and item["normalized_value"] == value
+        elif case in {"cycle", "self", "mismatch", "else", "usd", "missing", "error", "unknown"}:
+            assert item["normalized_value"] == value
+            assert item["unit"]["currency"] is None and item["scale_factor"] is None
+        else:
+            assert item["normalized_value"] == "2000"
+            assert item["unit"]["currency"] == "RUB" and item["scale_factor"] == 1000
 
 
 @pytest.mark.parametrize("stream", [False, True])
