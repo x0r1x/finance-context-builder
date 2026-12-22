@@ -8,6 +8,7 @@ from __future__ import annotations
 
 from pathlib import Path
 
+import pytest
 import xlsxwriter
 from tests.helpers.published import attach_streamed_rows
 
@@ -15,7 +16,8 @@ from finance_context.app.pipeline import Pipeline
 from finance_context.settings import Settings
 
 
-def test_text_numbers_do_not_abort_the_build(tmp_path: Path) -> None:
+@pytest.mark.parametrize("stream", [False, True])
+def test_text_numbers_do_not_abort_the_build(tmp_path: Path, stream: bool) -> None:
     source = tmp_path / "job" / "source" / "source.xlsx"
     source.parent.mkdir(parents=True)
     book = xlsxwriter.Workbook(str(source))
@@ -39,7 +41,11 @@ def test_text_numbers_do_not_abort_the_build(tmp_path: Path) -> None:
     book.close()
 
     document = attach_streamed_rows(
-        Pipeline(Settings(data_dir=tmp_path / "data", _env_file=None)).run(
+        Pipeline(Settings(
+            data_dir=tmp_path / "data", _env_file=None, minio_endpoint="",
+            parse_streaming=stream, json_stream=stream, graph_stream=stream,
+            layout_columnar_facts=stream,
+        )).run(
             tmp_path / "job",
             job_id="job",
             source_filename="book.xlsx",

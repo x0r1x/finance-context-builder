@@ -516,6 +516,7 @@ def _stream_one_block(
                     hints = RowHints()
                 if layout_row.unresolved_scale and hints.unit == "money":
                     hints.scale = None
+                allow_plain_text = not (hints.unit or hints.currency or hints.scale)
                 series_unit = hints.unit
                 series: list[RowSeries] = []
                 for axis_id, headers in views:
@@ -523,6 +524,7 @@ def _stream_one_block(
                     if layout_row.row in switches.get(sheet.name, ()):
                         row_headers = [header for header in headers if header.role == "value"]
                     fingerprint, exceptions, summary = _row_formula_and_numbers(
+                        allow_plain_text=allow_plain_text,
                         sheet_name=sheet.name,
                         row_num=layout_row.row,
                         layout_row=layout_row,
@@ -530,6 +532,7 @@ def _stream_one_block(
                         by_addr=block_cells,
                     )
                     values, statuses, normalized = _series_numbers(
+                        allow_plain_text=allow_plain_text,
                         sheet_name=sheet.name,
                         row_num=layout_row.row,
                         layout_row=layout_row,
@@ -731,6 +734,7 @@ def _block_views(
 
 def _series_numbers(
     *,
+    allow_plain_text: bool,
     sheet_name: str,
     row_num: int,
     layout_row: LayoutRow,
@@ -753,7 +757,7 @@ def _series_numbers(
             continue
         cell = _value_cell(sheet_name, layout_row, header, by_addr, row_num)
         cached = None if cell is None else cell.get("cached_value")
-        if cell and cached and excludes_measure(cell):
+        if cell and cached and excludes_measure(cell, allow_plain_text=allow_plain_text):
             unmeasured.append(len(values))
             values.append(str(cached))
             statuses.append("cached")
@@ -862,6 +866,7 @@ def _formula_neighbors(
 
 def _row_formula_and_numbers(
     *,
+    allow_plain_text: bool,
     sheet_name: str,
     row_num: int,
     layout_row: LayoutRow,
@@ -887,7 +892,9 @@ def _row_formula_and_numbers(
         if raw_first is None:
             raw_first = text
         raw_last = text
-        number = None if excludes_measure(cell) else parse_number(text)
+        if excludes_measure(cell, allow_plain_text=allow_plain_text):
+            continue
+        number = parse_number(text)
         if number is None:
             continue
         numbers.append(number)
