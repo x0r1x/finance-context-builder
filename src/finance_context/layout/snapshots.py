@@ -31,12 +31,14 @@ from finance_context.layout.units import is_unit_text
 
 
 def _name(cell, date1904, *, field=False):
-    from finance_context.context.measure import parse_measure
+    from finance_context.context.measure import is_currency_pair, parse_measure
 
     text = _label_piece(cell, date1904) if cell else None
     if (
         not text or is_entry_instruction(text)
-        or (is_unit_text(text) and not (field and parse_measure(text).unit == "money"))
+        or (is_unit_text(text) and not (
+            field and (parse_measure(text).unit == "money" or is_currency_pair(text))
+        ))
         or _SERVICE_MARK.fullmatch(text.strip())
         or _CHECK.search(text)
     ):
@@ -266,7 +268,11 @@ def snapshot_units(sheet, by_row, groups, blocks, physical_axes, date1904):
     An undated list has its own banner. In its absence each amount must
     independently prove that it has the denomination of the dated group.
     """
-    from finance_context.context.measure import bare_currency_matches, parse_measure
+    from finance_context.context.measure import (
+        bare_currency_matches,
+        is_currency_pair,
+        parse_measure,
+    )
 
     for anchor, measures in groups:
         first = measures[0]
@@ -282,7 +288,7 @@ def snapshot_units(sheet, by_row, groups, blocks, physical_axes, date1904):
             if block.kind == "timeline":
                 field = block.rows[0].section_path[-1]
                 measure = parse_measure(field)
-                if measure.unit == "money":
+                if measure.unit == "money" or is_currency_pair(field):
                     for row in block.rows:
                         unit = row.cells[0]
                         own = _text(_cell_at(by_row[row.row], unit.col), date1904)

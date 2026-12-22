@@ -1491,7 +1491,7 @@ def test_partial_units_require_consensus(currencies):
     chain = ["First!D9", "Last!D9"]
     views = {
         cell: [(Observation.model_construct(
-            value="12", unit=ObservationUnit(kind="money", currency=currency),
+            label="Сумма", value="12", unit=ObservationUnit(kind="money", currency=currency),
         ), None)]
         for cell, currency in zip(chain, currencies, strict=True)
     }
@@ -1907,3 +1907,110 @@ def test_conflicting_unit_columns_have_no_winner(
     assert row["scale_factor"] == (10**6 if other == "млн USD" else None)
     assert row["values"] == ["12"] * 3
     assert row["normalized_values"] == ["12000000" if other == "млн USD" else None] * 3
+
+
+@pytest.mark.parametrize("stream", [False, True])
+def test_active_dimensions_veto_money_banner(tmp_path: Path, stream: bool):
+    cases = [
+        ("Срок", '0" дней"', "30", None),
+        ("Отсрочка", '0" days";0" RUB"', "12", None),
+        ("Поставка", '0" RUB";0" шт."', "-5", None),
+        ("Остаток", '0" RUB";0" RUB";0" units"', "0", None),
+        ("Партия", '[>=10]0" units";0" RUB"', "12", None),
+        ("Выручка за 30 дней", '0" RUB";0" days"', "30", "money"),
+        ("Ставка", "0%", "0.5", "rate"),
+        ("Поступления", r"0\%", "30", "money"),
+        ("Курс USD/RUB", "General", "90", "ratio"),
+        ("Стоимость", '0" руб./т"', "50", "price"),
+    ]
+    cells = [_text("E3", "тыс. руб."), *_ruler(8, "B", "DEF")]
+    formats = {}
+    for i, (label, fmt, value, _) in enumerate(cases, 1):
+        formats[163 + i] = fmt
+        cells.append(_text(f"B{10 + i}", label))
+        cells.extend(CellSpec(f"{col}{10 + i}", value, style=i) for col in "DEF")
+    source = build_xlsx(
+        tmp_path / "formats.xlsx", sheets=[SheetSpec("Plan", cells)],
+        num_formats=formats, cell_xfs=[0, *formats],
+    )
+    _, dest = _publish_copy_chain(tmp_path, source, stream, columnar=stream)
+    doc = json.loads((dest / "context" / "context.json").read_text(encoding="utf-8"))
+    rows = {r["label"]: r for b in doc["blocks"] for r in b["rows"]}
+    for label, _, value, kind in cases:
+        row = rows[label]
+        assert row["unit"] == kind
+        if kind == "money":
+            assert row["scale_factor"] == 1000
+        else:
+            assert row["normalized_values"][0] == value
+            assert row["scale_factor"] is None
+            if kind != "price":
+                assert row["hints"]["currency"] is None
+
+
+@pytest.mark.parametrize("stream", [False, True])
+def test_pair_publication(tmp_path: Path, stream: bool):
+    from tests.context.test_hints import PAIR_CASES
+
+    cells = [_text("E3", "тыс. руб."), *_ruler(8, "B", "DEF"), _text("C8", "Ед. изм.")]
+    expected = {}
+
+    def add(label, kind, currency=None, factor=None, *, unit=None, style=None):
+        row = 9 + len(expected)
+        cells.append(_text(f"B{row}", label))
+        if unit:
+            cells.append(_text(f"C{row}", unit))
+        for col in "DEF":
+            formula = f"{col}9" if row > 9 else None
+            cells.append(CellSpec(f"{col}{row}", "90", formula=formula, style=style))
+        expected[label] = kind, currency, factor
+
+    add("Источник", "money", "RUB", 1000)
+    for label, kind in PAIR_CASES:
+        add(label, kind)
+    add("Соседняя сумма", "money", "RUB", 1000)
+    add("Переоценка USD/RUB, тыс. руб.", "money", "RUB", 1000)
+    add("Позиция CAD/JPY", "money", "USD", 10**6, unit="млн USD")
+    add("Позиция AUD/NZD", "money", "RUB", style=1)
+    middle = 8 + len(expected)
+    copy = SheetSpec("Copy", [
+        *_ruler(8, "B", "DEF"), _text("B9", "Перенос"),
+        *[CellSpec(f"{col}9", "90", formula=f"Plan!{col}{middle}") for col in "DEF"],
+    ])
+    rate = SheetSpec("Rates", [
+        *_ruler(8, "A", "EFG"), _text("A9", "Курс EUR/CHF"),
+        _text("B8", "Ед. изм."), _text("C8", "Ед. изм."),
+        _text("B9", "EUR"), _text("C9", "CHF"),
+        *[CellSpec(f"{col}9", "90") for col in "EFG"],
+    ])
+    expected["Курс EUR/CHF"] = "ratio", None, None
+    source = build_xlsx(
+        tmp_path / "pairs.xlsx", sheets=[SheetSpec("Plan", cells), copy, rate],
+        num_formats={164: '0" RUB"'}, cell_xfs=[0, 164],
+    )
+    settings, dest = _publish_copy_chain(tmp_path, source, stream, columnar=stream)
+    doc = json.loads((dest / "context/context.json").read_text(encoding="utf-8"))
+    rows = {r["label"]: r for b in doc["blocks"] for r in b["rows"]}
+    assert expected.keys() <= rows.keys()
+    with TestClient(create_app(settings)) as client:
+        for label, (kind, currency, factor) in expected.items():
+            row = rows[label]
+            normalized = None if kind is None else str(90 * (factor or 1))
+            assert row["normalized_values"] == [normalized] * 3, label
+            response = client.get(
+                f"/v1/context-jobs/{_JOB}/observations", params={"row_key": row["row_key"]},
+            )
+            response.raise_for_status()
+            items = response.json()["observations"]
+            assert len(items) == 3
+            for item in items:
+                assert item["value"] == "90"
+                assert item["normalized_value"] == normalized, label
+                assert item["scale_factor"] == factor, label
+                assert item["unit"]["kind"] == kind, label
+                assert item["unit"]["currency"] == currency, label
+        response = client.get(f"/v1/context-jobs/{_JOB}/observations", params={"q": "Перенос"})
+        response.raise_for_status()
+        copies = response.json()["observations"]
+        assert len(copies) == 3
+        assert all(item["scale_factor"] is None for item in copies)

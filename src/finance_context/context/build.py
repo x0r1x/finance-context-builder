@@ -13,7 +13,7 @@ from finance_context.context.assemble import (
     _resolved_hints,
     _row_for_layout,
 )
-from finance_context.context.measure import bare_currency_matches, parse_measure
+from finance_context.context.measure import bare_currency_matches, has_currency_pair, parse_measure
 from finance_context.context.series import (
     format_number,
     normalize_series,
@@ -448,7 +448,8 @@ def _stream_one_block(
                 if layout_row.unresolved_scale:
                     units.update(c.header for c in role_cells if c.role == "unit" and c.header)
                 own_unit = min(units, default=None)
-                if is_block_unit_caption(layout_row.label):
+                pair = has_currency_pair(layout_row.label)
+                if not pair and is_block_unit_caption(layout_row.label):
                     running_unit = layout_row.label.strip()
                     body_unit = True
                 elif body_unit and layout_row.kind == "abstract":
@@ -478,7 +479,7 @@ def _stream_one_block(
                     by_addr=block_cells,
                 )
                 # Код валюты под локальным масштабом той же валюты дополняет шапку.
-                if len(units) == 1 and report_unit and any(
+                if not pair and len(units) == 1 and report_unit and any(
                     item.role == "unit" and item.header == report_unit
                     and bare_currency_matches(
                         item.cached_value, parse_measure(report_unit).currency,
@@ -499,8 +500,11 @@ def _stream_one_block(
                     ),
                 )
                 conflict = False
-                if len(units) > 1:
+                if len(units) > 1 and not (pair and hints.unit == "ratio"):
                     hints, conflict = _common_unit_hints(units, hints)
+                if pair and hints.unit is None:
+                    _LOGGER.info("row_units_skip reason=ambiguous_currency_pair")
+                    conflict = True
                 if layout_row.unresolved_scale and hints.unit == "money":
                     _LOGGER.info("row_scale_skip reason=unresolved_denomination")
                     hints.scale = None

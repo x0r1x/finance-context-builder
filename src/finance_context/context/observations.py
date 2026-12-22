@@ -7,6 +7,7 @@ from collections.abc import Callable, Collection, Sequence
 from pathlib import Path
 
 from finance_context.context.copy_units import copy_caches, copy_cell_accepts, inherit_copy_unit
+from finance_context.context.measure import has_currency_pair
 from finance_context.context.series import scale_factor_for
 from finance_context.excel.a1 import format_addr, parse_addr, value_coord
 from finance_context.graph.models import FormulaLink
@@ -223,6 +224,11 @@ def _money_context_origin(
             elif spec != found:
                 return None
             continue
+        if any(has_currency_pair(source.label) for source, _ in views.get(cell, ())):
+            logging.getLogger("finance_context.pipeline").info(
+                "copy_unit_skip reason=incomplete_currency_pair_unit"
+            )
+            return None
         bare_currency = (
             kind == "money" and currency is not None and scale is None and factor is None
         )
