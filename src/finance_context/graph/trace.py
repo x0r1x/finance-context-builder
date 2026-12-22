@@ -238,7 +238,7 @@ class TraceGraph:
         ranges = self._ranges
 
         # Пробел в начале имени листа отличает его от соседнего листа.
-        address = origin if "!" in origin else origin.strip()
+        address = origin.rstrip() if "!" in origin else origin.strip()
         starts = _resolve_origin(address, index, context_path=self._context_path)
         if not starts and address in cells:
             starts = [address]

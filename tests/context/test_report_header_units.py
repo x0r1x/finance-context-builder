@@ -1868,6 +1868,17 @@ def test_sheet_spelling_in_proven_copy_chain(
         trace.raise_for_status()
         edges = {(edge["source"], edge["target"]) for edge in trace.json()["edges"]}
         assert {("Tail!D9", "Mid!D9"), ("Mid!D9", f"{name}!D9")} <= edges
+        if case in {"space", "leading", "exact"}:
+            route = f"/v1/context-jobs/{_JOB}/graph/trace"
+            for addr, target in (("Mid!D9", f"{name}!D9"), (f"{name}!D9", "Mid!D9")):
+                direction = "precedents" if addr == "Mid!D9" else "dependents"
+                params = {"from": addr + "  ", "direction": direction}
+                result = client.get(route, params=params)
+                result.raise_for_status()
+                assert target in {node["node_id"] for node in result.json()["nodes"]}
+                markdown = client.get(route + ".md", params=params)
+                markdown.raise_for_status()
+                assert target in markdown.text
         if case in {"space", "leading"}:
             back = client.get(
                 f"/v1/context-jobs/{_JOB}/graph/trace",
