@@ -2,6 +2,7 @@ from __future__ import annotations
 
 from bisect import bisect_left
 from collections import defaultdict
+from dataclasses import replace
 from pathlib import Path
 
 from finance_context.formulas.models import as_edge
@@ -25,6 +26,7 @@ from finance_context.layout.coverage import (
     chart_note,
     coverage_blocks,
 )
+from finance_context.layout.date_fallbacks import DateFallbacks
 from finance_context.layout.format_words import is_entry_instruction
 from finance_context.layout.local_tables import local_table_blocks
 from finance_context.layout.models import (
@@ -38,6 +40,7 @@ from finance_context.layout.models import (
     TimeAxis,
 )
 from finance_context.layout.params import (
+    _header_slug,
     attach_orphan_switches,
     carve_params_regions,
     detect_params_block,
@@ -49,15 +52,19 @@ from finance_context.layout.rows import (
     _NAME_COLUMN_SKIP,
     _SERVICE_MARK,
     _band_title,
+    _bare_year_values,
     _column_headers,
     _data_rows,
     _is_banner_gap,
     _is_empty_row,
     _label_piece,
     _label_span,
+    _ordered_year_header,
     _year_label_section,
+    _year_run_is_header,
 )
 from finance_context.layout.sensitivity import sensitivity_blocks
+from finance_context.layout.snapshots import snapshot_blocks, snapshot_units
 from finance_context.layout.timelines import _share_repeated_axes, link_workbook_timelines
 from finance_context.layout.units import is_unit_text
 
@@ -81,7 +88,9 @@ def detect_layout(
         edges = None if edges is None else [as_edge(edge) for edge in edges]
     by_sheet: dict[str, list[dict]] = {}
     order: list[str] = []
+    fallbacks = DateFallbacks()
     for cell in cells:
+        fallbacks.add(cell)
         name = cell["sheet"]
         bucket = by_sheet.get(name)
         if bucket is None:
@@ -89,10 +98,17 @@ def detect_layout(
             by_sheet[name] = bucket
             order.append(name)
         bucket.append(cell)
+    sources = fallbacks.source_rows()
+    for name, sheet_cells in by_sheet.items():
+        if wanted := sources.get(name.casefold()):
+            for cell in sheet_cells:
+                if int(cell["row"]) in wanted:
+                    fallbacks.add_source(cell)
     sheets = [
         _sheet_layout(
             name,
             by_sheet[name],
+            fallbacks=fallbacks,
             date1904=date1904,
             edges=edges,
             hidden_sheets=hidden,
@@ -113,6 +129,7 @@ def _sheet_layout(
     name: str,
     sheet_cells: list[dict],
     *,
+    fallbacks: DateFallbacks | None = None,
     date1904: bool,
     edges: list | Path | None,
     hidden_sheets: set[str],
@@ -129,6 +146,7 @@ def _sheet_layout(
         sheet_cells,
         date1904,
         edges,
+        fallbacks=fallbacks,
         hidden_cols=set(hidden_columns.get(name, ())),
         hidden_row_ids=row_ids,
         summary_below=summary_below.get(name, True),
@@ -153,6 +171,7 @@ def _blocks_for_sheet(
     summary_below: bool = True,
     defined_names: list | None = None,
     name_headers: tuple[str, ...] | None = None,
+    fallbacks: DateFallbacks | None = None,
 ) -> tuple[list[Block], list[TimeAxis], list[str]]:
     by_row: dict[int, list[dict]] = defaultdict(list)
     for cell in cells:
@@ -169,6 +188,7 @@ def _blocks_for_sheet(
             summary_below,
             defined_names,
             name_headers,
+            fallbacks,
         )
     finally:
         clear_row_index()
@@ -184,12 +204,20 @@ def _blocks_indexed(
     summary_below: bool,
     defined_names: list | None,
     name_headers: tuple[str, ...] | None = None,
+    fallbacks: DateFallbacks | None = None,
 ) -> tuple[list[Block], list[TimeAxis], list[str]]:
     grids, grid_cells = sensitivity_blocks(sheet, by_row, date1904)
     if grid_cells:
         by_row = _without_taken(by_row, grid_cells)
         bind_row_index(by_row)
+    snapshot_rows = by_row
+    snapshots, snapshot_axes, reserved, groups_for_units = snapshot_blocks(sheet, by_row, date1904)
+    if reserved:
+        by_row = _without_taken(by_row, reserved)
+        bind_row_index(by_row)
     found, axis_notes = _axis_candidates(sheet, by_row, date1904, hidden_cols)
+    if fallbacks:
+        found = [(band, a) for band, a in found if not fallbacks.rejects(sheet, a, by_row)]
     horizontal_headers = sorted({axis.header_row for _band, axis in found if not axis.transposed})
     panels, panel_cells, schedules = local_table_blocks(
         sheet, by_row, date1904, horizontal_headers, hidden_cols, edges, defined_names,
@@ -199,7 +227,7 @@ def _blocks_indexed(
         by_row = _without_taken(by_row, panel_cells)
         bind_row_index(by_row)
     local_claims: dict[int, set[int]] = defaultdict(set)
-    for row, col in grid_cells | panel_cells:
+    for row, col in grid_cells | panel_cells | reserved:
         local_claims[row].add(col)
     row_ids = sorted(by_row)
     vertical = [
@@ -236,6 +264,7 @@ def _blocks_indexed(
         raw_bodies, groups, group_cols, by_row, local_rows, limits, captions, date1904
     )
     side_taken: set[tuple[int, int]] = set()
+    sparse_params: list[Block] = []
     for index, group in enumerate(groups):
         group_axes = [axis for _, axis in group]
         axes.extend(group_axes)
@@ -295,6 +324,12 @@ def _blocks_indexed(
         for row in data_rows:
             row.excluded_cols = sorted(period_cols & local_claims.get(row.row, set()))
         params_blocks.extend(carved)
+        for ruler in group_axes:
+            extra = _sparse_parameters(
+                ruler, period_cols, data_rows, local, label_col, date1904, side_taken
+            )
+            if extra:
+                sparse_params.append(extra)
         if len(group_axes) == 1:
             block_id = group_axes[0].id
         else:
@@ -365,15 +400,105 @@ def _blocks_indexed(
         taken=_vertical_period_cells(axes) | side_taken,
         axes=axes,
     )
-    if covered or grids or panels:
-        local = [*covered, *grids, *panels]
+    if covered or grids or panels or sparse_params or snapshots:
+        axes.extend(snapshot_axes)
+        local = [*covered, *grids, *panels, *snapshots]
         _disambiguate_ids(local)
         blocks = sorted(
-            [*blocks, *local],
+            [*blocks, *local, *sparse_params],
             key=lambda block: min((row.row for row in block.rows), default=0),
         )
     report_units(blocks, original_block_axes, by_row, date1904)
+    snapshot_units(sheet, snapshot_rows, groups_for_units, blocks, original_block_axes, date1904)
     return blocks, axes, [*axis_notes, *notes]
+
+
+def _sparse_parameters(
+    axis: TimeAxis,
+    period_cols: set[int],
+    rows: list[LayoutRow],
+    local: dict[int, list[dict]],
+    label_col: int,
+    date1904: bool,
+    taken: set[tuple[int, int]],
+) -> Block | None:
+    """Keep observed values on both sides of a sparse calendar.
+
+    A blank heading gives a neutral local key. Only the row's own label,
+    other rulers and an independent line name limit the search.
+    """
+    cols = [p.col for p in axis.periods]
+    source = local.get(axis.header_row, [])
+    if len(cols) < 2:
+        return None
+    stride = cols[1] - cols[0]
+    sparse = (
+        axis.grain in {"quarter", "year"} and len(cols) >= 3 and stride > 1
+        and all(b - a == stride for a, b in zip(cols, cols[1:], strict=False))
+    )
+    if not sparse:
+        # A missing heading can split a reversed year row into two dense
+        # rulers. A value in the gap belongs to neither of them.
+        if not all(len(p.period_key) == 4 and p.period_key.isdigit() for p in axis.periods):
+            return None
+        years = _bare_year_values(source, date1904)
+        if _year_run_is_header(years) or not _ordered_year_header(years, source, date1904):
+            return None
+    left = max((c for c in period_cols if c < cols[0]), default=0)
+    right = min((c for c in period_cols if c > cols[-1]), default=None)
+    body: list[LayoutRow] = []
+    used: set[int] = set()
+    for row in rows:
+        if row.row <= axis.header_row:
+            continue
+        floor = max(left, row.label_col or label_col)
+        stubs = {c.col: c.role for c in row.cells}
+        selected: list[RowCell] = []
+        for cell in sorted(local[row.row], key=lambda c: int(c["col"])):
+            col = int(cell["col"])
+            if col <= floor or cols[0] <= col <= cols[-1]:
+                continue
+            if right is not None and col >= right:
+                break
+            if col < cols[0] and stubs.get(col) != "value":
+                continue
+            if not _value_cell(cell, date1904):
+                if _name_cell(cell, date1904):
+                    break
+                continue
+            if (row.row, col) in taken:
+                continue
+            header = _cell_at(source, col)
+            text = _text(header, date1904) if header else None
+            selected.append(RowCell(col=col, role="value", header=text))
+            taken.add((row.row, col))
+            used.add(col)
+        if selected:
+            moved = {c.col for c in selected}
+            row.cells = [c for c in row.cells if c.col not in moved]
+            units = [c for c in row.cells if c.role == "unit"]
+            body.append(replace(row, cells=[*units, *selected], kind="fact"))
+    if not body:
+        return None
+    headers: list[AxisHeader] = []
+    keys: set[str] = set()
+    for col in sorted(used):
+        cell = _cell_at(source, col)
+        text = (_text(cell, date1904) if cell else None) or ""
+        hit = classify_header(text)
+        key = hit.period_key if hit and hit.period_key[:4].isdigit() else _header_slug(text)
+        if not key or key in keys:
+            key = f"c{col}"
+        keys.add(key)
+        headers.append(AxisHeader(col=col, text=text, role="value", period_key=key))
+    block_id = f"{axis.id}c{headers[0].col}"
+    return Block(
+        block_id=block_id,
+        kind="params",
+        label_col=label_col,
+        axis=Axis(id=block_id, row=axis.header_row, headers=headers),
+        rows=body,
+    )
 
 
 def _local_year_blocks(

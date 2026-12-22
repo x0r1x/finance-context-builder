@@ -2,7 +2,7 @@
 
 from __future__ import annotations
 
-from finance_context.graph.stage import _at_cell, _row_meta, _side_cells
+from finance_context.graph.ownership import GraphCells
 from finance_context.layout.models import (
     Axis,
     AxisHeader,
@@ -72,18 +72,14 @@ def _same_columns() -> Layout:
 
 def test_stub_column_on_a_shared_row_keeps_the_timeline_key() -> None:
     layout = _shared_layout()
-    side = _side_cells(layout)
-    meta = _row_meta(layout, side)
-    assert ("CF", 2) not in meta
-    assert _at_cell({}, meta, {}, "CF", 2, 3, side)[0] == "CF|2|c1|CF!r1"
-    assert _at_cell({}, meta, {}, "CF", 2, 4, side)[0] == "CF|2|c1|CF!r1"
-    assert _at_cell({}, meta, {}, "CF", 2, 7, side)[0] == "CF|2|c6|CF!c2l6"
+    index = GraphCells(layout)
+    assert index.at("CF", 2, 3)[0] == "CF|2|c1|CF!r1"
+    assert index.at("CF", 2, 4)[0] == "CF|2|c1|CF!r1"
+    assert index.at("CF", 2, 7)[0] == "CF|2|c6|CF!c2l6"
 
 
 def test_a_fully_conflicting_shared_row_is_not_given_to_the_last_block() -> None:
     layout = _same_columns()
-    side = _side_cells(layout)
-    meta = _row_meta(layout, side)
-    assert ("CF", 2) not in meta
-    assert _at_cell({}, meta, {}, "CF", 2, 4, side)[0] is None
-    assert _at_cell({}, meta, {}, "CF", 2, 1, side)[0] is None
+    index = GraphCells(layout)
+    assert index.at("CF", 2, 4) == (None, None)
+    assert index.at("CF", 2, 1) == (None, None)

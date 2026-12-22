@@ -3,7 +3,7 @@
 from __future__ import annotations
 
 from finance_context.excel.a1 import parse_addr
-from finance_context.graph.stage import _row_meta, _transposed_cells
+from finance_context.graph.ownership import GraphCells
 from finance_context.layout.detect import detect_layout
 from finance_context.layout.models import Block, Layout, LayoutRow, SheetLayout
 from finance_context.layout.relations import _CellIndex, formula_relations
@@ -710,10 +710,10 @@ def test_transposed_lines_do_not_take_the_label_row() -> None:
     )
     kept = _CellIndex(mixed).row_index[("Debt", 1)]
     assert kept[1].label == "Горизонтальная"
-    assert ("Debt", 1) not in _row_meta(layout)
-    mapped = _transposed_cells(layout)
-    assert mapped[("Debt", 2, 2)] == ("Debt|1|c2|Debt!c1r2", "2020")
-    assert mapped[("Debt", 4, 3)] == ("Debt|1|c3|Debt!c1r2", "2022")
+    mapped = GraphCells(layout)
+    assert mapped.at("Debt", 1, 2) == (None, None)
+    assert mapped.at("Debt", 2, 2) == ("Debt|1|c2|Debt!c1r2", "2020")
+    assert mapped.at("Debt", 4, 3) == ("Debt|1|c3|Debt!c1r2", "2022")
 
 
 def test_a_unit_row_does_not_replace_vertical_names() -> None:

@@ -483,6 +483,12 @@ def _stream_one_block(
                     ),
                     None,
                 )
+                # A local currency code beneath a confirmed same-currency scale
+                # is part of that declaration. Keep the active-format safeguards.
+                if report_unit and any(
+                    item.role == "unit" and item.header == report_unit for item in role_cells
+                ):
+                    unit_text = unit_from_cell = None
                 hints = _resolved_hints(
                     layout_row,
                     None if header_banner else unit_text,
@@ -494,6 +500,8 @@ def _stream_one_block(
                         else None
                     ),
                 )
+                if layout_row.unresolved_scale and hints.unit == "money":
+                    hints.scale = None
                 series_unit = hints.unit
                 series: list[RowSeries] = []
                 for axis_id, headers in views:
@@ -742,6 +750,9 @@ def _series_numbers(
         values.append(text)
         structural = layout_row.kind not in _SERIES_KINDS and text is None
         statuses.append(value_status(text, applicable=not structural))
+    # No denomination was proved. Do not publish the raw cache as a base amount.
+    if layout_row.unresolved_scale and factor is None:
+        return values, statuses, [None] * len(values)
     return values, statuses, normalize_series(values, factor)
 
 

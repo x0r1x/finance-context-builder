@@ -183,6 +183,7 @@ class _TimelineBucket:
 def _axis_signature(axis: TimeAxis) -> tuple:
     return (
         axis.grain,
+        _timeline_dates(axis),
         tuple(
             (
                 period.col,
@@ -199,6 +200,7 @@ def _axis_signature(axis: TimeAxis) -> tuple:
 def _column_signature(axis: TimeAxis) -> tuple:
     return (
         axis.grain,
+        _timeline_dates(axis),
         tuple((period.col, period.period_key) for period in axis.periods),
     )
 

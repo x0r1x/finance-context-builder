@@ -177,8 +177,7 @@ def _is_starter_row(row_cells: list[dict], date1904: bool) -> bool:
             if atom is not None and atom.kind == "quarter_token":
                 quarters += 1
         return quarters >= 3
-    # Dates, quarters and "2025E" are headers. Bare years are a header when the
-    # run does not go backwards, or when that same forward run is copied sideways.
+    # Dates, quarters and "2025E" are headers. Bare numbers need a year run.
     if not bare_only:
         return True
     return _bare_years_are_header(row_cells, date1904)
@@ -235,8 +234,10 @@ def _distinct_year_ruler(row_cells: list[dict], date1904: bool) -> bool:
         values = [int(banner[col]) for col in sorted(banner)]
     else:
         values = _bare_year_values(row_cells, date1904)
-    if not _year_run_is_header(values) or len(set(values)) < 2:
+    if len(set(values)) < 2:
         return False
+    if not _year_run_is_header(values):
+        return _ordered_year_header(values, row_cells, date1904)
     steps = [right - left for left, right in zip(values, values[1:], strict=False)]
     # A banner repeats a year, so it has a zero step. A ruler steps every column.
     return bool(steps) and all(step > 0 for step in steps) and len(set(steps)) == 1
@@ -455,7 +456,30 @@ def _repeated_year_copies(values: list[int]) -> bool:
 
 
 def _bare_years_are_header(row_cells: list[dict], date1904: bool) -> bool:
-    return _year_run_is_header(_bare_year_values(row_cells, date1904))
+    values = _bare_year_values(row_cells, date1904)
+    return _year_run_is_header(values) or _ordered_year_header(values, row_cells, date1904)
+
+
+def _ordered_year_header(values: list[int], cells: list[dict], date1904: bool) -> bool:
+    """A reversed ruler or a year omitted from an otherwise ordered header.
+
+    Require a column caption for gaps or a short pair. An unlabelled run of
+    consecutive years also stands on its own. Named lines such as "Год ввода"
+    remain data even if their amounts happen to count backwards.
+    """
+    if len(values) < 2:
+        return False
+    steps = {right - left for left, right in pairwise(values)}
+    # Irregular reference years such as 2020, 2022, 2025 are captions.
+    # At least one annual step must support the direction of the ruler.
+    if min(steps) != 1 and max(steps) != -1:
+        return False
+    label = _row_label(cells, date1904)
+    if not label:
+        return len(values) >= 3 and steps == {-1}
+    return _caption_role(label) == "label" or _header_key(label) in {
+        "год", "годы", "период", "year", "years", "period", "metric", "line item",
+    }
 
 
 def _year_banner_by_column(row_cells: list[dict], date1904: bool) -> dict[int, str]:

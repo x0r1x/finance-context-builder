@@ -2,7 +2,7 @@ import pytest
 from tests.helpers.published import published_context
 from tests.layout.test_detect_rows import _c
 
-from finance_context.graph.stage import _local_value_cells, _period_maps, _side_cells
+from finance_context.graph.ownership import GraphCells
 from finance_context.layout.detect import detect_layout
 
 
@@ -116,10 +116,9 @@ def test_panel_cell_can_share_a_physical_row_with_a_calendar_observation():
     assert revenue.value_statuses[-1] == "not_applicable"
     assert total.values == ["330"]
     layout, _ = _layout_and_cells(entries)
-    local = _local_value_cells(layout)
-    periods, _ = _period_maps(layout)
-    assert local["Model", 7, 11] == (total.row_key, panel.periods[0]["period_key"])
-    assert periods["Model", 11] == "2024"
+    local = GraphCells(layout)
+    assert local.at("Model", 7, 11) == (total.row_key, panel.periods[0]["period_key"])
+    assert local.get("Model!G7") == "2020"
 
 
 @pytest.mark.parametrize(("hidden_rows", "expected_hidden"), [
@@ -188,14 +187,12 @@ def test_headed_cost_tables_and_adjacent_inputs_under_a_calendar(hidden_rows, ex
     assert revenue.values[:3] == ["50", "60", "70"]
 
     layout, _ = _layout_and_cells(entries)
-    local = _local_value_cells(layout)
-    sides = _side_cells(layout)
-    periods, _ = _period_maps(layout)
-    assert sides["Model", 8, 4] == insurance.row_key
-    assert periods["Model", 4] == "c4"
-    assert local["Model", 8, 7] == (insurance.row_key, "c7")
-    assert local["Model", 8, 11] == (amortization.row_key, "c11")
-    assert local["Model", 17, 9] == (rate.row_key, "c9")
+    local = GraphCells(layout)
+    assert local.at("Model", 8, 4)[0] == insurance.row_key
+    assert local.get("Model!D8") == "c4"
+    assert local.at("Model", 8, 7) == (insurance.row_key, "c7")
+    assert local.at("Model", 8, 11) == (amortization.row_key, "c11")
+    assert local.at("Model", 17, 9) == (rate.row_key, "c9")
 
 
 def test_local_captions_without_an_independent_neighbor_do_not_claim_calendar_rows():

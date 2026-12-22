@@ -112,7 +112,12 @@ def _wide_sheet() -> SheetSpec:
         # Lag-sensitive, not an aggregation: formula_class comes from the lags.
         cells.append(CellSpec(addr=f"{col}10", value="1", formula=f"NPV(0.1,$B2:{col}2)"))
         cells.append(CellSpec(addr=f"{col}11", value="1", formula=f"SUM($B3:{col}3)"))
-    # Iterative cycle through a vertical range: X15 reads Y16:Y100, Y16 reads X15.
+    # A supported period shift on named rows of this table.
+    cells.append(CellSpec(addr="A12", value="Investment", type="inlineStr"))
+    cells.append(CellSpec(addr="A13", value="Financing", type="inlineStr"))
+    cells.append(CellSpec(addr="U12", value="1", formula="SUM(V13:V100)"))
+    cells.append(CellSpec(addr="V13", value="1", formula="U12*0.5"))
+    # Unlabelled rows outside the table no longer inherit a shift by column alone.
     cells.append(CellSpec(addr="X15", value="1", formula="SUM(Y16:Y100)"))
     cells.append(CellSpec(addr="Y16", value="1", formula="X15*0.5"))
     # Cycle with no period shift: B30 reads B31:B120, B60 reads B30.
@@ -201,7 +206,8 @@ def test_graph_links_and_cycles_match_expansion(runs: tuple[Path, Path]) -> None
         (c["members"], c["class"]) for c in old["cycles"]
     ]
     classes = {tuple(c["members"]): c["class"] for c in new["cycles"]}
-    assert classes[("Wide!X15", "Wide!Y16")] == "iterative_ok"
+    assert classes[("Wide!U12", "Wide!V13")] == "iterative_ok"
+    assert classes[("Wide!X15", "Wide!Y16")] == "unexpected"
     assert classes[("Wide!B30", "Wide!B60")] == "unexpected"
     assert classes[("Wide!D200",)] == "unexpected"
     assert new["schema_version"] == "1.7.0"

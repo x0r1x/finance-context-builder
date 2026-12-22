@@ -2,7 +2,7 @@
 
 from __future__ import annotations
 
-from collections.abc import Callable, Sequence
+from collections.abc import Callable, Collection, Sequence
 from pathlib import Path
 
 from finance_context.context.copy_units import copy_caches, copy_cell_accepts, inherit_copy_unit
@@ -45,23 +45,25 @@ def build_observations(
     if not keys and not needle:
         raise ValueError("selector_required")
     periods = set(period_ids or [])
-    by_pair = _links_by_pair(links)
+    by_cell = _links_by_cell(links)
     axes = {axis.id: axis for axis in context.axes}
     found: list[tuple[Observation, BlockRow]] = []
     for block in context.blocks:
         for row in block.rows:
             if _selected(row, keys, needle):
                 found.extend(
-                    (item, row) for item in _row_observations(block, row, axes, by_pair, periods)
+                    (item, row) for item in _row_observations(block, row, axes, by_cell, periods)
                 )
     selected = found[:limit]
     if cell_cache is not None:
-        _inherit_copy_units(context, axes, selected, links, cell_cache)
+        _inherit_copy_units(context, axes, selected, by_cell.values(), cell_cache)
     kept = [item for item, _row in selected]
     if precedent_depth > 0 and precedents is not None:
         labels = _row_labels(context)
         for item in kept:
-            origin = f"{item.source.sheet}!{item.source.cell}"
+            if item.value_status == "not_applicable":
+                continue
+            origin = _cell_id(item)
             walked = [
                 node for node in precedents(origin, precedent_depth) if node.depth >= 1
             ]
@@ -74,12 +76,12 @@ def _row_observations(
     block: FinancialBlock,
     row: BlockRow,
     axes: dict,
-    by_pair: dict[tuple[str, str], list[FormulaLink]],
+    by_cell: dict[str, FormulaLink],
     periods: set[str],
 ) -> list[Observation]:
     if block.kind in {"params", "key_value", "matrix"}:
-        return _params_row(block, row, by_pair, periods=periods)
-    return _timeline_row(block, row, axes, by_pair, periods=periods)
+        return _params_row(block, row, by_cell, periods=periods)
+    return _timeline_row(block, row, axes, by_cell, periods=periods)
 
 
 def _cell_id(item: Observation) -> str:
@@ -90,7 +92,7 @@ def _inherit_copy_units(
     context: ContextDocument,
     axes: dict,
     selected: Sequence[tuple[Observation, BlockRow]],
-    links: Sequence[FormulaLink],
+    links: Collection[FormulaLink],
     cell_cache: Path,
 ) -> None:
     targets = {
@@ -292,40 +294,33 @@ def _selected(row: BlockRow, keys: set[str], needle: str) -> bool:
     return True
 
 
-def _links_by_pair(links: Sequence[FormulaLink]) -> dict[tuple[str, str], list[FormulaLink]]:
-    out: dict[tuple[str, str], list[FormulaLink]] = {}
+def _links_by_cell(links: Sequence[FormulaLink]) -> dict[str, FormulaLink]:
+    """A repeated period can contain both a formula and a manual value.
+
+    Join on the full physical address even for older graphs with a stale period.
+    A contradictory graph cannot prove which expression belongs to a cell.
+    """
+    unique: dict[str, FormulaLink] = {}
+    conflicts: set[str] = set()
     for link in links:
-        if not link.row_key or not link.period_id:
+        if link.cell in conflicts:
             continue
-        out.setdefault((link.row_key, link.period_id), []).append(link)
-    return out
-
-
-def _pick_link(
-    by_pair: dict[tuple[str, str], list[FormulaLink]],
-    row_key: str,
-    period_id: str,
-    cell: str,
-) -> FormulaLink | None:
-    matched = by_pair.get((row_key, period_id)) or []
-    if not matched:
-        return None
-    for link in matched:
-        if link.cell == cell or link.cell.endswith(f"!{cell}"):
-            return link
-    return matched[0]
+        if unique.setdefault(link.cell, link) != link:
+            conflicts.add(link.cell)
+            del unique[link.cell]
+    return unique
 
 
 def _formula(
     row: BlockRow,
-    period_id: str,
     cell: str,
-    by_pair: dict[tuple[str, str], list[FormulaLink]],
+    status: ValueStatus,
+    by_cell: dict[str, FormulaLink],
 ) -> ObservationFormula:
-    link = _pick_link(by_pair, row.row_key, period_id, cell)
-    if link is None:
-        return ObservationFormula(text=row.formula, formula_class=None, precedents=[])
-    return ObservationFormula(text=link.formula, formula_class=link.formula_class, precedents=[])
+    link = by_cell.get(f"{row.sheet}!{cell}")
+    if link is None or status == "not_applicable":
+        return ObservationFormula()
+    return ObservationFormula(text=link.formula, formula_class=link.formula_class)
 
 
 def _unit(row: BlockRow) -> ObservationUnit:
@@ -359,7 +354,7 @@ def _timeline_row(
     block: FinancialBlock,
     row: BlockRow,
     axes: dict,
-    by_pair: dict[tuple[str, str], list[FormulaLink]],
+    by_cell: dict[str, FormulaLink],
     *,
     periods: set[str],
 ) -> list[Observation]:
@@ -391,7 +386,7 @@ def _timeline_row(
                     row,
                     axis_id,
                     period,
-                    by_pair,
+                    by_cell,
                     text=_at(values, index),
                     status=_at(statuses, index),
                     normalized=_at(normalized, index),
@@ -404,7 +399,7 @@ def _timeline_observation(
     row: BlockRow,
     axis_id: str,
     period: ContextPeriod,
-    by_pair: dict[tuple[str, str], list[FormulaLink]],
+    by_cell: dict[str, FormulaLink],
     *,
     text: str | None,
     status: str | None,
@@ -422,7 +417,7 @@ def _timeline_observation(
         normalized_value=None if normalized is None else str(normalized),
         scale_factor=row.scale_factor,
         unit=_unit(row),
-        formula=_formula(row, period.period_key, cell, by_pair),
+        formula=_formula(row, cell, value_status, by_cell),
         source=ObservationSource(sheet=row.sheet, cell=cell),
         timeline=ObservationTimeline(
             axis_id=axis_id,
@@ -437,7 +432,7 @@ def _timeline_observation(
 def _params_row(
     block: FinancialBlock,
     row: BlockRow,
-    by_pair: dict[tuple[str, str], list[FormulaLink]],
+    by_cell: dict[str, FormulaLink],
     *,
     periods: set[str],
 ) -> list[Observation]:
@@ -486,7 +481,7 @@ def _params_row(
                 scale_factor=row.scale_factor,
                 scenario=cell.header or None if cell.role == "value" else None,
                 unit=_unit(row),
-                formula=_formula(row, period_id, addr, by_pair),
+                formula=_formula(row, addr, value_status, by_cell),
                 source=ObservationSource(sheet=row.sheet, cell=addr),
             )
         )
