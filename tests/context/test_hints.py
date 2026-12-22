@@ -26,6 +26,18 @@ def test_currency_pair_keeps_its_denominator(caption: str | None) -> None:
     assert (hints.unit, hints.currency, hints.scale) == ("ratio", None, None)
 
 
+@pytest.mark.parametrize(("cell", "expected"), [
+    ("руб./USD", ("ratio", None, None, None)),
+    ("руб. за тонну", ("price", "RUB", "unit", "тонну")),
+])
+def test_local_compound_unit_outranks_money(cell, expected):
+    hints = _resolved_hints(
+        LayoutRow(row=8, label="Сумма, млн EUR", kind="fact"),
+        "тыс. руб.", unit_from_cell=cell, number_formats=[('0" USD"', "90")],
+    )
+    assert (hints.unit, hints.currency, hints.scale, hints.unit_per) == expected
+
+
 def test_percent_unit_is_a_rate() -> None:
     row = LayoutRow(row=8, label="Inflation per year (costs) from beginning of concession")
     hints = _resolved_hints(row, "%", unit_from_cell="%")

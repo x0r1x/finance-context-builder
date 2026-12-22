@@ -11,6 +11,7 @@ from finance_context.context.measure import (
     _number_format_currencies,
     _observed_numeric_formats,
     _parse_text,
+    compound_measure,
     format_named_scales,
     has_currency_pair,
     is_physical_unit_caption,
@@ -261,12 +262,13 @@ def _resolved_hints(
     # A dedicated dimension marker is stronger evidence than a currency
     # mentioned in the caption or inherited from styles. Do not use the
     # report's monetary multiplier or invent a new published unit.
-    if unit_from_cell and is_physical_unit_caption(
-        annotated_unit_caption(unit_from_cell) or unit_from_cell
-    ):
+    caption = annotated_unit_caption(unit_from_cell) or unit_from_cell
+    if caption and is_physical_unit_caption(caption):
         return _measure_hints(parse_measure(unit_from_cell))
     label = layout_row.label or ""
     label_measure = _parse_text(label)
+    if caption and (compound := compound_measure(caption.strip())):
+        return _measure_hints(compound)
     # Валюта котировки в отдельной колонке не превращает курс в сумму.
     if has_currency_pair(label):
         if label_measure.unit == "ratio":

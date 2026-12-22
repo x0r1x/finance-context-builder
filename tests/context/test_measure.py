@@ -107,6 +107,54 @@ def test_scale_token_label_is_not_a_scaled_amount() -> None:
     assert parse_measure(label="Maintenance k£").scale == "k"
 
 
+@pytest.mark.parametrize(("text", "expected"), [
+    ("руб./USD", ("ratio", None, None, None)),
+    ("руб/USD", ("ratio", None, None, None)),
+    (" РУБ. / uSd ", ("ratio", None, None, None)),
+    ("RUB/USD", ("ratio", None, None, None)),
+    ("USD/RUB", ("ratio", None, None, None)),
+    ("EUR/USD", ("ratio", None, None, None)),
+    ("USD/руб.", ("ratio", None, None, None)),
+    ("руб./т", ("price", "RUB", "unit", "т")),
+    ("тыс. руб./т", ("price", "RUB", "k", "т")),
+    ("долл./барр.", ("price", "USD", "unit", "барр.")),
+    ("руб. за тонну", ("price", "RUB", "unit", "тонну")),
+    ("руб./кВт·ч", ("price", "RUB", "unit", "квт·ч")),
+    ("EUR/паллету", ("price", "EUR", "unit", "паллету")),
+    ("$/фунт", ("price", "USD", "unit", "фунт")),
+    ("USD/pound", ("price", "USD", "unit", "pound")),
+    ("USD/£", ("ratio", None, None, None)),
+    ("тыс. USD", ("money", "USD", "k", None)),
+    ("млн долл.", ("money", "USD", "m", None)),
+    ("USD m", ("money", "USD", "m", None)),
+    ("руб.", ("money", "RUB", "unit", None)),
+    ("руб", ("money", "RUB", "unit", None)),
+    ("тыс. руб.", ("money", "RUB", "k", None)),
+    ("RUB, млн", ("money", "RUB", "m", None)),
+])
+def test_currency_unit_cell(text, expected) -> None:
+    from finance_context.layout.units import is_unit_text
+
+    measure = parse_measure(text)
+    assert (measure.unit, measure.currency, measure.scale, measure.per) == expected
+    assert is_unit_text(text)
+    assert unit_kind_from_text(text) == expected[0]
+
+
+@pytest.mark.parametrize(("text", "scale"), [("руб./год", "unit"), ("тыс. руб. в месяц", "k")])
+def test_period_amount_keeps_scale(text, scale) -> None:
+    measure = parse_measure(text)
+    assert (measure.unit, measure.currency, measure.scale) == ("money", "RUB", scale)
+
+
+@pytest.mark.parametrize("text", ["руб./", "н/д", "Доход USD / расходы", "Продажи за год"])
+def test_incomplete_or_non_unit_cell(text) -> None:
+    from finance_context.layout.units import is_unit_text
+
+    assert not is_unit_text(text)
+    assert parse_measure(text).unit not in {"ratio", "price"}
+
+
 def test_currency_per_energy_is_a_price() -> None:
     measure = parse_measure("EUR/MWh")
     assert (measure.unit, measure.currency, measure.per) == ("price", "EUR", "MWh")

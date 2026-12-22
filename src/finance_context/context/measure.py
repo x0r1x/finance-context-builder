@@ -7,7 +7,7 @@ from dataclasses import dataclass
 from functools import lru_cache
 
 from finance_context.layout.cells import parse_number
-from finance_context.layout.units import annotated_unit_caption, is_unit_text
+from finance_context.layout.units import annotated_unit_caption, is_unit_text, unit_parts
 
 _LOGGER = logging.getLogger("finance_context.pipeline")
 
@@ -62,6 +62,9 @@ _SAFE_ISO = (
 _SCALED_ISO = _SAFE_ISO + "|TRY|ALL|PEN|COP|GEL|MAD|TOP|SOS|CUP"
 # В паре код ограничен разделителем. В старых отчётах встречается также BYR.
 _PAIR_ISO = _SCALED_ISO + "|BYR"
+_PAIR_CODE = re.compile(_PAIR_ISO, re.I)
+# Без «стерлингов» слово может быть весом: цена за фунт верна в обоих чтениях.
+_WEIGHT_OR_CURRENCY = re.compile(r"фунт(?:ов|а|ы)?|pounds?", re.I)
 _FX_PAIR = re.compile(rf"(?<!\w)(?:{_PAIR_ISO})\s*/\s*(?:{_PAIR_ISO})(?!\w)", re.I)
 # Bare `000` is a number (`1000 USD`), not a scale. The quoted form is `RUB'000`.
 _SCALE_TOKEN = r"mn|mm|bn|k|m|'000"
@@ -72,7 +75,8 @@ _ISO_SCALED = re.compile(
     re.IGNORECASE,
 )
 _LOCAL_SCALED = re.compile(
-    rf"(?:тыс|млн|млрд)(?:\.\s*|\s+)(?:{_SAFE_ISO}|долл(?:ар(?:ов|а|ы)?)?\.?\s+США)",
+    rf"(?:тыс|млн|млрд)(?:\.\s*|\s+)(?:{_SAFE_ISO}|долл(?:ар(?:ов|а|ы)?)?\.?\s+США)"
+    rf"|(?:{_SAFE_ISO})\s*,\s*(?:тыс|млн|млрд)\.?",
     re.IGNORECASE,
 )
 _ISO_BARE = re.compile(
@@ -220,14 +224,19 @@ def _fill(base: Measure, extra: Measure) -> Measure:
 
 def has_currency_pair(text: str | None) -> bool:
     """Само упоминание пары исключает заимствование единицы."""
-    return bool(text and "/" in text and _FX_PAIR.search(text))
+    return bool(text and (("/" in text and _FX_PAIR.search(text)) or _pair_caption(text)))
+
+
+def _pair_caption(text: str) -> bool:
+    measure = compound_measure(text.strip())
+    return measure is not None and measure.unit == "ratio"
 
 
 def is_currency_pair(text: str) -> bool:
     """Самостоятельная котировка или название курса с пояснением."""
     pair = _FX_PAIR.search(text)
     if not pair:
-        return False
+        return _pair_caption(text)
     before = text[:pair.start()].casefold().strip(" ()[]:.,").split()
     after = text[pair.end():].casefold().strip(" ()[]:.,").split()
     # Метки котировок могут стоять по обе стороны пары.
@@ -250,9 +259,36 @@ def is_currency_pair(text: str) -> bool:
     return bool(opening and note.strip().casefold() in modifiers)
 
 
+@lru_cache(maxsize=1024)
+def compound_measure(text: str) -> Measure | None:
+    """В отдельной единице валюта и масштаб относятся только к числителю."""
+    parts = unit_parts(text)
+    if not parts:
+        return None
+    numerator, denominator = parts
+    code = _PAIR_CODE.fullmatch(numerator)
+    if not code and not is_unit_text(numerator):
+        return None
+    currency = _normalize_iso(numerator) if code else currency_code_from_text(numerator)
+    if not currency:
+        return None
+    if _PAIR_CODE.fullmatch(denominator) or (
+        not _WEIGHT_OR_CURRENCY.fullmatch(denominator) and currency_code_from_text(denominator)
+    ):
+        _LOGGER.info("measure reason=currency_pair")
+        return Measure(unit="ratio")
+    _LOGGER.info("measure reason=price")
+    return Measure(
+        unit="price", currency=currency, scale=_scale_from(numerator, currency) or "unit",
+        per=_per_label(denominator),
+    )
+
+
 def _parse_text(text: str) -> Measure:
     if not text.strip():
         return Measure()
+    if compound := compound_measure(text.strip()):
+        return compound
     if has_currency_pair(text):
         if is_currency_pair(text):
             _LOGGER.info("measure reason=currency_pair")

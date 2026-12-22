@@ -71,6 +71,7 @@ def _example(swap, *, closed=True):
 @pytest.mark.parametrize(("field", "unit", "currency"), [
     ("Стоимость портфеля", "RUR", "RUB"),
     ("USD/RUB", "RUR", None),
+    ("руб./USD", "RUR", None),
     ("млн USD", "RUR", None),
     ("тыс. USD", "USDm", None),
     ("тыс. RUB", "RUBm", "RUB"),
@@ -176,6 +177,8 @@ def test_single_date_cannot_give_unrelated_cells_a_period(ambiguous):
 
 
 @pytest.mark.parametrize(("override", "expected"), [
+    ("rate_cell", [None, None]),
+    ("price_cell", [1, 1]),
     ("pair", [1, 1]),
     ("corner", [1000000, 1000000]),
     ("unit_heading", [1000000, 1000000]),
@@ -199,6 +202,10 @@ def test_local_measurements_outrank_a_copied_date(override, expected):
     cells = [_c("Книга", c.addr, c.value, formula=c.formula) for c in spec.cells]
     by_addr = {c["addr"]: c for c in cells}
     by_addr[ref(amount, 5)]["merge_end_col"] = detail
+    if override == "rate_cell":
+        by_addr[ref(amount - 1, 7)]["cached_value"] = "руб./USD"
+    if override == "price_cell":
+        by_addr[ref(amount - 1, 7)]["cached_value"] = "руб. за тонну"
     if override == "pair":
         by_addr[ref(1, 7)]["cached_value"] = "Облигации USD/RUB"
     if override in {"corner", "conflict", "pair"}:
@@ -230,6 +237,11 @@ def test_local_measurements_outrank_a_copied_date(override, expected):
     selected = {o.source.cell: o for o in found.observations}
     pair = [selected[ref(col, 7)] for col in (amount, detail)]
     assert [o.scale_factor for o in pair] == expected
+    if override == "rate_cell":
+        assert all(o.unit.kind == "ratio" and o.unit.currency is None for o in pair)
+        return
+    if override == "price_cell":
+        assert all(o.unit.kind == "price" for o in pair)
     currency = "USD" if override in ("other_currency", "local_usd") else "RUB"
     assert all(o.unit.currency == currency for o in pair)
 
