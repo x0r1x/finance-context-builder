@@ -1897,6 +1897,7 @@ def test_active_dimensions_veto_money_banner(tmp_path: Path, stream: bool):
         ("Ставка", "0%", "0.5", "rate"),
         ("Поступления", r"0\%", "30", "money"),
         ("Курс USD/RUB", "General", "90", "ratio"),
+        ("Переоценка USD/RUB", "General", "12", "money"),
         ("Стоимость", '0" руб./т"', "50", "price"),
     ]
     cells = [_text("E3", "тыс. руб."), *_ruler(8, "B", "DEF")]

@@ -70,6 +70,7 @@ def _example(swap, *, closed=True):
 @pytest.mark.parametrize("swap", [False, True])
 @pytest.mark.parametrize(("field", "unit", "currency"), [
     ("Стоимость портфеля", "RUR", "RUB"),
+    ("USD/RUB", "RUR", None),
     ("млн USD", "RUR", None),
     ("тыс. USD", "USDm", None),
     ("тыс. RUB", "RUBm", "RUB"),

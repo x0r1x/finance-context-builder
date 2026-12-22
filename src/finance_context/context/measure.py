@@ -217,7 +217,25 @@ def _fill(base: Measure, extra: Measure) -> Measure:
 
 
 def is_currency_pair(text: str) -> bool:
-    return _FX_PAIR.search(text) is not None
+    """Пара задаёт размерность в самостоятельной котировке или подписи курса."""
+    pair = _FX_PAIR.search(text)
+    if not pair:
+        return False
+    before = text[:pair.start()].casefold().strip(" ()[]:.,").split()
+    after = text[pair.end():].casefold().strip(" ()[]:.,").split()
+    # Отдельная котировка допускает пометки периода и усреднения.
+    modifiers = {"av", "avg", "average", "eop", "bop", "spot"}
+    words = [word for word in before + after if word not in modifiers]
+    if not words or words in (["rate"], ["exchange", "rate"], ["fx", "rate"]):
+        return True
+    # У развёрнутого названия курса пара может стоять в пояснении в скобках.
+    if "курс" not in before or after:
+        return False
+    pos = before.index("курс")
+    return (
+        all(word in {"обменный", "средний", "за", "период"} for word in before[:pos])
+        and (pos == len(before) - 1 or "(" in text[:pair.start()])
+    )
 
 
 def _parse_text(text: str) -> Measure:
@@ -226,6 +244,8 @@ def _parse_text(text: str) -> Measure:
     if is_currency_pair(text):
         _LOGGER.info("measure reason=currency_pair")
         return Measure(unit="ratio")
+    # Упоминание пары не указывает валюту суммы.
+    text = _FX_PAIR.sub(" ", text)
     currency = currency_code_from_text(text)
     scale = _scale_from(text, currency)
     unit = _unit_from(text, currency)

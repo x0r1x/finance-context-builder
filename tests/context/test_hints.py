@@ -114,3 +114,24 @@ def test_row_authority_preserves_compatible_composition(
         number_formats=[(fmt, "2") for fmt in formats],
     )
     assert (hints.unit, hints.currency, hints.scale, hints.unit_per) == expected
+
+
+@pytest.mark.parametrize("label", [
+    "Переоценка USD/RUB", "Доход по EUR / USD за год", "USD/CHF valuation",
+    "Exchange rate differences USD/RUB", "Доход за курс USD/RUB",
+])
+def test_pair_inside_amount_does_not_name_its_currency(label):
+    hints = _resolved_hints(
+        LayoutRow(row=8, label=label, kind="fact"), None, report_unit="тыс. руб.",
+    )
+    assert (hints.unit, hints.currency, hints.scale) == ("money", "RUB", "k")
+
+
+@pytest.mark.parametrize("label", [
+    "USD/RUB", "Обменный курс EUR / USD", "USD/CHF average", "Exchange rate CHF/USD",
+])
+def test_rate_caption_with_currency_pair(label):
+    hints = _resolved_hints(
+        LayoutRow(row=8, label=label, kind="fact"), None, report_unit="тыс. руб.",
+    )
+    assert (hints.unit, hints.currency, hints.scale) == ("ratio", None, None)
