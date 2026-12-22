@@ -68,7 +68,14 @@ def _example(swap, *, closed=True):
 
 @pytest.mark.parametrize("stream", [False, True])
 @pytest.mark.parametrize("swap", [False, True])
-def test_merged_snapshot_and_local_amounts(tmp_path: Path, stream: bool, swap: bool):
+@pytest.mark.parametrize(("field", "unit", "currency"), [
+    ("Стоимость портфеля", "RUR", "RUB"),
+    ("млн USD", "RUR", None),
+    ("тыс. USD", "USDm", None),
+    ("тыс. RUB", "RUBm", "RUB"),
+    ("млн RUB", "RUR", "RUB"),
+])
+def test_merged_snapshot_and_local_amounts(tmp_path: Path, stream, swap, field, unit, currency):
     settings = Settings(
         _env_file=None, data_dir=tmp_path, embedded_worker=False,
         parse_streaming=stream, graph_stream=stream, json_stream=stream,
@@ -77,6 +84,10 @@ def test_merged_snapshot_and_local_amounts(tmp_path: Path, stream: bool, swap: b
     dest = session_job_dir(tmp_path, job)
     book = shared_book_dir(tmp_path, job)
     sheet, ref, amount, detail, total = _example(swap)
+    cells = {c.addr: c for c in sheet.cells}
+    cells[ref(detail, 6)].value = field
+    for i in (7, 8):
+        cells[ref(amount - 1, i)].value = unit
     build_xlsx(book / "source/source.xlsx", sheets=[sheet])
     Pipeline(settings).run(dest, job_id=job, shared_dir=book, source_filename="book.xlsx")
     context = json.loads((dest / "context/context.json").read_text())
@@ -104,6 +115,14 @@ def test_merged_snapshot_and_local_amounts(tmp_path: Path, stream: bool, swap: b
     for i, label in enumerate(("Облигации", "Займы"), 7):
         a, b, c = ref(amount, i), ref(detail, i), ref(total, i)
         assert {a, b, c} <= facts.keys()
+        assert field in rows[facts[b]["row_key"]]["label_path"]
+        if field != "Стоимость портфеля":
+            assert facts[a]["scale_factor"] == (1000 if unit == "RUR" else 10**6)
+            assert facts[b]["value"] == str(i)
+            assert facts[b]["unit"]["currency"] == currency
+            assert facts[b]["scale_factor"] is None
+            assert facts[b]["normalized_value"] is None
+            continue
         for addr in (a, b):
             item = facts[addr]
             assert item["value"] == str(i)
@@ -112,7 +131,6 @@ def test_merged_snapshot_and_local_amounts(tmp_path: Path, stream: bool, swap: b
             assert item["unit"]["currency"] == "RUB"
             assert item["scale_factor"] == 1000
         assert ref(amount - 1, i) not in facts
-        assert "Стоимость портфеля" in rows[facts[b]["row_key"]]["label_path"]
         assert "scenario" not in facts[b]
         assert links[f"Книга!{b}"]["value_source_cell"] == f"Книга!{a}"
         assert facts[b]["formula"]["precedents"][0]["row_key"] == facts[a]["row_key"]

@@ -135,6 +135,9 @@ def inherit_copy_unit(
     source_cache: dict,
 ) -> None:
     """Apply one checked source measurement, leaving the raw observation intact."""
+    if target.normalized_value is None and any(c.role == "unit" for c in target_row.cells):
+        _LOGGER.info("copy_skip reason=unresolved_target_unit")
+        return
     raw = target_cache.get("cached_value")
     original = source_cache.get("cached_value")
     if not (

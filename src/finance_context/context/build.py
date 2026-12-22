@@ -445,6 +445,8 @@ def _stream_one_block(
                     item.cached_value for item in role_cells
                     if item.role == "unit" and item.cached_value
                 }
+                if layout_row.unresolved_scale:
+                    units.update(c.header for c in role_cells if c.role == "unit" and c.header)
                 own_unit = min(units, default=None)
                 if is_block_unit_caption(layout_row.label):
                     running_unit = layout_row.label.strip()
