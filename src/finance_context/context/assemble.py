@@ -12,7 +12,7 @@ from finance_context.context.measure import (
     _observed_numeric_formats,
     _parse_text,
     format_named_scales,
-    is_currency_pair,
+    has_currency_pair,
     is_physical_unit_caption,
     parse_measure,
 )
@@ -268,8 +268,11 @@ def _resolved_hints(
     label = layout_row.label or ""
     label_measure = _parse_text(label)
     # Валюта котировки в отдельной колонке не превращает курс в сумму.
-    if label_measure.unit == "ratio" and is_currency_pair(label):
-        return _measure_hints(label_measure)
+    if has_currency_pair(label):
+        if label_measure.unit == "ratio":
+            return _measure_hints(label_measure)
+        unit_text = unit_from_cell
+        report_unit = None
     maturity = _MATURITY_LABEL.match(label)
     maturity_bucket = maturity and _MATURITY_BUCKET.fullmatch(label[maturity.end():])
     if maturity_bucket and label_measure.unit in ("years", "count"):

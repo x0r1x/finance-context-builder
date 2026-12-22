@@ -7,7 +7,7 @@ from dataclasses import dataclass
 from functools import lru_cache
 
 from finance_context.layout.cells import parse_number
-from finance_context.layout.units import annotated_unit_caption
+from finance_context.layout.units import annotated_unit_caption, is_unit_text
 
 _LOGGER = logging.getLogger("finance_context.pipeline")
 
@@ -59,8 +59,10 @@ _SAFE_ISO = (
     "RON|BGN|UAH|KZT|BYN|AZN|AMD|INR|IDR|MYR|THB|VND|PHP|SGD|HKD|TWD|KRW|AED|"
     "SAR|QAR|ILS|EGP|ZAR|BRL|MXN|ARS|CLP|ISK|RSD|XAU|XAG"
 )
-_FX_PAIR = re.compile(rf"(?<!\w)(?:{_SAFE_ISO})\s*/\s*(?:{_SAFE_ISO})(?!\w)", re.I)
 _SCALED_ISO = _SAFE_ISO + "|TRY|ALL|PEN|COP|GEL|MAD|TOP|SOS|CUP"
+# В паре код ограничен разделителем. В старых отчётах встречается также BYR.
+_PAIR_ISO = _SCALED_ISO + "|BYR"
+_FX_PAIR = re.compile(rf"(?<!\w)(?:{_PAIR_ISO})\s*/\s*(?:{_PAIR_ISO})(?!\w)", re.I)
 # Bare `000` is a number (`1000 USD`), not a scale. The quoted form is `RUB'000`.
 _SCALE_TOKEN = r"mn|mm|bn|k|m|'000"
 _ISO_SCALED = re.compile(
@@ -216,36 +218,52 @@ def _fill(base: Measure, extra: Measure) -> Measure:
     )
 
 
+def has_currency_pair(text: str | None) -> bool:
+    """Само упоминание пары исключает заимствование единицы."""
+    return bool(text and "/" in text and _FX_PAIR.search(text))
+
+
 def is_currency_pair(text: str) -> bool:
-    """Пара задаёт размерность в самостоятельной котировке или подписи курса."""
+    """Самостоятельная котировка или название курса с пояснением."""
     pair = _FX_PAIR.search(text)
     if not pair:
         return False
     before = text[:pair.start()].casefold().strip(" ()[]:.,").split()
     after = text[pair.end():].casefold().strip(" ()[]:.,").split()
-    # Отдельная котировка допускает пометки периода и усреднения.
+    # Метки котировок могут стоять по обе стороны пары.
     modifiers = {"av", "avg", "average", "eop", "bop", "spot"}
-    words = [word for word in before + after if word not in modifiers]
-    if not words or words in (["rate"], ["exchange", "rate"], ["fx", "rate"]):
+    if all(word in modifiers for word in before + after):
         return True
-    # У развёрнутого названия курса пара может стоять в пояснении в скобках.
-    if "курс" not in before or after:
+    # Название курса должно быть главным словом, а не упоминанием в середине суммы.
+    if not before:
+        # После запятой у названия может быть пояснение.
+        before = text[pair.end():].casefold().partition(",")[0].strip(" ()[]:.").split()
+    if before in (["rate"], ["exchange", "rate"], ["fx", "rate"]):
+        return True
+    if "курс" not in before:
         return False
     pos = before.index("курс")
-    return (
-        all(word in {"обменный", "средний", "за", "период"} for word in before[:pos])
-        and (pos == len(before) - 1 or "(" in text[:pair.start()])
-    )
+    if pos == len(before) - 1:
+        return not pos or (pos == 1 and before[0].endswith(("ый", "ий", "ой")))
+    # В развёрнутом названии сама котировка бывает пояснением в скобках.
+    _, opening, note = text[:pair.start()].rpartition("(")
+    return bool(opening and note.strip().casefold() in modifiers)
 
 
 def _parse_text(text: str) -> Measure:
     if not text.strip():
         return Measure()
-    if is_currency_pair(text):
-        _LOGGER.info("measure reason=currency_pair")
-        return Measure(unit="ratio")
-    # Упоминание пары не указывает валюту суммы.
-    text = _FX_PAIR.sub(" ", text)
+    if has_currency_pair(text):
+        if is_currency_pair(text):
+            _LOGGER.info("measure reason=currency_pair")
+            return Measure(unit="ratio")
+        # Валюту вне пары принимаем только как отдельную подпись единицы.
+        rest = _FX_PAIR.sub(" ", text).strip()
+        caption = re.split(r"[,;:(]", rest)[-1].strip(" )")
+        if not is_unit_text(caption):
+            _LOGGER.info("measure_skip reason=ambiguous_currency_pair")
+            return Measure()
+        text = caption
     currency = currency_code_from_text(text)
     scale = _scale_from(text, currency)
     unit = _unit_from(text, currency)
@@ -269,11 +287,11 @@ def _parse_format(fmt: str) -> Measure:
     if _has_percent_operator(fmt):
         return Measure(unit="rate")
     visible = _without_format_spacing(fmt)
+    if has_currency_pair(visible):
+        _LOGGER.info("measure_format reason=currency_pair")
+        return Measure(unit="ratio")
     currency = currency_code_from_text(visible)
     if currency:
-        if _FX_PAIR.search(visible):
-            _LOGGER.info("measure_format reason=currency_pair")
-            return Measure(unit="ratio")
         if match := _PER_UNIT.search(visible):
             _LOGGER.info("measure_format reason=price")
             return Measure(unit="price", currency=currency, per=_per_label(match[1]))

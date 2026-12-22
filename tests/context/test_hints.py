@@ -6,7 +6,7 @@ from finance_context.context.assemble import _resolved_hints
 from finance_context.layout.models import LayoutRow
 
 
-@pytest.mark.parametrize("fmt", ['0" руб./т"', '0" USD/RUB"', '0" дней"'])
+@pytest.mark.parametrize("fmt", ['0" руб./т"', '0" USD/RUB"', '0" TRY/GEL"', '0" дней"'])
 def test_non_money_format_stops_copy_even_without_a_published_row(fmt: str) -> None:
     from finance_context.context.copy_units import copy_cell_accepts
 
@@ -116,22 +116,43 @@ def test_row_authority_preserves_compatible_composition(
     assert (hints.unit, hints.currency, hints.scale, hints.unit_per) == expected
 
 
-@pytest.mark.parametrize("label", [
-    "Переоценка USD/RUB", "Доход по EUR / USD за год", "USD/CHF valuation",
-    "Exchange rate differences USD/RUB", "Доход за курс USD/RUB",
-])
-def test_pair_inside_amount_does_not_name_its_currency(label):
-    hints = _resolved_hints(
-        LayoutRow(row=8, label=label, kind="fact"), None, report_unit="тыс. руб.",
-    )
-    assert (hints.unit, hints.currency, hints.scale) == ("money", "RUB", "k")
+PAIR_CASES = [
+    ("USD/RUB", "ratio"), ("Обменный курс EUR / USD", "ratio"),
+    ("USD/CHF average", "ratio"), ("Exchange rate CHF/USD", "ratio"),
+    ("Курс USD/RUB на конец периода", "ratio"), ("USD/RUB на конец года", None),
+    ("Средний курс USD/RUB за год", "ratio"), ("Курс USD/RUB, прогноз", "ratio"),
+    ("USD/RUB (ЦБ)", None), ("Валютный курс USD/RUB", "ratio"),
+    ("Прогноз курса USD/RUB", None), ("EUR/USD forecast", None),
+    ("USD/RUB exchange rate, end of period", "ratio"),
+    ("Расчётный курс CAD / JPY на дату выдачи", "ratio"),
+    ("Курс рубля к доллару (eop USD/BYR)", "ratio"), ("TRY/JPY", "ratio"),
+    ("Резерв по USD/BYR", None), ("Корректировка CHF/GEL", None),
+    ("FX rate GBP/CHF", "ratio"), ("Переоценка USD/RUB", None),
+    ("Доход по EUR / USD за год", None), ("USD/CHF valuation", None),
+    ("Exchange rate differences USD/RUB", None), ("Доход за курс USD/RUB", None),
+    ("USD/RUB exchange rate differences", None), ("Маржа EUR/GBP (FX)", None),
+    ("Резерв по CNY/KZT", None), ("AUD/NZD hedge", None),
+]
 
 
-@pytest.mark.parametrize("label", [
-    "USD/RUB", "Обменный курс EUR / USD", "USD/CHF average", "Exchange rate CHF/USD",
-])
-def test_rate_caption_with_currency_pair(label):
+@pytest.mark.parametrize(("label", "kind"), PAIR_CASES)
+@pytest.mark.parametrize("banner", [None, "млн EUR"])
+def test_pair_requires_local_evidence(label, kind, banner):
     hints = _resolved_hints(
-        LayoutRow(row=8, label=label, kind="fact"), None, report_unit="тыс. руб.",
+        LayoutRow(row=8, label=label, kind="fact"), banner, report_unit="тыс. руб.",
     )
-    assert (hints.unit, hints.currency, hints.scale) == ("ratio", None, None)
+    assert (hints.unit, hints.currency, hints.scale) == (kind, None, None)
+
+
+@pytest.mark.parametrize(("suffix", "cell", "fmt", "currency", "scale"), [
+    (", тыс. руб.", None, "General", "RUB", "k"),
+    ("", "млн USD", "General", "USD", "m"),
+    ("", None, '0" EUR"', "EUR", None),
+])
+def test_local_pair_amount(suffix, cell, fmt, currency, scale):
+    hints = _resolved_hints(
+        LayoutRow(row=8, label="Переоценка USD/RUB" + suffix, kind="fact"),
+        cell or "млрд руб.", unit_from_cell=cell, number_formats=[(fmt, "90")],
+        report_unit="тыс. руб.",
+    )
+    assert (hints.unit, hints.currency, hints.scale) == ("money", currency, scale)

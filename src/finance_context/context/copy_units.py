@@ -12,6 +12,7 @@ from finance_context.context.measure import (
     _observed_numeric_formats,
     _parse_format,
     format_named_scales,
+    has_currency_pair,
     is_physical_unit_caption,
     parse_measure,
 )
@@ -135,6 +136,9 @@ def inherit_copy_unit(
     source_cache: dict,
 ) -> None:
     """Apply one checked source measurement, leaving the raw observation intact."""
+    if has_currency_pair(target_row.label):
+        _LOGGER.info("copy_skip reason=currency_pair_requires_local_unit")
+        return
     if target.normalized_value is None and any(c.role == "unit" for c in target_row.cells):
         _LOGGER.info("copy_skip reason=unresolved_target_unit")
         return

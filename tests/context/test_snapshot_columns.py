@@ -176,6 +176,7 @@ def test_single_date_cannot_give_unrelated_cells_a_period(ambiguous):
 
 
 @pytest.mark.parametrize(("override", "expected"), [
+    ("pair", [1, 1]),
     ("corner", [1000000, 1000000]),
     ("unit_heading", [1000000, 1000000]),
     ("unit", [1000000, 1000000]),
@@ -198,7 +199,9 @@ def test_local_measurements_outrank_a_copied_date(override, expected):
     cells = [_c("Книга", c.addr, c.value, formula=c.formula) for c in spec.cells]
     by_addr = {c["addr"]: c for c in cells}
     by_addr[ref(amount, 5)]["merge_end_col"] = detail
-    if override in {"corner", "conflict"}:
+    if override == "pair":
+        by_addr[ref(1, 7)]["cached_value"] = "Облигации USD/RUB"
+    if override in {"corner", "conflict", "pair"}:
         cells.append(_c("Книга", ref(1, 5), "млн руб."))
     if override == "conflict":
         cells.append(_c("Книга", ref(2, 5), "тыс. руб."))
