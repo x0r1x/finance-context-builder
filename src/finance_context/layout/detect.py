@@ -64,6 +64,7 @@ from finance_context.layout.rows import (
     _year_run_is_header,
 )
 from finance_context.layout.sensitivity import sensitivity_blocks
+from finance_context.layout.single_period import single_report_axis
 from finance_context.layout.snapshots import snapshot_blocks, snapshot_units
 from finance_context.layout.timelines import _share_repeated_axes, link_workbook_timelines
 from finance_context.layout.units import is_unit_text
@@ -216,6 +217,10 @@ def _blocks_indexed(
         by_row = _without_taken(by_row, reserved)
         bind_row_index(by_row)
     found, axis_notes = _axis_candidates(sheet, by_row, date1904, hidden_cols)
+    if not found and not (grids or snapshots):
+        single = single_report_axis(sheet, by_row, date1904, set(hidden_cols or ()))
+        if single is not None:
+            found.append(single)
     if fallbacks:
         found = [(band, a) for band, a in found if not fallbacks.rejects(sheet, a, by_row)]
     horizontal_headers = sorted({axis.header_row for _band, axis in found if not axis.transposed})
