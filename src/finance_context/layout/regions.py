@@ -10,7 +10,7 @@ from __future__ import annotations
 from bisect import bisect_left, bisect_right
 from collections import defaultdict
 from functools import lru_cache
-from itertools import pairwise
+from itertools import islice, pairwise
 from typing import NamedTuple
 
 from finance_context.layout.cells import _is_number, _text
@@ -230,7 +230,7 @@ def _populated(c):
     )
 
 
-def _body(header, by_row, rows, end, date1904, *, after=0):
+def _body_rows(header, by_row, rows, end, date1904, *, after=0):
     for i in range(bisect_right(rows, max(header.row, after)), bisect_left(rows, end)):
         r = rows[i]
         cells = by_row[r]
@@ -245,8 +245,11 @@ def _body(header, by_row, rows, end, date1904, *, after=0):
             )
             for c in cells
         ):
-            return True
-    return False
+            yield r
+
+
+def _body(header, by_row, rows, end, date1904, *, after=0):
+    return next(_body_rows(header, by_row, rows, end, date1904, after=after), None) is not None
 
 
 def _implicit_stubs(head, by_row, rows, end, date1904):
@@ -366,6 +369,27 @@ def _same_calendar(a, b, by_row, date1904):
     return all(x is not None and x.kind == "period" for x in left) and left == right
 
 
+def _continuous_lane(a, b, by_row, rows, end, date1904):
+    """A full-width row cut must not sever any continuing physical lane."""
+    if (a.start, a.values) == (b.start, b.values) or _same_calendar(a, b, by_row, date1904):
+        return True
+    # A compact column of explicitly labelled values within the same stub
+    # and old value columns is not a competing owner. Leave admission and
+    # the shapes of these rows to the existing report/parameter parsers.
+    if a.start != b.start or a.label != b.label or len(b.values) != 1:
+        return False
+    col = b.values[0]
+    if col not in a.values:
+        return False
+    cells = {int(c["col"]): c for c in by_row[b.row]}
+    if col not in cells or _role(_text(cells[col], date1904) or "") != "value":
+        return False
+    # Two named value rows are an actual list, even under the old ruler.
+    # A singleton scalar is not a standalone table (coverage.py).
+    body = _body_rows(b, by_row, rows, end, date1904)
+    return next(islice(body, 1, 2), None) is None
+
+
 def report_regions(by_row, date1904, name_headers=None):
     """Sparse coordinate views, preserving source addresses and heading ancestry."""
     heads = _headings(
@@ -386,13 +410,17 @@ def report_regions(by_row, date1904, name_headers=None):
     # Distinguish truly stacked tables from offset horizontal headers. Only
     # split at a vacant row AFTER an aligned body, not between heading levels.
     row_cuts = []
-    for a, b in pairwise(heads):
-        if a.row == b.row or (a.start, a.values) == (b.start, b.values):
+    levels = defaultdict(list)
+    for h in heads:
+        levels[h.row].append(h)
+    for n, (above, below) in enumerate(pairwise(levels.values()), start=1):
+        # A boundary applies to the whole row, not just the last stub on
+        # the upper level and the first on the lower. A neighbouring panel
+        # ending earlier does not detach a repeated ruler from its source.
+        end = header_rows[n + 1] if n + 1 < len(header_rows) else float("inf")
+        if any(_continuous_lane(a, b, by_row, rows, end, date1904) for a in above for b in below):
             continue
-        if _same_calendar(a, b, by_row, date1904):
-            # A repeated ruler can present a different preceding metadata
-            # caption in a new section, without starting a new report.
-            continue
+        a, b = above[-1], below[0]
         if (a.values[-1] < b.start or b.values[-1] < a.start) and _body(
             a, by_row, rows, float("inf"), date1904, after=b.row
         ):
