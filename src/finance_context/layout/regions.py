@@ -28,7 +28,9 @@ class _Heading(NamedTuple):
     row: int
     start: int
     label: int
+    label_end: int
     values: tuple[int, ...]
+    has_fields: bool
 
 
 @lru_cache(maxsize=2048)
@@ -45,61 +47,104 @@ def _named(cell, headers):
     return _role(raw) == "label" or _is_name_header(raw, headers)
 
 
+def _captions(cells, name_headers, date1904):
+    labels = {int(c["col"]) for c in cells if _named(c, name_headers)}
+    units = {
+        int(c["col"])
+        for c in cells
+        if isinstance(c.get("cached_value"), str)
+        and c["cached_value"][:1].isalpha()
+        and not c.get("hidden")
+        and _role(c["cached_value"]) == "unit"
+    }
+    if not labels and not units:
+        return []
+    ordered = sorted((c for c in cells if _populated(c)), key=lambda c: int(c["col"]))
+    for left, right in pairwise(ordered):
+        if int(right["col"]) in units and int(left["col"]) not in labels:
+            raw = left.get("cached_value")
+            if (
+                isinstance(raw, str)
+                and raw[:1].isalpha()
+                and not left.get("hidden")
+                and _role(raw) is None
+                and not classify_header(raw)
+                and not left.get("formula_raw")
+                and not left.get("formula_template")
+            ):
+                labels.add(int(left["col"]))
+    groups = []
+    for index, c in enumerate(ordered):
+        if int(c["col"]) in labels:
+            preceding = index - 1 if index and int(ordered[index - 1]["col"]) in units else index
+            groups.append((preceding, index))
+    return [
+        (ordered[begin : (groups[n + 1][0] if n + 1 < len(groups) else len(ordered))], ordered[idx])
+        for n, (begin, idx) in enumerate(groups)
+    ]
+
+
 def _headings(by_row, date1904, name_headers):
     result = []
-    for row, cells in by_row.items():
-        labels = {int(c["col"]) for c in cells if _named(c, name_headers)}
-        # A local name does not have to occur in the configured dictionary:
-        # a descriptive stub before an explicit unit heading is structural
-        # evidence too. Its aligned data row is checked separately below.
-        units = {
-            int(c["col"])
-            for c in cells
-            if isinstance(c.get("cached_value"), str)
-            and c.get("cached_value")
-            and c["cached_value"][0].isalpha()
-            and not c.get("hidden")
-            and _role(c["cached_value"]) == "unit"
-        }
-        if not labels and not units:
-            continue
-        ordered = sorted((c for c in cells if _populated(c)), key=lambda c: int(c["col"]))
-        for left, right in pairwise(ordered):
-            if int(right["col"]) in units and int(left["col"]) not in labels:
-                raw = left.get("cached_value")
-                if (
-                    isinstance(raw, str)
-                    and raw
-                    and raw[0].isalpha()
-                    and not left.get("hidden")
-                    and _role(raw) is None
-                    and not classify_header(raw)
-                    and not left.get("formula_raw")
-                    and not left.get("formula_template")
-                ):
-                    labels.add(int(left["col"]))
-        start = label = None
-        values = []
-        previous = None
-        for c in ordered:
-            col = int(c["col"])
-            if col in labels:
-                if values:
-                    result.append(_Heading(row, start, label, tuple(values)))
-                label = start = col
-                values = []
-                # A unit stub can precede its name; do not give it to its neighbour.
-                if previous and _role(_text(previous, date1904) or "") == "unit":
-                    start = int(previous["col"])
-            elif label is not None and not c.get("hidden"):
+    pending = {}
+    previous = None
+    for row in sorted(by_row):
+        cells = by_row[row]
+        # Stacked header levels: inherit physical stubs from an unfinished
+        # neighbouring header, never its values. Occupied cells below them
+        # supersede the old captions. A blank row ends the header band.
+        if pending and row == previous + 1:
+            joined = dict(pending)
+            joined.update((int(c["col"]), c) for c in cells if _populated(c))
+            cells = joined.values()
+        pending = {}
+        for group, label in _captions(cells, name_headers, date1904):
+            name = int(label["col"])
+            fields = [c for c in group if int(c["col"]) > name]
+            values = []
+            for c in fields:
                 text = _text(c, date1904) or ""
                 hit = classify_header(text)
-                if (hit and hit.kind == "period") or _role(text) == "value":
-                    values.append(col)
-            previous = c
-        if values:
-            result.append(_Heading(row, start, label, tuple(values)))
+                if not c.get("hidden") and (
+                    (hit and hit.kind == "period") or _role(text) == "value"
+                ):
+                    values.append(int(c["col"]))
+            if not values:
+                if all(
+                    not c.get("formula_raw")
+                    and not c.get("formula_template")
+                    and not _is_number(_text(c, date1904) or "")
+                    for c in group
+                ):
+                    pending.update((int(c["col"]), c) for c in group)
+                continue
+            # A name can govern an indented body cell in its own stub
+            # area; code/unit/note/value headings delimit that area. Honour
+            # a narrower explicit merge: never borrow an unrelated field.
+            end = int(fields[0]["col"]) - 1
+            end = min(end, label.get("merge_end_col") or end)
+            typed_fields = any(
+                _role(_text(c, date1904) or "") in {"index", "unit", "note"}
+                for c in group
+                if int(c["col"]) < values[0] and int(c["col"]) != name
+            )
+            result.append(
+                _Heading(
+                    row, int(group[0]["col"]), name, max(name, end), tuple(values), typed_fields
+                )
+            )
+        previous = row
     return sorted(result)
+
+
+def _has_name(header, cells, date1904):
+    for c in cells:
+        if not header.label <= int(c["col"]) <= header.label_end or c.get("hidden"):
+            continue
+        label = _label_piece(c, date1904)
+        if label and not is_unit_text(label):
+            return True
+    return False
 
 
 def _populated(c):
@@ -112,7 +157,7 @@ def _body(header, by_row, rows, end, date1904, *, after=0):
     for i in range(bisect_right(rows, max(header.row, after)), bisect_left(rows, end)):
         r = rows[i]
         cells = by_row[r]
-        if not any(int(c["col"]) == header.label and _label_piece(c, date1904) for c in cells):
+        if not _has_name(header, cells, date1904):
             continue
         if any(
             int(c["col"]) in header.values
@@ -134,12 +179,17 @@ def _implicit_stubs(head, by_row, rows, end, date1904):
     gaps = {right: (left, right) for left, right in pairwise(head.values) if right - left >= 3}
     if not gaps:
         return [head]
+    # Local metadata may occupy any number of columns (code, note,
+    # unit, hierarchy). Only a unique non-metadata row name is evidence.
+    metadata = set()
+    for c in by_row[head.row]:
+        if _role(_text(c, date1904) or "") in {"unit", "index", "note"}:
+            metadata.add(int(c["col"]))
     owners = defaultdict(set)
     for i in range(bisect_right(rows, head.row), bisect_left(rows, end)):
         cells = sorted(by_row[rows[i]], key=lambda c: int(c["col"]))
         by_col = {int(c["col"]): c for c in cells if _populated(c)}
-        name = by_col.get(head.label)
-        if not name or not _label_piece(name, date1904):
+        if not _has_name(head, by_col.values(), date1904):
             continue
         for right, (left, _) in gaps.items():
             if left not in by_col or right not in by_col:
@@ -152,21 +202,26 @@ def _implicit_stubs(head, by_row, rows, end, date1904):
             ):
                 continue
             interior = [c for col, c in by_col.items() if left < col < right]
-            if len(interior) != 2:
-                continue
-            stub, unit = interior
-            label = _label_piece(stub, date1904)
-            if label and not is_unit_text(label) and is_unit_text(_text(unit, date1904)):
-                owners[right].add(int(stub["col"]))
+            names = []
+            saw_unit = False
+            for c in interior:
+                if is_unit_text(_text(c, date1904)):
+                    saw_unit = True
+                elif int(c["col"]) not in metadata and _label_piece(c, date1904):
+                    names.append(int(c["col"]))
+            if saw_unit and len(names) == 1:
+                owners[right].add(names[0])
     result = []
-    start, label, values = head.start, head.label, []
+    start, label, label_end, values = head.start, head.label, head.label_end, []
+    fields = head.has_fields
     for col in head.values:
         if len(owners[col]) == 1:
-            result.append(_Heading(head.row, start, label, tuple(values)))
-            start = label = next(iter(owners[col]))
+            result.append(_Heading(head.row, start, label, label_end, tuple(values), fields))
+            start = label = label_end = next(iter(owners[col]))
+            fields = True
             values = []
         values.append(col)
-    result.append(_Heading(head.row, start, label, tuple(values)))
+    result.append(_Heading(head.row, start, label, label_end, tuple(values), fields))
     return result
 
 
@@ -232,18 +287,32 @@ def report_regions(by_row, date1904, name_headers=None):
         if len(starts) < 2:
             regions.append((band, {}))
             continue
-        # Every named pane must have its own aligned values and its ruler
-        # must end before the next label. Overlapping rulers cannot prove a seam.
+        # Prove each boundary independently: one unresolved far-away
+        # panel is not a reason to undo a demonstrated boundary elsewhere.
+        # Adjacent caption fields without aligned facts are not two owners.
         band_rows = sorted(band)
-        cuts = starts[1:]
-        if any(
-            bisect_right(cuts, h.start) != bisect_right(cuts, h.values[-1])
-            or not _body(h, band, band_rows, float("inf"), date1904)
-            for h in headers
-        ):
+        groups = defaultdict(list)
+        for h in headers:
+            groups[h.start].append(h)
+        has_body = {
+            start: any(_body(h, band, band_rows, float("inf"), date1904) for h in group)
+            for start, group in groups.items()
+        }
+        cuts = [
+            right
+            for left, right in pairwise(starts)
+            if (
+                has_body[left]
+                and (has_body[right] or any(h.has_fields for h in groups[right]))
+                or has_body[right]
+                and any(h.has_fields for h in groups[left])
+            )
+            and not any(h.start < right <= h.values[-1] for h in headers)
+        ]
+        if cuts:
+            regions.extend(
+                (local, inherited) for local, _, inherited in _slices(band, headers, cuts, True)
+            )
+        else:
             regions.append((band, {}))
-            continue
-        regions.extend(
-            (local, inherited) for local, _, inherited in _slices(band, headers, cuts, True)
-        )
     return regions
