@@ -186,3 +186,55 @@ def test_no_unwarranted_single_period(variant):
         .axes
     )
     assert not any(len(a.periods) == 1 and a.periods[0].period_key == "2032" for a in axes)
+
+
+@pytest.mark.parametrize(
+    ("caption", "start", "merge", "eligible"),
+    [
+        ("Номер договора", "G", None, False),
+        ("Идентификатор проекта", "G", None, False),
+        ("Номер счёта", "G", None, False),
+        ("Account number", "G", None, False),
+        ("Year of contract signing", "G", None, False),
+        ("Год ввода объекта", "G", None, False),
+        ("Лимит согласования", "E", "E3:G3", False),
+        ("Отчётный год", "G", None, True),
+        ("Fiscal year", "G", None, True),
+        ("Год", "G", None, True),
+        ("Сводный отчёт", "B", None, True),
+    ],
+)
+def test_column_caption_owns_the_candidate_year(tmp_path, caption, start, merge, eligible):
+    job, label = "c" * 64, "Расчётное значение"
+    book, _, _ = _book(False)
+    book.cells = [c for c in book.cells if parse_addr(c.addr)[1] <= 6]
+    for c in book.cells:
+        col, r = parse_addr(c.addr)
+        if r in (5, 6):
+            c.addr = f"{index_to_col(col)}{r + 1}"
+    book.cells.extend(
+        [
+            CellSpec(f"{start}3", caption, type="inlineStr"),
+            CellSpec("B10", label, type="inlineStr"),
+            CellSpec("C10", "тыс. руб.", type="inlineStr"),
+            CellSpec("G10", "550"),
+        ]
+    )
+    if merge:
+        book.merges = [merge]
+    settings = Settings(_env_file=None, data_dir=tmp_path, embedded_worker=False)
+    dest, work = session_job_dir(tmp_path, job), shared_book_dir(tmp_path, job)
+    build_xlsx(work / "source/source.xlsx", sheets=[book])
+    Pipeline(settings).run(dest, job_id=job, shared_dir=work, source_filename="input.xlsx")
+    base = f"/v1/context-jobs/{job}/"
+    with TestClient(create_app(settings)) as api:
+        response = api.get(base + "catalog", params={"q": label})
+        response.raise_for_status()
+        found = []
+        for row in response.json()["rows"]:
+            response = api.get(base + "observations", params={"row_key": row["row_key"]})
+            response.raise_for_status()
+            for obs in response.json()["observations"]:
+                if obs["period_id"] == "2032":
+                    found.append((obs["source"]["cell"], obs["value"]))
+        assert found == ([("G10", "550")] if eligible else [])

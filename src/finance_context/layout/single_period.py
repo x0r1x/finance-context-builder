@@ -9,11 +9,31 @@ from __future__ import annotations
 
 from finance_context.layout.cells import _is_number, _text
 from finance_context.layout.models import AxisPeriod, TimeAxis
+from finance_context.layout.periods import normalize_header
 from finance_context.layout.rows import _caption_role, _is_bare_year_text, _label_piece
 from finance_context.layout.units import is_unit_text
 
 _ACTUAL = {"actual", "факт"}
 _FORECAST = {"forecast", "plan", "прогноз", "план"}
+# A caption directly governing the numeric field has higher priority than
+# its four-digit shape. Recognize explicit calendar semantics, not ID keywords.
+_YEAR_CAPTIONS = {
+    "year",
+    "calendar year",
+    "reporting year",
+    "fiscal year",
+    "financial year",
+    "fy",
+    "год",
+    "отчетный год",
+    "финансовый год",
+    "календарный год",
+}
+
+
+def _year_caption(cell, date1904):
+    text = normalize_header(_text(cell, date1904)) or ""
+    return not (_formula(cell) or cell.get("hidden")) and text.casefold() in _YEAR_CAPTIONS
 
 
 def _formula(cell):
@@ -46,6 +66,7 @@ def single_report_axis(sheet, by_row, date1904, hidden_cols):
     # Titles may precede this stand-alone table. A second region, or another
     # value next to a title, makes ownership ambiguous: leave normal detection alone.
     flags = {}
+    noncalendar_titles = {}
     saw_value = False
     header = None
     last_body = None
@@ -58,11 +79,20 @@ def single_report_axis(sheet, by_row, date1904, hidden_cols):
             columns = _columns(cells, date1904)
             if columns:
                 name, unit, period, year = columns
-                if {name, unit, period} & hidden_cols:
+                if {name, unit, period} & hidden_cols or any(
+                    start <= period <= end for start, end in noncalendar_titles.items()
+                ):
                     return None
                 header = previous = row
-            elif len(cells) != 1 or not _label_piece(next(iter(cells.values())), date1904):
-                return None
+            else:
+                if len(cells) != 1:
+                    return None
+                [(start, cell)] = cells.items()
+                if not _year_caption(cell, date1904):
+                    if not _label_piece(cell, date1904):
+                        return None
+                    end = cell.get("merge_end_col") or start
+                    noncalendar_titles[start] = max(end, noncalendar_titles.get(start, start))
             continue
         # A distant row cannot borrow the report label or its period.
         if row - previous > 3:
