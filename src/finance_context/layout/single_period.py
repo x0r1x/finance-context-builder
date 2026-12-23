@@ -7,6 +7,7 @@ complementary actual/forecast flags, and an aligned body on the same sheet.
 
 from __future__ import annotations
 
+import re
 from typing import NamedTuple
 
 from finance_context.layout.cells import _is_number, _text
@@ -19,23 +20,26 @@ _ACTUAL = {"actual", "факт"}
 _FORECAST = {"forecast", "plan", "прогноз", "план"}
 # A caption directly governing the numeric field has higher priority than
 # its four-digit shape. Recognize explicit calendar semantics, not ID keywords.
-_YEAR_CAPTIONS = {
+# A subordinate "year" alone could be the vintage/cohort, not the period of
+# the measure. Only explicit reporting semantics can resolve an unknown banner.
+_REPORTING = {"reporting year", "fiscal year", "financial year", "отчетный год", "финансовый год"}
+_YEAR_WORD = re.compile(r"\b(?:years?|fy|год(?:а|у|ы|ов|ом)?)\b", re.IGNORECASE)
+_CALENDAR_NUMBER = re.compile(r"(?<!\d)(?:19|20)\d{2}(?!\d)")
+_YEAR_CAPTIONS = _REPORTING | {
     "year",
     "calendar year",
-    "reporting year",
-    "fiscal year",
-    "financial year",
     "fy",
     "год",
-    "отчетный год",
-    "финансовый год",
     "календарный год",
 }
 
 
 def _year_caption(cell, date1904):
     text = normalize_header(_text(cell, date1904)) or ""
-    return not (_formula(cell) or cell.get("hidden")) and text.casefold() in _YEAR_CAPTIONS
+    caption = text.casefold()
+    if not (_formula(cell) or cell.get("hidden")) and caption in _YEAR_CAPTIONS:
+        return caption
+    return None
 
 
 def _formula(cell):
@@ -71,9 +75,10 @@ class _Heading(NamedTuple):
     is_year: bool
 
 
-def _owns_year(by_row, order, header, name, unit, period, date1904):
+def _owns_year(by_row, order, header, name, unit, period, year, date1904):
     """Check only ancestors of this value column. Overlap alone is not ancestry."""
     owner = None
+    needs_reporting_field = False
     for row in order:
         if row == header:
             break
@@ -81,12 +86,24 @@ def _owns_year(by_row, order, header, name, unit, period, date1904):
             end = cell.get("merge_end_col") or start
             if not start <= period <= end:
                 continue
-            heading = _Heading(row, start, end, _year_caption(cell, date1904))
+            caption = _year_caption(cell, date1904)
+            heading = _Heading(row, start, end, caption is not None)
             # A plain caption may be a group above the *whole* table. Within
             # the value area it names a field instead (e.g. a contract ID);
             # a later "year" is not authority to relabel that field.
-            if not heading.is_year and heading.anchor > min(name, unit):
-                return False
+            if not heading.is_year:
+                text = _text(cell, date1904) or ""
+                if (
+                    heading.anchor > min(name, unit)
+                    or _YEAR_WORD.search(text)
+                    or any(number != year for number in _CALENDAR_NUMBER.findall(text))
+                ):
+                    # The group may itself name another time dimension. Do not
+                    # select *either* year when their relationship is unknown.
+                    return False
+                needs_reporting_field = True
+            elif caption in _REPORTING:
+                needs_reporting_field = False
             if owner and (
                 owner.row == row
                 or start < owner.anchor
@@ -99,7 +116,12 @@ def _owns_year(by_row, order, header, name, unit, period, date1904):
         return True  # Nothing labels the bare year; the flags/body must still prove it.
     # A group title alone cannot decide the meaning of a field. A local,
     # explicit leaf below it can; never borrow one from the next panel.
-    return owner.is_year and owner.anchor > max(name, unit) and header - owner.row <= 3
+    return (
+        owner.is_year
+        and not needs_reporting_field
+        and owner.anchor > max(name, unit)
+        and header - owner.row <= 3
+    )
 
 
 def single_report_axis(sheet, by_row, date1904, hidden_cols):
@@ -120,7 +142,7 @@ def single_report_axis(sheet, by_row, date1904, hidden_cols):
             if columns:
                 name, unit, period, year = columns
                 if {name, unit, period} & hidden_cols or not _owns_year(
-                    by_row, ordered, row, name, unit, period, date1904
+                    by_row, ordered, row, name, unit, period, year, date1904
                 ):
                     return None
                 header = previous = row
