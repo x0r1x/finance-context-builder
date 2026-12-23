@@ -1,7 +1,7 @@
 from __future__ import annotations
 
 from bisect import bisect_left
-from collections import defaultdict
+from collections import Counter, defaultdict
 from dataclasses import replace
 from pathlib import Path
 
@@ -46,6 +46,7 @@ from finance_context.layout.params import (
     detect_params_block,
 )
 from finance_context.layout.periods import classify_header
+from finance_context.layout.regions import report_regions
 from finance_context.layout.report_units import report_units
 from finance_context.layout.resolve import project_axis
 from finance_context.layout.rows import (
@@ -177,22 +178,41 @@ def _blocks_for_sheet(
     by_row: dict[int, list[dict]] = defaultdict(list)
     for cell in cells:
         by_row[int(cell["row"])].append(cell)
-    bind_row_index(by_row)
+    regions = report_regions(by_row, date1904, name_headers)
+    publications = []
     try:
-        return _blocks_indexed(
-            sheet,
-            by_row,
-            date1904,
-            edges,
-            hidden_cols,
-            hidden_row_ids,
-            summary_below,
-            defined_names,
-            name_headers,
-            fallbacks,
-        )
+        for region, inherited in regions:
+            bind_row_index(region)
+            publications.append(_blocks_indexed(
+                sheet, region, date1904, edges, hidden_cols, hidden_row_ids, summary_below,
+                defined_names, name_headers, fallbacks, inherited,
+            ))
     finally:
         clear_row_index()
+    if len(publications) == 1:
+        return publications[0]
+    # Independent regions may start on one physical row. Use the same column
+    # suffix as two horizontal axes detected in a single ordinary report.
+    ids = Counter(axis.id for _, axes, _ in publications for axis in axes)
+    all_blocks, all_axes, all_notes = [], [], []
+    for blocks, axes, notes in publications:
+        renamed = {
+            axis.id: f"{axis.id}c{axis.periods[0].col}"
+            for axis in axes if ids[axis.id] > 1
+        }
+        for axis in axes:
+            axis.id = renamed.get(axis.id, axis.id)
+        for block in blocks:
+            if block.axis_ids:
+                block.axis_ids = [renamed.get(key, key) for key in block.axis_ids]
+                block.block_id = renamed.get(block.block_id, block.block_id)
+                if block.axis is not None:
+                    block.axis.id = renamed.get(block.axis.id, block.axis.id)
+        all_blocks.extend(blocks)
+        all_axes.extend(axes)
+        all_notes.extend(notes)
+    _disambiguate_ids(all_blocks)
+    return all_blocks, all_axes, list(dict.fromkeys(all_notes))
 
 
 def _blocks_indexed(
@@ -206,6 +226,7 @@ def _blocks_indexed(
     defined_names: list | None,
     name_headers: tuple[str, ...] | None = None,
     fallbacks: DateFallbacks | None = None,
+    ancestors: dict[int, list[dict]] | None = None,
 ) -> tuple[list[Block], list[TimeAxis], list[str]]:
     grids, grid_cells = sensitivity_blocks(sheet, by_row, date1904)
     if grid_cells:
@@ -220,7 +241,12 @@ def _blocks_indexed(
     single_body = None
     single_ruler = None
     if not found and not (grids or snapshots):
-        single = single_report_axis(sheet, by_row, date1904, set(hidden_cols or ()))
+        single_rows = by_row
+        if ancestors:
+            single_rows = dict(by_row)
+            for row, ancestors_here in ancestors.items():
+                single_rows[row] = [*by_row.get(row, ()), *ancestors_here]
+        single = single_report_axis(sheet, single_rows, date1904, set(hidden_cols or ()))
         if single is not None:
             single_body, single_ruler, axis = single
             found.append(([axis.header_row], axis))
