@@ -7,6 +7,8 @@ complementary actual/forecast flags, and an aligned body on the same sheet.
 
 from __future__ import annotations
 
+from typing import NamedTuple
+
 from finance_context.layout.cells import _is_number, _text
 from finance_context.layout.models import AxisPeriod, TimeAxis
 from finance_context.layout.periods import normalize_header
@@ -62,16 +64,54 @@ def _columns(cells, date1904):
     return columns["label"], columns["unit"], period, year
 
 
+class _Heading(NamedTuple):
+    row: int
+    anchor: int
+    end: int
+    is_year: bool
+
+
+def _owns_year(by_row, order, header, name, unit, period, date1904):
+    """Check only ancestors of this value column. Overlap alone is not ancestry."""
+    owner = None
+    for row in order:
+        if row == header:
+            break
+        for start, cell in _content(by_row[row]).items():
+            end = cell.get("merge_end_col") or start
+            if not start <= period <= end:
+                continue
+            heading = _Heading(row, start, end, _year_caption(cell, date1904))
+            # A plain caption may be a group above the *whole* table. Within
+            # the value area it names a field instead (e.g. a contract ID);
+            # a later "year" is not authority to relabel that field.
+            if not heading.is_year and heading.anchor > min(name, unit):
+                return False
+            if owner and (
+                owner.row == row
+                or start < owner.anchor
+                or end > owner.end
+                or (start == owner.anchor and end == owner.end and heading.is_year != owner.is_year)
+            ):
+                return False
+            owner = heading
+    if owner is None:
+        return True  # Nothing labels the bare year; the flags/body must still prove it.
+    # A group title alone cannot decide the meaning of a field. A local,
+    # explicit leaf below it can; never borrow one from the next panel.
+    return owner.is_year and owner.anchor > max(name, unit) and header - owner.row <= 3
+
+
 def single_report_axis(sheet, by_row, date1904, hidden_cols):
     # Titles may precede this stand-alone table. A second region, or another
     # value next to a title, makes ownership ambiguous: leave normal detection alone.
     flags = {}
-    noncalendar_titles = {}
     saw_value = False
     header = None
     last_body = None
     previous = None
-    for row in sorted(by_row):
+    ordered = sorted(by_row)
+    for row in ordered:
         cells = _content(by_row[row])
         if not cells:
             continue
@@ -79,20 +119,16 @@ def single_report_axis(sheet, by_row, date1904, hidden_cols):
             columns = _columns(cells, date1904)
             if columns:
                 name, unit, period, year = columns
-                if {name, unit, period} & hidden_cols or any(
-                    start <= period <= end for start, end in noncalendar_titles.items()
+                if {name, unit, period} & hidden_cols or not _owns_year(
+                    by_row, ordered, row, name, unit, period, date1904
                 ):
                     return None
                 header = previous = row
-            else:
-                if len(cells) != 1:
-                    return None
-                [(start, cell)] = cells.items()
-                if not _year_caption(cell, date1904):
-                    if not _label_piece(cell, date1904):
-                        return None
-                    end = cell.get("merge_end_col") or start
-                    noncalendar_titles[start] = max(end, noncalendar_titles.get(start, start))
+            elif not all(
+                _year_caption(cell, date1904) or _label_piece(cell, date1904)
+                for cell in cells.values()
+            ):
+                return None
             continue
         # A distant row cannot borrow the report label or its period.
         if row - previous > 3:

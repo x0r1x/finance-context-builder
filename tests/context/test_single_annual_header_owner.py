@@ -1,0 +1,113 @@
+"""A broad report caption cannot choose an axis; a narrower, typed field can."""
+
+from pathlib import Path
+
+import pytest
+from fastapi.testclient import TestClient
+from tests.helpers.xlsx import CellSpec, SheetSpec, build_xlsx
+
+from finance_context.api.app import create_app
+from finance_context.app.pipeline import Pipeline
+from finance_context.excel.a1 import format_addr
+from finance_context.settings import Settings
+from finance_context.store.paths import session_job_dir, shared_book_dir
+
+# (row band, first column, last column, caption); physical table = D/E/J.
+# None and a number with a time-related name are not authorization to use a year.
+_PARENT = (2, 3, 12, "Управленческая отчётность")
+_SECTION = (3, 4, 11, "Затраты проекта")
+_FIELD = (5, 9, 10, "Отчётный год")
+_ID = (5, 9, 10, "Номер раздела")
+_SIDE = (5, 12, 13, "Номер раздела")
+_CASES = [
+    ([_PARENT, _SECTION, _FIELD, _SIDE], True),
+    ([_PARENT, _FIELD, (5, 6, 8, "Выбрать сценарий")], True),
+    ([_PARENT, (4, 10, 10, "Fiscal year")], True),
+    ([_PARENT, (4, 10, 10, "Financial year"), (5, 12, 13, "Year chosen")], True),
+    ([_PARENT, _SECTION, _ID], False),
+    ([_PARENT, (5, 9, 10, "Reporting year", "hidden")], False),
+    ([_PARENT, (5, 9, 10, "Дата паспорта проекта")], False),
+    ([_PARENT, (5, 11, 13, "Отчётный год")], False),
+    ([_PARENT, (4, 8, 11, "Код транша"), _FIELD], False),
+    ([_PARENT, (3, 9, 10, "Reporting year"), (5, 9, 10, "Год погашения")], False),
+    ([(2, 4, 12, "Cash flow"), (3, 3, 11, "Reporting group"), _FIELD], False),
+    ([_PARENT, (3, 10, 12, "Year"), (5, 9, 10, "Fiscal year")], False),
+]
+
+
+@pytest.mark.parametrize(("bands", "expected"), _CASES)
+@pytest.mark.parametrize("stream", [False, True])
+def test_scoped_title_ownership(tmp_path: Path, bands, expected, stream):
+    # Reverse stubs, translate labels, shift all coordinates in the second layout.
+    shift = 3 if stream else 0
+    offset = 5 if stream else 0
+    name_col, unit_col = (5, 4) if stream else (4, 5)
+
+    def addr(col, row):
+        return format_addr(col + shift, row + offset)
+
+    def text(col, row, value):
+        return CellSpec(addr(col, row), value=value, type="inlineStr")
+
+    def number(col, row, value):
+        return CellSpec(addr(col, row), value=str(value))
+
+    sheet_name = "Income statement" if stream else "Свод по группе"
+    label = "Operating cash flow" if stream else "Операционный результат"
+    header = 6
+    cells = [
+        text(name_col, header, "Item" if stream else "Статья"),
+        text(unit_col, header, "Unit" if stream else "Ед. изм."),
+        number(10, header, 2037),
+        text(name_col, header + 1, "Actual" if stream else "Факт"),
+        number(10, header + 1, 0),
+        text(name_col, header + 2, "Forecast" if stream else "План"),
+        number(10, header + 2, 1),
+        text(name_col, header + 4, label),
+        text(unit_col, header + 4, "тыс. руб."),
+        number(10, header + 4, 732),
+    ]
+    merges = []
+    hidden_rows = []
+    for row, start, end, caption, *visibility in bands:
+        if visibility:
+            assert visibility == ["hidden"]
+            hidden_rows.append(row + offset)
+        cells.append(text(start, row, caption))
+        if start < end:
+            merges.append(f"{addr(start, row)}:{addr(end, row)}")
+    settings = Settings(
+        _env_file=None,
+        data_dir=tmp_path,
+        embedded_worker=False,
+        parse_streaming=stream,
+        graph_stream=stream,
+        json_stream=stream,
+    )
+    job = "d" * 64
+    work = shared_book_dir(tmp_path, job)
+    build_xlsx(
+        work / "source/source.xlsx",
+        sheets=[SheetSpec(sheet_name, cells, merges=merges, hidden_rows=hidden_rows)],
+    )
+    Pipeline(settings).run(session_job_dir(tmp_path, job), job_id=job, shared_dir=work)
+    prefix = f"/v1/context-jobs/{job}/"
+    with TestClient(create_app(settings)) as api:
+        catalog = api.get(prefix + "catalog", params={"q": label})
+        catalog.raise_for_status()
+        hits = []
+        for r in catalog.json()["rows"]:
+            obs = api.get(prefix + "observations", params={"row_key": r["row_key"]})
+            obs.raise_for_status()
+            hits.extend(
+                (
+                    o["source"]["sheet"],
+                    o["source"]["cell"],
+                    o["value"],
+                    o["unit"]["currency"],
+                    o["scale_factor"],
+                )
+                for o in obs.json()["observations"]
+                if o["period_id"] == "2037"
+            )
+    assert hits == ([(sheet_name, addr(10, header + 4), "732", "RUB", 1000)] if expected else [])
