@@ -821,6 +821,17 @@ def _side_label_col(by_row, row_ids, band, end, cols, floor, date1904):
     if floor >= min(cols) - 1:
         return None
     _, roles = _column_headers(by_row, band, set(), cols, date1904)
+    # A declared common row name covers multiple rulers. An unclassified
+    # caption between them is a field of that table, not evidence that
+    # body text such as a vendor's price-list is a second business name.
+    # An independent named/typed stub is already partitioned upstream.
+    if any(col <= floor and role == "label" for col, role in roles.items()):
+        roles = dict(roles)
+        for r in band:
+            for cell in by_row.get(r, ()):
+                col = int(cell["col"])
+                if floor < col < min(cols) and _text(cell, date1904):
+                    roles.setdefault(col, "note")
     found = []
     for row in row_ids[bisect_left(row_ids, max(band) + 1):bisect_left(row_ids, end)]:
         cells = by_row[row]

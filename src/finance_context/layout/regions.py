@@ -30,7 +30,7 @@ class _Heading(NamedTuple):
     label: int
     label_end: int
     values: tuple[int, ...]
-    has_fields: bool
+    declared: bool
 
 
 @lru_cache(maxsize=2048)
@@ -60,8 +60,20 @@ def _captions(cells, name_headers, date1904):
     if not labels and not units:
         return []
     ordered = sorted((c for c in cells if _populated(c)), key=lambda c: int(c["col"]))
+    # An existing name declaration governs ALL structural fields up to its
+    # first value. Do not promote an arbitrary code/project field before
+    # Unit to another name. Past a value, a new name–unit stub may begin.
+    active_name = False
     for left, right in pairwise(ordered):
-        if int(right["col"]) in units and int(left["col"]) not in labels:
+        col = int(left["col"])
+        if col in labels:
+            active_name = True
+        elif active_name:
+            text = _text(left, date1904) or ""
+            hit = classify_header(text)
+            if (hit and hit.kind == "period") or _role(text) == "value":
+                active_name = False
+        if not active_name and int(right["col"]) in units:
             raw = left.get("cached_value")
             if (
                 isinstance(raw, str)
@@ -72,7 +84,8 @@ def _captions(cells, name_headers, date1904):
                 and not left.get("formula_raw")
                 and not left.get("formula_template")
             ):
-                labels.add(int(left["col"]))
+                labels.add(col)
+                active_name = True
     groups = []
     for index, c in enumerate(ordered):
         if int(c["col"]) in labels:
@@ -123,14 +136,14 @@ def _headings(by_row, date1904, name_headers):
             # a narrower explicit merge: never borrow an unrelated field.
             end = int(fields[0]["col"]) - 1
             end = min(end, label.get("merge_end_col") or end)
-            typed_fields = any(
-                _role(_text(c, date1904) or "") in {"index", "unit", "note"}
-                for c in group
-                if int(c["col"]) < values[0] and int(c["col"]) != name
-            )
             result.append(
                 _Heading(
-                    row, int(group[0]["col"]), name, max(name, end), tuple(values), typed_fields
+                    row,
+                    int(group[0]["col"]),
+                    name,
+                    max(name, end),
+                    tuple(values),
+                    _named(label, name_headers),
                 )
             )
         previous = row
@@ -181,10 +194,10 @@ def _implicit_stubs(head, by_row, rows, end, date1904):
         return [head]
     # Local metadata may occupy any number of columns (code, note,
     # unit, hierarchy). Only a unique non-metadata row name is evidence.
-    metadata = set()
-    for c in by_row[head.row]:
-        if _role(_text(c, date1904) or "") in {"unit", "index", "note"}:
-            metadata.add(int(c["col"]))
+    # Only a genuinely uncaptioned stub may be inferred from body text.
+    # A populated column caption can describe metadata (e.g. supplier,
+    # source, code); its body paired with a currency is not a second name.
+    captioned = {int(c["col"]) for c in by_row[head.row] if _populated(c)}
     owners = defaultdict(set)
     for i in range(bisect_right(rows, head.row), bisect_left(rows, end)):
         cells = sorted(by_row[rows[i]], key=lambda c: int(c["col"]))
@@ -207,21 +220,21 @@ def _implicit_stubs(head, by_row, rows, end, date1904):
             for c in interior:
                 if is_unit_text(_text(c, date1904)):
                     saw_unit = True
-                elif int(c["col"]) not in metadata and _label_piece(c, date1904):
+                elif int(c["col"]) not in captioned and _label_piece(c, date1904):
                     names.append(int(c["col"]))
             if saw_unit and len(names) == 1:
                 owners[right].add(names[0])
     result = []
     start, label, label_end, values = head.start, head.label, head.label_end, []
-    fields = head.has_fields
+    declared = head.declared
     for col in head.values:
         if len(owners[col]) == 1:
-            result.append(_Heading(head.row, start, label, label_end, tuple(values), fields))
+            result.append(_Heading(head.row, start, label, label_end, tuple(values), declared))
             start = label = label_end = next(iter(owners[col]))
-            fields = True
+            declared = False
             values = []
         values.append(col)
-    result.append(_Heading(head.row, start, label, label_end, tuple(values), fields))
+    result.append(_Heading(head.row, start, label, label_end, tuple(values), declared))
     return result
 
 
@@ -294,19 +307,21 @@ def report_regions(by_row, date1904, name_headers=None):
         groups = defaultdict(list)
         for h in headers:
             groups[h.start].append(h)
-        has_body = {
-            start: any(_body(h, band, band_rows, float("inf"), date1904) for h in group)
+        # Region ownership and admissibility of a row are independent. A
+        # declared name field with its own ruler establishes a boundary
+        # even when its rows have no usable business labels or currencies.
+        # Undeclared stubs still need an aligned body; a ruler crossing the
+        # candidate seam preserves the original shared header.
+        owners = {
+            start
             for start, group in groups.items()
+            if any(h.declared or _body(h, band, band_rows, float("inf"), date1904) for h in group)
         }
         cuts = [
             right
             for left, right in pairwise(starts)
-            if (
-                has_body[left]
-                and (has_body[right] or any(h.has_fields for h in groups[right]))
-                or has_body[right]
-                and any(h.has_fields for h in groups[left])
-            )
+            if left in owners
+            and right in owners
             and not any(h.start < right <= h.values[-1] for h in headers)
         ]
         if cuts:
