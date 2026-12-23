@@ -39,6 +39,7 @@ from finance_context.layout.models import (
     SheetLayout,
     TimeAxis,
 )
+from finance_context.layout.one_time import assign_one_time_values
 from finance_context.layout.params import (
     _header_slug,
     attach_orphan_switches,
@@ -450,6 +451,7 @@ def _blocks_indexed(
             [*blocks, *local, *sparse_params],
             key=lambda block: min((row.row for row in block.rows), default=0),
         )
+    assign_one_time_values(sheet, blocks, found, by_row, date1904)
     report_units(blocks, original_block_axes, by_row, date1904)
     snapshot_units(sheet, snapshot_rows, groups_for_units, blocks, original_block_axes, date1904)
     return blocks, axes, [*axis_notes, *notes]
@@ -1006,11 +1008,19 @@ def _prefer_axis(
 
 
 def _occupied_cols(cells: list[dict], label_edge: int, date1904: bool) -> set[int]:
-    return {
-        int(cell["col"]) for cell in cells
+    occupied = {
+        int(cell["col"])
+        for cell in cells
         if _value_cell(cell, date1904)
         and (int(cell["col"]) >= label_edge or not _name_cell(cell, date1904))
     }
+    if occupied and max(occupied) < label_edge:
+        # A row containing *only* the new table's unit metadata carries no
+        # old-period amount. Do not override the ordinary coverage test for
+        # actual numeric rows, even when they also contain a currency code.
+        if all(is_unit_text(_text(c, date1904)) for c in cells if int(c["col"]) in occupied):
+            return set()
+    return occupied
 
 
 def _value_cell(cell, date1904):

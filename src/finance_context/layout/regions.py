@@ -33,6 +33,7 @@ class _Heading(NamedTuple):
     values: tuple[int, ...]
     declared: bool
     enclosed: bool
+    unit_cols: tuple[int, ...]
 
 
 @lru_cache(maxsize=2048)
@@ -190,6 +191,11 @@ def _headings(by_row, date1904, name_headers):
                     tuple(values),
                     _named(label, name_headers),
                     boundary is not None,
+                    tuple(
+                        int(c["col"])
+                        for c in group
+                        if int(c["col"]) < values[0] and _role(_text(c, date1904) or "") == "unit"
+                    ),
                 )
             )
         for start in done:
@@ -288,13 +294,33 @@ def _implicit_stubs(head, by_row, rows, end, date1904):
     for col in head.values:
         if len(owners[col]) == 1:
             result.append(
-                _Heading(head.row, start, label, label_end, tuple(values), declared, enclosed)
+                _Heading(
+                    head.row,
+                    start,
+                    label,
+                    label_end,
+                    tuple(values),
+                    declared,
+                    enclosed,
+                    head.unit_cols if start == head.start else (),
+                )
             )
             start = label = label_end = next(iter(owners[col]))
             declared = enclosed = False
             values = []
         values.append(col)
-    result.append(_Heading(head.row, start, label, label_end, tuple(values), declared, enclosed))
+    result.append(
+        _Heading(
+            head.row,
+            start,
+            label,
+            label_end,
+            tuple(values),
+            declared,
+            enclosed,
+            head.unit_cols if start == head.start else (),
+        )
+    )
     return result
 
 
@@ -316,6 +342,28 @@ def _slices(by_row, headers, cuts, horizontal):
     for h in headers:
         grouped[bisect_right(cuts, h.start if horizontal else h.row)].append(h)
     return list(zip(result, grouped, inherited, strict=True))
+
+
+def _same_calendar(a, b, by_row, date1904):
+    """The same multi-period ruler at the same physical columns.
+
+    This is only a veto on one proposed vertical cut. Existing calendar
+    detection still separates changes of grain, new years and side panels.
+    Unlike an arbitrary field before Unit, real calendar cells have a
+    classified period and identical ordered identities in both sections.
+    """
+    if len(a.values) < 2 or a.values != b.values:
+        return False
+
+    def ruler(h):
+        cells = {int(c["col"]): c for c in by_row[h.row]}
+        return tuple(
+            classify_header(_text(cells[c], date1904) or "") if c in cells else None
+            for c in h.values
+        )
+
+    left, right = ruler(a), ruler(b)
+    return all(x is not None and x.kind == "period" for x in left) and left == right
 
 
 def report_regions(by_row, date1904, name_headers=None):
@@ -340,6 +388,10 @@ def report_regions(by_row, date1904, name_headers=None):
     row_cuts = []
     for a, b in pairwise(heads):
         if a.row == b.row or (a.start, a.values) == (b.start, b.values):
+            continue
+        if _same_calendar(a, b, by_row, date1904):
+            # A repeated ruler can present a different preceding metadata
+            # caption in a new section, without starting a new report.
             continue
         if (a.values[-1] < b.start or b.values[-1] < a.start) and _body(
             a, by_row, rows, float("inf"), date1904, after=b.row
