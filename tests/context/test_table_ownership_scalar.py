@@ -132,3 +132,61 @@ def test_one_time_does_not_discard_a_hidden_zero_or_uncached_formula(extra):
 
     field = OneTimeField(4, 5, "Разово", frozenset({7, 8, 15, 16}), ())
     assert not field.single_value([{"col": 5, "cached_value": 12}, {"col": 15, **extra}], 2, False)
+
+
+@pytest.mark.parametrize("shift,ending", [(0, 8), (3, 9)])
+def test_scalar_keeps_independently_evidenced_same_name_sections(shift, ending):
+    cells = []
+
+    def add(c, r, v, **extra):
+        cells.append(_c("Model", index_to_col(c) + str(r + shift), str(v)) | extra)
+
+    add(2, 3, "Показатель")
+    add(4, 3, "Разово")
+    add(5, 3, "Ед. изм.")
+    for j in range(3):
+        add(7 + j, 3, 2028 + j)
+    for start, site, value in [(5, "Северный объект", 17), (10, "Южный объект", 29)]:
+        add(2, start, site, merge_end_col=ending)
+        add(2, start + 1, "Пусконаладка")
+        add(4, start + 1, value)
+        add(5, start + 1, "тыс. руб.")
+        add(2, start + 2, "Аренда")
+        add(5, start + 2, "тыс. руб.")
+        for j in range(3):
+            add(7 + j, start + 2, 10 + value + j)
+    layout, ctx = _publish(cells)
+    found = []
+    for block in ctx.blocks:
+        for r in block.rows:
+            if r.label != "Пусконаладка":
+                continue
+            (o,) = build_observations(ctx, [], row_keys=[r.row_key]).observations
+            found.append((r.row, r.label_path, o.source.cell, o.period_id, o.normalized_value))
+            assert GraphCells(layout).at("Model", r.row, 4) == (r.row_key, "value")
+    assert sorted(found) == [
+        (6 + shift, ["Северный объект"], "D" + str(6 + shift), "value", "17000"),
+        (11 + shift, ["Южный объект"], "D" + str(11 + shift), "value", "29000"),
+    ]
+
+
+def test_a_scalar_does_not_inherit_an_empty_peer_as_its_section():
+    data = {
+        "B4": "Входы",
+        "D4": "Разово",
+        "E4": "Ед. изм.",
+        "G4": "2027",
+        "H4": "2028",
+        "B6": "Ставка тарифа А, %",
+        "B7": "Ставка тарифа Б, %",
+        "D7": "0.2",
+        "B8": "Аренда",
+        "E8": "тыс. руб.",
+        "G8": "18",
+        "H8": "27",
+    }
+    layout, ctx = _publish([_c("Model", a, v) for a, v in data.items()])
+    row = next(r for b in ctx.blocks for r in b.rows if r.label == "Ставка тарифа Б, %")
+    assert row.label_path == []
+    (o,) = build_observations(ctx, [], row_keys=[row.row_key]).observations
+    assert (o.source.cell, o.value, o.period_id) == ("D7", "0.2", "value")

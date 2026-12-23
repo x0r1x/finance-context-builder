@@ -7,7 +7,7 @@ from dataclasses import dataclass, replace
 
 from finance_context.layout.cells import _is_number, _text
 from finance_context.layout.models import Axis, AxisHeader, Block, RowCell
-from finance_context.layout.rows import _caption_role
+from finance_context.layout.rows import _caption_role, _outline_level
 from finance_context.layout.units import is_unit_text
 
 _SCALAR_HEADERS = frozenset(
@@ -106,6 +106,49 @@ def declared_field(group, columns, local):
     return OneTimeField(h, col, mark, frozenset(columns), units)
 
 
+def _physical_scope(row, rows, local, field, own):
+    """Retain verifiable local section ancestors of a split supplemental value.
+
+    Layout parent ids refer to physical sheet rows, not list indices in the
+    supplemental block. The regular layout may infer an abstract predecessor
+    from empty amounts alone. Require positive hierarchy or heading geometry,
+    not mere adjacency, when crossing from one block to another.
+    """
+    child = row
+    ancestors = []
+    seen = {row.row}
+    while child.parent_row is not None and child.parent_row not in seen:
+        parent = rows.get(child.parent_row)
+        if parent is None:
+            break
+        seen.add(parent.row)
+        sources = local.get(parent.row, ())
+        name = next((c for c in sources if int(c["col"]) == parent.label_col), {})
+        child_name = next(
+            (c for c in local.get(child.row, ()) if int(c["col"]) == child.label_col), {}
+        )
+        band = name.get("merge_end_col") or 0
+        explicitly_grouped = (
+            int(band) >= field.column > (parent.label_col or 0)
+            or parent.indent < child.indent
+            or _outline_level(name) < _outline_level(child_name)
+        )
+        measured = any(
+            (int(c["col"]) in field.periods or int(c["col"]) == field.column)
+            and (
+                c.get("cached_value") not in (None, "")
+                or c.get("formula_raw")
+                or c.get("formula_template")
+            )
+            for c in sources
+        )
+        if parent.row in own or (parent.kind == "abstract" and explicitly_grouped and not measured):
+            ancestors.append(parent)
+        child = parent
+    path = [p.label for p in reversed(ancestors) if p.label in row.section_path]
+    return replace(row, parent_row=ancestors[0].row if ancestors else None, section_path=path)
+
+
 def split_one_time_rows(sheet, field, data_rows, local, default_label, date1904, permitted):
     """Project only proven rows of the already selected group, before axis sharing."""
     if field is None:
@@ -125,16 +168,9 @@ def split_one_time_rows(sheet, field, data_rows, local, default_label, date1904,
             typed[label_col].append(scalar)
     blocks = []
     for label_col, rows in typed.items():
-        # A scalar block cannot inherit a hierarchy edge to a row in a
-        # different calendar block; in particular two peer assumptions are
-        # not parent/child merely because the timeline parser nested them.
-        member_rows = {row.row for row in rows}
-        rows = [
-            replace(row, parent_row=None, section_path=[])
-            if row.parent_row is not None and row.parent_row not in member_rows
-            else row
-            for row in rows
-        ]
+        original = {row.row: row for row in data_rows}
+        members = {row.row for row in rows}
+        rows = [_physical_scope(row, original, local, field, members) for row in rows]
         ident = f"{sheet}!once{field.header}c{field.column}l{label_col}"
         blocks.append(
             Block(
