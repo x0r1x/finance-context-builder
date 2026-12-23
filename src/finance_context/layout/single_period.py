@@ -24,7 +24,16 @@ _FORECAST = {"forecast", "plan", "прогноз", "план"}
 # the measure. Only explicit reporting semantics can resolve an unknown banner.
 _REPORTING = {"reporting year", "fiscal year", "financial year", "отчетный год", "финансовый год"}
 _YEAR_WORD = re.compile(r"\b(?:years?|fy|год(?:а|у|ы|ов|ом)?)\b", re.IGNORECASE)
+_DATE_ROLE = re.compile(r"\b(?:dates?|periods?|дат(?:а|ы|у|е|ой)|период(?:а|ы|у|ов|ом)?)\b")
 _CALENDAR_NUMBER = re.compile(r"(?<!\d)(?:19|20)\d{2}(?!\d)")
+# A single report title (one noun, optionally qualified) + one explicit
+# reporting frame. Do not extract a year out of arbitrary prose or a range.
+# Matching a title only clears a conflict; it never creates a time axis.
+_ANNUAL_FRAME = re.compile(
+    r"(?P<title>[^\W\d_]+(?:[ -][^\W\d_]+)?) "
+    r"(?:за (?:19|20)\d{2}(?: (?:отчетный |финансовый )?год)?"
+    r"|for (?:(?:the )?(?:(?:fiscal |financial |reporting |calendar )?year|fy) )?(?:19|20)\d{2})"
+)
 _YEAR_CAPTIONS = _REPORTING | {
     "year",
     "calendar year",
@@ -72,7 +81,27 @@ class _Heading(NamedTuple):
     row: int
     anchor: int
     end: int
-    is_year: bool
+    caption: str | None
+
+    @property
+    def is_year(self):
+        return self.caption is not None
+
+
+def _compatible_group(text, year):
+    text = (normalize_header(text) or "").casefold()
+    years = _CALENDAR_NUMBER.findall(text)
+    if not years and not _YEAR_WORD.search(text):
+        return True  # An undated group still needs a separately typed leaf.
+    if years != [year]:
+        return False
+    frame = _ANNUAL_FRAME.fullmatch(text)
+    # Example: "cohort year for FY 2025" has two time roles, not one.
+    return (
+        frame is not None
+        and not _YEAR_WORD.search(frame["title"])
+        and not _DATE_ROLE.search(frame["title"])
+    )
 
 
 def _owns_year(by_row, order, header, name, unit, period, year, date1904):
@@ -87,23 +116,17 @@ def _owns_year(by_row, order, header, name, unit, period, year, date1904):
             if not start <= period <= end:
                 continue
             caption = _year_caption(cell, date1904)
-            heading = _Heading(row, start, end, caption is not None)
+            heading = _Heading(row, start, end, caption)
             # A plain caption may be a group above the *whole* table. Within
             # the value area it names a field instead (e.g. a contract ID);
             # a later "year" is not authority to relabel that field.
             if not heading.is_year:
                 text = _text(cell, date1904) or ""
-                if (
-                    heading.anchor > min(name, unit)
-                    or _YEAR_WORD.search(text)
-                    or any(number != year for number in _CALENDAR_NUMBER.findall(text))
-                ):
+                if heading.anchor > min(name, unit) or not _compatible_group(text, year):
                     # The group may itself name another time dimension. Do not
                     # select *either* year when their relationship is unknown.
                     return False
                 needs_reporting_field = True
-            elif caption in _REPORTING:
-                needs_reporting_field = False
             if owner and (
                 owner.row == row
                 or start < owner.anchor
@@ -118,7 +141,7 @@ def _owns_year(by_row, order, header, name, unit, period, year, date1904):
     # explicit leaf below it can; never borrow one from the next panel.
     return (
         owner.is_year
-        and not needs_reporting_field
+        and (not needs_reporting_field or owner.caption in _REPORTING)
         and owner.anchor > max(name, unit)
         and header - owner.row <= 3
     )
