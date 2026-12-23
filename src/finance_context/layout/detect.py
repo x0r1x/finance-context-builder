@@ -274,6 +274,7 @@ def _blocks_indexed(
     groups = _split_side_tables(_table_groups(candidates), by_row, row_ids, date1904, shared_rulers)
     blocks: list[Block] = []
     params_blocks: list[Block] = []
+    scalar_blocks: list[Block] = []
     axes: list[TimeAxis] = []
     header_rows: set[int] = set()
     group_cols = [_group_columns(group) for group in groups]
@@ -371,7 +372,7 @@ def _blocks_indexed(
         data_rows, one_time = split_one_time_rows(
             sheet, fields[index], data_rows, local, label_col, date1904, scalar_rows[index]
         )
-        params_blocks.extend(one_time)
+        scalar_blocks.extend(one_time)
         data_rows, carved = carve_params_regions(
             sheet, data_rows, local, date1904, period_cols, label_col
         )
@@ -444,11 +445,14 @@ def _blocks_indexed(
         axis = block.axis
         if axis is not None and axis.row:
             header_rows.add(int(axis.row))
+    # The coverage pass sees all occupied sources, including typed scalars.
+    # Publish the supplemental blocks after the original timeline/catalog
+    # to keep existing block ordering stable.
     covered, notes = coverage_blocks(
         sheet,
         by_row,
         date1904,
-        blocks,
+        [*blocks, *scalar_blocks] if scalar_blocks else blocks,
         header_rows,
         hidden_cols,
         taken=_vertical_period_cells(axes) | side_taken,
@@ -462,6 +466,7 @@ def _blocks_indexed(
             [*blocks, *local, *sparse_params],
             key=lambda block: min((row.row for row in block.rows), default=0),
         )
+    blocks.extend(scalar_blocks)
     report_units(blocks, original_block_axes, by_row, date1904)
     snapshot_units(sheet, snapshot_rows, groups_for_units, blocks, original_block_axes, date1904)
     return blocks, axes, [*axis_notes, *notes]

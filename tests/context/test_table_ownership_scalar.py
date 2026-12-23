@@ -62,3 +62,73 @@ def test_new_calendar_never_inherits_a_scalar_schema(first_col, identifier, capt
 
     assert read(after) == expected
     assert read(before | after) == {**expected, "E5": ("Подключение", "value", "120", "120000")}
+
+
+@pytest.mark.parametrize("forecast_col", [13, 15, 18])
+@pytest.mark.parametrize("first_period_present", [False, True])
+def test_populated_second_ruler_and_scalar_are_conserved(forecast_col, first_period_present):
+    """A single business row can own both the one-time source and a later forecast."""
+    from collections import defaultdict
+
+    cells = []
+
+    def add(col, r, value, **extra):
+        cells.append(_c("Model", index_to_col(col) + str(r), str(value)) | extra)
+
+    add(2, 4, "Показатель")
+    add(5, 4, "Разово")
+    add(6, 4, "Ед. изм.")
+    add(7, 3, "Факт", merge_end_col=9)
+    add(forecast_col, 3, "План", merge_end_col=forecast_col + 2)
+    for offset in range(3):
+        add(7 + offset, 4, 2025 + offset)
+        add(forecast_col + offset, 4, 2030 + offset)
+        add(7 + offset, 9, 20 + offset)
+        add(forecast_col + offset, 9, 29 + offset)
+        add(7 + offset, 10, 41 + offset)
+        add(forecast_col + offset, 10, 52 + offset)
+    for r, label, unit in [
+        (8, "Надбавка", "тыс. руб."),
+        (9, "Ремонт", "тыс. руб."),
+        (10, "Сетевая плата", "USD"),
+    ]:
+        add(2, r, label)
+        add(6, r, unit)
+    add(5, 8, 12)
+    add(forecast_col + 1, 8, 37)
+    if first_period_present:
+        add(7, 8, 19)
+    layout, ctx = _publish(cells)
+    graph = GraphCells(layout)
+    actual = defaultdict(list)
+    for block in ctx.blocks:
+        for row in block.rows:
+            if row.label != "Надбавка":
+                continue
+            for o in build_observations(ctx, [], row_keys=[row.row_key]).observations:
+                if o.value is not None:
+                    actual[o.source.cell].append((row.row_key, o))
+    future = index_to_col(forecast_col + 1) + "8"
+    assert set(actual) == ({"E8", future, "G8"} if first_period_present else {"E8", future})
+    for cell, expected in [("E8", ("12", "12000")), (future, ("37", "37000"))]:
+        ((key, o),) = actual[cell]
+        assert (o.value, o.normalized_value) == expected
+        assert o.unit.currency == "RUB" and o.scale_factor == 1000
+        assert o.period_id in {"разово", "value"} if cell == "E8" else o.period_id == "2031"
+        col, n = parse_addr(cell)
+        assert graph.at("Model", n, col) == (key, o.period_id)
+
+
+@pytest.mark.parametrize(
+    "extra",
+    [
+        {"cached_value": 0, "hidden": True},
+        {"cached_value": None, "formula_raw": "=SUM(A1:A2)", "hidden": True},
+        {"cached_value": None, "formula_template": "=R[-1]C"},
+    ],
+)
+def test_one_time_does_not_discard_a_hidden_zero_or_uncached_formula(extra):
+    from finance_context.layout.one_time import OneTimeField
+
+    field = OneTimeField(4, 5, "Разово", frozenset({7, 8, 15, 16}), ())
+    assert not field.single_value([{"col": 5, "cached_value": 12}, {"col": 15, **extra}], 2, False)

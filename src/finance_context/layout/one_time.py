@@ -30,7 +30,17 @@ class OneTimeField:
         present = False
         for cell in cells:
             k = int(cell["col"])
-            if cell.get("hidden") or not label_col < k <= max(self.periods):
+            if not label_col < k <= max(self.periods):
+                continue
+            if k in self.periods and (
+                cell.get("cached_value") not in (None, "")
+                or cell.get("formula_raw")
+                or cell.get("formula_template")
+            ):
+                # Hidden periods and formulas lacking a cache are not empty
+                # cells. Preserve the ordinary timeline and its evidence.
+                return False
+            if cell.get("hidden"):
                 continue
             value = _text(cell, date1904)
             if k == self.column:
@@ -90,11 +100,10 @@ def declared_field(group, columns, local):
         return None
     col, mark = marks[0]
     units = tuple((k, v) for k, v in stub.items() if _caption_role(v) == "unit")
-    lanes = [frozenset(p.col for p in axis.periods) for _, axis in group]
-    # Multiple calendars can share a row name. The declaration belongs to
-    # the first physical ruler after the field, not a neighbouring ruler.
-    periods = min((lane for lane in lanes if lane), key=min)
-    return OneTimeField(h, col, mark, periods, units)
+    # Every actual/forecast ruler attached to this owner has a claim.
+    # A scalar-only projection may never remove a populated period on a
+    # later ruler. Independent tables have already been partitioned.
+    return OneTimeField(h, col, mark, frozenset(columns), units)
 
 
 def split_one_time_rows(sheet, field, data_rows, local, default_label, date1904, permitted):
@@ -116,6 +125,16 @@ def split_one_time_rows(sheet, field, data_rows, local, default_label, date1904,
             typed[label_col].append(scalar)
     blocks = []
     for label_col, rows in typed.items():
+        # A scalar block cannot inherit a hierarchy edge to a row in a
+        # different calendar block; in particular two peer assumptions are
+        # not parent/child merely because the timeline parser nested them.
+        member_rows = {row.row for row in rows}
+        rows = [
+            replace(row, parent_row=None, section_path=[])
+            if row.parent_row is not None and row.parent_row not in member_rows
+            else row
+            for row in rows
+        ]
         ident = f"{sheet}!once{field.header}c{field.column}l{label_col}"
         blocks.append(
             Block(
