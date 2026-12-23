@@ -104,3 +104,41 @@ def test_captioned_memo_and_currency_do_not_create_a_second_table_owner():
         results.append({name: _observations(ctx, rows[name]) for name in ("Расходы", "Доходы")})
     assert results[0] == results[1]
     assert len(results[0]["Расходы"]) == 4
+
+
+@pytest.mark.parametrize("extra", [False, True])
+@pytest.mark.parametrize("left_caption", ["Item", "Сегменты продаж"])
+def test_merged_report_title_encloses_bespoke_field_and_own_ruler(extra, left_caption):
+    source = []
+    for label, start, owner, curr in (
+        (left_caption, 2, "Экспорт", "USD"),
+        ("Источники покрытия", 12, "Овердрафт", "EUR"),
+    ):
+        for row, offset, val in (
+            (1, 0, f"Отчёт / {owner}"),
+            (3, 0, label),
+            (3, 4, "2026"),
+            (3, 5, "2027"),
+            (6, 0, owner),
+            (6, 4, "101"),
+            (6, 5, "103"),
+            (7, 0, owner + " 2"),
+            (7, 4, "201"),
+            (7, 5, "203"),
+        ):
+            c = _c("Model", f"{index_to_col(start + offset)}{row}", val)
+            if row == 1:
+                c["merge_end_col"] = start + 5
+            source.append(c)
+        if extra:
+            for row in (6, 7):
+                source.append(_c("Model", f"{index_to_col(start + 2)}{row}", curr))
+    layout, ctx = _publish(source)
+    rows = {r.label: r for b in ctx.blocks for r in b.rows}
+    for n, start in (("Экспорт", 2), ("Овердрафт", 12)):
+        row = rows[n]
+        assert _observations(ctx, row) == [
+            (f"{index_to_col(start + 4)}6", "2026", "101"),
+            (f"{index_to_col(start + 5)}6", "2027", "103"),
+        ]
+        assert GraphCells(layout).at("Model", 6, start + 5) == (row.row_key, "2027")

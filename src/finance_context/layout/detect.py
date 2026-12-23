@@ -821,25 +821,33 @@ def _side_label_col(by_row, row_ids, band, end, cols, floor, date1904):
     if floor >= min(cols) - 1:
         return None
     _, roles = _column_headers(by_row, band, set(), cols, date1904)
-    # A declared common row name covers multiple rulers. An unclassified
-    # caption between them is a field of that table, not evidence that
-    # body text such as a vendor's price-list is a second business name.
-    # An independent named/typed stub is already partitioned upstream.
-    if any(col <= floor and role == "label" for col, role in roles.items()):
-        roles = dict(roles)
-        for r in band:
-            for cell in by_row.get(r, ()):
-                col = int(cell["col"])
-                if floor < col < min(cols) and _text(cell, date1904):
-                    roles.setdefault(col, "note")
+    # An arbitrary field caption between rulers might describe a source or
+    # code. With a common declared row name its text is not enough to create
+    # another table. Conversely, local amounts *and* a local name on a row
+    # where the common table has neither are independent ownership evidence.
+    common = {col for col, role in roles.items() if col <= floor and role == "label"}
+    ambiguous = {
+        int(c["col"])
+        for r in band for c in by_row.get(r, ())
+        if common and floor < int(c["col"]) < min(cols)
+        and int(c["col"]) not in roles and _text(c, date1904)
+    }
     found = []
     for row in row_ids[bisect_left(row_ids, max(band) + 1):bisect_left(row_ids, end)]:
         cells = by_row[row]
         names = _local_names(cells, cols, floor, roles, date1904)
-        if names and any(
+        if not names or not any(
             int(cell["col"]) in cols and _value_cell(cell, date1904) for cell in cells
         ):
-            found.append(min(int(cell["col"]) for cell in names))
+            continue
+        shared_row = ambiguous and any(
+            (int(c["col"]) in common and _name_cell(c, date1904))
+            or (min(common) < int(c["col"]) <= floor and _value_cell(c, date1904))
+            for c in cells
+        )
+        found.extend(
+            int(c["col"]) for c in names if not shared_row or int(c["col"]) not in ambiguous
+        )
     return min(found, default=None)
 
 

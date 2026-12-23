@@ -47,8 +47,29 @@ def _named(cell, headers):
     return _role(raw) == "label" or _is_name_header(raw, headers)
 
 
-def _captions(cells, name_headers, date1904):
-    labels = {int(c["col"]) for c in cells if _named(c, name_headers)}
+def _value_header(c, date1904):
+    if c.get("hidden"):
+        return False
+    text = _text(c, date1904) or ""
+    hit = classify_header(text)
+    return bool((hit and hit.kind == "period") or _role(text) == "value")
+
+
+def _caption_candidate(c, date1904):
+    raw = c.get("cached_value")
+    return (
+        not c.get("hidden")
+        and not c.get("formula_raw")
+        and not c.get("formula_template")
+        and isinstance(raw, str)
+        and raw[:1].isalpha()
+        and _role(raw) is None
+        and not classify_header(_text(c, date1904) or "")
+    )
+
+
+def _captions(cells, name_headers, date1904, enclosed):
+    labels = {int(c["col"]) for c in cells if _named(c, name_headers)} | enclosed
     units = {
         int(c["col"])
         for c in cells
@@ -74,16 +95,7 @@ def _captions(cells, name_headers, date1904):
             if (hit and hit.kind == "period") or _role(text) == "value":
                 active_name = False
         if not active_name and int(right["col"]) in units:
-            raw = left.get("cached_value")
-            if (
-                isinstance(raw, str)
-                and raw[:1].isalpha()
-                and not left.get("hidden")
-                and _role(raw) is None
-                and not classify_header(raw)
-                and not left.get("formula_raw")
-                and not left.get("formula_template")
-            ):
+            if _caption_candidate(left, date1904):
                 labels.add(col)
                 active_name = True
     groups = []
@@ -101,6 +113,7 @@ def _headings(by_row, date1904, name_headers):
     result = []
     pending = {}
     previous = None
+    enclosures = {}
     for row in sorted(by_row):
         cells = by_row[row]
         # Stacked header levels: inherit physical stubs from an unfinished
@@ -111,17 +124,33 @@ def _headings(by_row, date1904, name_headers):
             joined.update((int(c["col"]), c) for c in cells if _populated(c))
             cells = joined.values()
         pending = {}
-        for group, label in _captions(cells, name_headers, date1904):
+        # A merged report title can give a bespoke field name its own
+        # scope, without any dictionary or unit column. The title must
+        # cover the name stub AND a value header, not just a calendar.
+        # Only unresolved headers remain active, never earlier data bands.
+        by_col = {int(c["col"]): c for c in cells if _populated(c)} if enclosures else {}
+        positions = sorted(by_col)
+        enclosed = set()
+        done = set()
+        for start, stop in enclosures.items():
+            stub = by_col.get(start)
+            # Sparse range lookup: do not rescan an entire wide data row
+            # once per pending horizontal heading.
+            lo, hi = bisect_right(positions, start), bisect_right(positions, stop)
+            domain = [by_col[col] for col in positions[lo:hi]]
+            value_header = any(_value_header(c, date1904) for c in domain)
+            body = any(
+                _is_number(_text(c, date1904) or "") and not _value_header(c, date1904)
+                for c in domain
+            )
+            if stub and _caption_candidate(stub, date1904) and (value_header or not body):
+                enclosed.add(start)
+            if value_header or body:
+                done.add(start)
+        for group, label in _captions(cells, name_headers, date1904, enclosed):
             name = int(label["col"])
             fields = [c for c in group if int(c["col"]) > name]
-            values = []
-            for c in fields:
-                text = _text(c, date1904) or ""
-                hit = classify_header(text)
-                if not c.get("hidden") and (
-                    (hit and hit.kind == "period") or _role(text) == "value"
-                ):
-                    values.append(int(c["col"]))
+            values = [int(c["col"]) for c in fields if _value_header(c, date1904)]
             if not values:
                 if all(
                     not c.get("formula_raw")
@@ -143,9 +172,22 @@ def _headings(by_row, date1904, name_headers):
                     name,
                     max(name, end),
                     tuple(values),
-                    _named(label, name_headers),
+                    _named(label, name_headers)
+                    or (name in enclosed and values[0] <= enclosures[name]),
                 )
             )
+        for start in done:
+            del enclosures[start]
+        for c in by_row[row]:
+            stop = c.get("merge_end_col")
+            start = int(c["col"])
+            if stop and stop > start and isinstance(c.get("cached_value"), str) and _populated(c):
+                if (
+                    not c.get("hidden")
+                    and not c.get("formula_raw")
+                    and not _value_header(c, date1904)
+                ):
+                    enclosures[start] = stop
         previous = row
     return sorted(result)
 
