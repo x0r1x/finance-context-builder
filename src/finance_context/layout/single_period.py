@@ -11,8 +11,16 @@ import re
 from typing import NamedTuple
 
 from finance_context.layout.cells import _is_number, _text
+from finance_context.layout.format_words import (
+    HALF_WORDS,
+    MONTH_LABEL_WORDS,
+    QUARTER_WORDS,
+    STUB_WORDS,
+    accepts,
+    month_numbers,
+)
 from finance_context.layout.models import AxisPeriod, TimeAxis
-from finance_context.layout.periods import normalize_header
+from finance_context.layout.periods import classify_atom, normalize_header
 from finance_context.layout.rows import _caption_role, _is_bare_year_text, _label_piece
 from finance_context.layout.units import is_unit_text
 
@@ -26,13 +34,26 @@ _REPORTING = {"reporting year", "fiscal year", "financial year", "отчетны
 _YEAR_WORD = re.compile(r"\b(?:years?|fy|год(?:а|у|ы|ов|ом)?)\b", re.IGNORECASE)
 _DATE_ROLE = re.compile(r"\b(?:dates?|periods?|дат(?:а|ы|у|е|ой)|период(?:а|ы|у|ов|ом)?)\b")
 _CALENDAR_NUMBER = re.compile(r"(?<!\d)(?:19|20)\d{2}(?!\d)")
-# A single report title (one noun, optionally qualified) + one explicit
-# reporting frame. Do not extract a year out of arbitrary prose or a range.
-# Matching a title only clears a conflict; it never creates a time axis.
+# A specified period and a confirmed reporting field are independent evidence.
+# This bounded grammar recognizes report roles (not arbitrary two-word subjects).
+# A named statement may have modifiers and a short "of/on/о" subject.
+_WORD = r"[^\W\d_]+"
+_REPORT_SUBJECT = re.compile(
+    rf"(?:(?:(?:consolidated|financial|annual|management|operating) )*"
+    rf"(?:reports?|statements?|results?|summaries|summary|disclosures?|accounts)"
+    rf"(?: (?:of|on) {_WORD}(?: {_WORD}){{0,3}})?"
+    rf"|(?:(?:финансов[а-я]+|консолидированн[а-я]+|управленческ[а-я]+|операционн[а-я]+|годов[а-я]+) )*"
+    rf"(?:отчет(?:ы|ность)?|результаты|итоги|свод(?:ка)?)"
+    rf"(?: (?:о|об) {_WORD}(?: {_WORD}){{0,3}})?"
+    rf"|(?:total|annual|итогов[а-я]+|суммарн[а-я]+|годов[а-я]+) {_WORD})"
+)
 _ANNUAL_FRAME = re.compile(
-    r"(?P<title>[^\W\d_]+(?:[ -][^\W\d_]+)?) "
+    rf"(?P<title>{_WORD}(?: {_WORD})*) "
     r"(?:за (?:19|20)\d{2}(?: (?:отчетный |финансовый )?год)?"
     r"|for (?:(?:the )?(?:(?:fiscal |financial |reporting |calendar )?year|fy) )?(?:19|20)\d{2})"
+)
+_MONTH_ADJECTIVE = re.compile(
+    r"(?P<stem>[а-я]+?)(?:ов)?ск(?:ий|ая|ое|ие|их|ой|ую|им|ими|ого|ому|ом)"
 )
 _YEAR_CAPTIONS = _REPORTING | {
     "year",
@@ -88,9 +109,35 @@ class _Heading(NamedTuple):
         return self.caption is not None
 
 
+def _selected_window(text):
+    # Existing FCB period atoms, calendar-language terms and month names.
+    # "Quarterly accounts" describes a report series; unlike "first quarter"
+    # it does not select a quarter. An ordinal/dated window must never be
+    # silently promoted to a calendar year because a child field says "Year".
+    for token in re.findall(r"[^\W_]+", text):
+        atom = classify_atom(token)
+        if atom and any(v is not None for v in (atom.quarter, atom.half, atom.month, atom.day)):
+            return True
+        if (
+            accepts(QUARTER_WORDS + HALF_WORDS + MONTH_LABEL_WORDS + STUB_WORDS, token)
+            or token in month_numbers()
+            or token in {"ttm", "ltm", "ytd", "qtd", "mtd"}
+            or re.fullmatch(r"\d{1,2}[mм]", token)
+        ):
+            return True
+        adjective = _MONTH_ADJECTIVE.fullmatch(token)
+        if adjective and any(
+            adjective["stem"] + suffix in month_numbers() for suffix in ("", "ь", "й")
+        ):
+            return True
+    return False
+
+
 def _compatible_group(text, year):
     text = (normalize_header(text) or "").casefold()
     years = _CALENDAR_NUMBER.findall(text)
+    if _selected_window(text):
+        return False
     if not years and not _YEAR_WORD.search(text):
         return True  # An undated group still needs a separately typed leaf.
     if years != [year]:
@@ -99,6 +146,7 @@ def _compatible_group(text, year):
     # Example: "cohort year for FY 2025" has two time roles, not one.
     return (
         frame is not None
+        and _REPORT_SUBJECT.fullmatch(frame["title"]) is not None
         and not _YEAR_WORD.search(frame["title"])
         and not _DATE_ROLE.search(frame["title"])
     )
