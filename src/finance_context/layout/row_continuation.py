@@ -1,0 +1,100 @@
+"""Positive structural evidence for a shared row across scenario bands.
+
+A single reference is not ownership. The first value in every affected row
+must be derived from that same row of the other ruler; every subsequent value
+must be rooted there too. Do not reinterpret an explicit second measure stub.
+"""
+
+from finance_context.layout.cells import _is_number, _text
+from finance_context.layout.formulas_shape import _ast_for
+from finance_context.layout.rows import _label_piece
+from finance_context.layout.units import is_unit_text
+
+
+def _direct_columns(node, sheet, row):
+    """Only direct, same-sheet same-row references in ordinary arithmetic."""
+    if not node:
+        return None
+    cols = set()
+    stack = [node]
+    while stack:
+        n = stack.pop()
+        op = n.get("op")
+        if op == "ref":
+            if n.get("external") or (n.get("sheet") or sheet) != sheet or n["row"] != row:
+                return None
+            cols.add(n["col"])
+        elif op == "bin" and n.get("kind") in {"+", "-", "*", "/", "^"}:
+            stack.extend((n["left"], n["right"]))
+        elif op in {"percent", "unary"}:
+            stack.append(n["expr"])
+        elif op != "num":
+            return None
+    return cols
+
+
+def formula_continuation(left, right, band, rows, date1904):
+    """Require a common report and concordant formula lineage on distinct items."""
+    if right.declared or not left.declared or not right.enclosed or left.row != right.row:
+        return False
+    # A parent report above both local headings is supporting evidence;
+    # arbitrary cross-table dependencies in unrelated tables are not enough.
+    if not any(
+        not c.get("hidden")
+        and isinstance(c.get("cached_value"), str)
+        and int(c["col"]) <= left.label
+        and (c.get("merge_end_col") or 0) >= right.values[-1]
+        for r in rows
+        if r < right.row
+        for c in band[r]
+    ):
+        return False
+    seen_names = set()
+    for r in rows:
+        if r <= right.row:
+            continue
+        by_col = {int(c["col"]): c for c in band[r] if not c.get("hidden")}
+        amounts = [
+            c
+            for col in right.values
+            if (c := by_col.get(col))
+            and (
+                c.get("formula_raw")
+                or c.get("formula_template")
+                or _is_number(_text(c, date1904) or "")
+            )
+        ]
+        if not amounts:
+            continue
+        name = next(
+            (
+                v
+                for col, c in by_col.items()
+                if left.label <= col <= left.label_end
+                and (v := _label_piece(c, date1904))
+                and not is_unit_text(v)
+            ),
+            None,
+        )
+        if not name:
+            return False  # A standalone body row is evidence for another table.
+        rooted = {
+            col
+            for col in left.values
+            if (c := by_col.get(col))
+            and (
+                c.get("formula_raw")
+                or c.get("formula_template")
+                or _is_number(_text(c, date1904) or "")
+            )
+        }
+        for c in amounts:
+            if not c.get("formula_raw") and not c.get("ast_json"):
+                return False
+            sheet = c["sheet"]
+            refs = _direct_columns(_ast_for(c, sheet), sheet, r)
+            if not refs or not refs <= rooted:
+                return False
+            rooted.add(int(c["col"]))
+        seen_names.add(name)
+    return len(seen_names) > 1

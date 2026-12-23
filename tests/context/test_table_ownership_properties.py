@@ -1,0 +1,150 @@
+"""Property-style ownership tests use standalone publications as the oracle."""
+
+from collections import Counter
+
+import pytest
+from tests.context.test_side_table_coverage import _observations, _publish
+from tests.layout.test_detect_rows import _c
+
+from finance_context.excel.a1 import index_to_col
+from finance_context.graph.ownership import GraphCells
+
+
+def _facts(parts):
+    layout, ctx = _publish([c for part in parts for c in part])
+    return Counter(
+        (r.label, cell, p, v)
+        for b in ctx.blocks
+        for r in b.rows
+        for cell, p, v in _observations(ctx, r)
+    ), GraphCells(layout)
+
+
+def _independent(start, width, inset, n, mutate):
+    def c(offset, r, v, **kw):
+        return _c("Model", index_to_col(start + offset) + str(r), v) | kw
+
+    pnl = [
+        c(0, 2, f"Расшифровка {n + 1}", merge_end_col=start + width - 1),
+        c(inset, 4, "Наименование" if n == 0 else "Структура раздела " + str(n)),
+        c(width - 2, 4, str(2019 + n * 3)),
+        c(width - 1, 4, str(2020 + n * 3)),
+    ]
+    for r in (9, 10):
+        pnl.extend(
+            [
+                c(inset, r, f"Расход {r}" if n != 1 else f"Платёж {r}"),
+                c(width - 2, r, str(r * 5)),
+                c(width - 1, r, str(r * 7 + mutate)),
+            ]
+        )
+    return pnl
+
+
+@pytest.mark.parametrize("count", [1, 2, 3])
+@pytest.mark.parametrize("gap", [0, 2])
+@pytest.mark.parametrize("shift", [0, 1, 2])
+def test_independent_regions_equal_standalone_under_coordinate_and_value_transforms(
+    count, gap, shift
+):
+    starts = [2 + n * (7 + gap) for n in range(count)]
+    for mutation in (0, 67):
+        parts = [
+            _independent(start, 7, shift, n, mutation if n == count - 1 else 0)
+            for n, start in enumerate(starts)
+        ]
+        joined, graph = _facts(parts)
+        assert joined == sum((_facts([part])[0] for part in parts), Counter())
+        for n, start in enumerate(starts):
+            for r in (9, 10):
+                key, p = graph.at("Model", r, start + 5)
+                assert p == str(2019 + 3 * n) and key is not None
+                assert graph.at("Model", r, start + 6) == (key, str(2020 + 3 * n))
+                assert len({graph.at("Model", r, c + 5)[0] for c in starts}) == count
+
+
+@pytest.mark.parametrize("memo", ["same", "different", "missing"])
+@pytest.mark.parametrize("inset", [0, 1])
+def test_shared_formula_bands_preserve_same_row_and_unit_despite_metadata(memo, inset):
+    cells = []
+
+    def put(col, row, value, **kwargs):
+        cells.append(_c("Model", index_to_col(col) + str(row), value, **kwargs))
+
+    put(2, 1, "Расчёт затрат")
+    cells[-1]["merge_end_col"] = 16
+    put(2, 2, "Первый сценарий")
+    cells[-1]["merge_end_col"] = 7
+    put(9, 2, "Другой сценарий")
+    cells[-1]["merge_end_col"] = 16
+    for col, cap in (
+        (2, "Наименование"),
+        (3, "Unit"),
+        (6, "2024"),
+        (7, "2025"),
+        (9 + inset, "Контрагент"),
+        (12, "Деноминация договора"),
+        (15, "2028"),
+        (16, "2029"),
+    ):
+        put(col, 4, cap)
+    for idx, r in enumerate((9, 10)):
+        put(2, r, ("Аренда", "Транспорт")[idx])
+        put(3, r, "тыс. руб.")
+        put(6, r, str(11 + idx))
+        put(7, r, str(15 + idx))
+        if memo != "missing":
+            put(9 + inset, r, "АО Один" if idx == 0 or memo == "same" else "АО Другой")
+            put(12, r, "RUB")
+        put(15, r, str(30 + 2 * idx), formula=f"=G{r}*2")
+        put(16, r, str(31 + 2 * idx), formula=f"=O{r}+1")
+    layout, ctx = _publish(cells)
+    rows = {r.label: r for b in ctx.blocks for r in b.rows}
+    graph = GraphCells(layout)
+    for i, (n, r) in enumerate((("Аренда", 9), ("Транспорт", 10))):
+        row = rows[n]
+        assert set(_observations(ctx, row)) == {
+            (f"F{r}", "2024", str(11 + i)),
+            (f"G{r}", "2025", str(15 + i)),
+            (f"O{r}", "2028", str(30 + 2 * i)),
+            (f"P{r}", "2029", str(31 + 2 * i)),
+        }
+        assert graph.at("Model", r, 7) == (row.row_key, "2025")
+        assert graph.at("Model", r, 15) == (row.row_key, "2028")
+    assert not {"АО Один", "АО Другой"} & rows.keys()
+
+
+@pytest.mark.parametrize("right_caption,shift_ref", [("Item", False), ("Линии займа", True)])
+def test_dependency_between_actual_tables_does_not_make_one_owner(right_caption, shift_ref):
+    cells = []
+
+    def put(c, r, v, **kw):
+        cells.append(_c("Model", index_to_col(c) + str(r), v, **kw))
+
+    put(1, 1, "Общий реестр")
+    cells[-1]["merge_end_col"] = 13
+    for start, cap in [(1, "Наименование"), (8, right_caption)]:
+        put(start, 2, "Раздел " + str(start))
+        cells[-1]["merge_end_col"] = start + 5
+        put(start, 4, cap)
+        put(start + 4, 4, str(2020 + start))
+        put(start + 5, 4, str(2021 + start))
+        for r in (9, 10):
+            put(start, r, ("Поступления " if start == 1 else "Финансирование ") + str(r))
+            if start == 1:
+                put(5, r, str(r))
+                put(6, r, str(r + 1))
+            else:
+                rr = 19 - r if shift_ref else r
+                put(12, r, str(2 * (rr + 1)), formula=f"=F{rr}*2")
+                put(13, r, str(2 * (rr + 1) + 1), formula=f"=L{r}+1")
+    layout, ctx = _publish(cells)
+    rows = {r.label: r for b in ctx.blocks for r in b.rows}
+    graph = GraphCells(layout)
+    for r in (9, 10):
+        a, b = rows[f"Поступления {r}"], rows[f"Финансирование {r}"]
+        assert (
+            a.row_key != b.row_key and len(_observations(ctx, a)) == len(_observations(ctx, b)) == 2
+        )
+        assert graph.at("Model", r, 6) == (a.row_key, "2022")
+        assert graph.at("Model", r, 12) == (b.row_key, "2028")

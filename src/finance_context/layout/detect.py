@@ -181,11 +181,11 @@ def _blocks_for_sheet(
     regions = report_regions(by_row, date1904, name_headers)
     publications = []
     try:
-        for region, inherited in regions:
+        for region, inherited, shared_rulers in regions:
             bind_row_index(region)
             publications.append(_blocks_indexed(
                 sheet, region, date1904, edges, hidden_cols, hidden_row_ids, summary_below,
-                defined_names, name_headers, fallbacks, inherited,
+                defined_names, name_headers, fallbacks, inherited, shared_rulers,
             ))
     finally:
         clear_row_index()
@@ -227,6 +227,7 @@ def _blocks_indexed(
     name_headers: tuple[str, ...] | None = None,
     fallbacks: DateFallbacks | None = None,
     ancestors: dict[int, list[dict]] | None = None,
+    shared_rulers: set[tuple[int, int]] | None = None,
 ) -> tuple[list[Block], list[TimeAxis], list[str]]:
     grids, grid_cells = sensitivity_blocks(sheet, by_row, date1904)
     if grid_cells:
@@ -269,14 +270,16 @@ def _blocks_indexed(
         and not any((period.row, period.col) in panel_cells for period in item[1].periods)
     ]
     candidates = [item for item in found if not item[1].transposed]
-    groups = _split_side_tables(_table_groups(candidates), by_row, row_ids, date1904)
+    groups = _split_side_tables(_table_groups(candidates), by_row, row_ids, date1904, shared_rulers)
     blocks: list[Block] = []
     params_blocks: list[Block] = []
     axes: list[TimeAxis] = []
     header_rows: set[int] = set()
     group_cols = [_group_columns(group) for group in groups]
     starts, ends = _group_bounds(groups, group_cols, row_ids)
-    limits = _side_limits(groups, group_cols, starts, ends, by_row, row_ids, date1904)
+    limits = _side_limits(
+        groups, group_cols, starts, ends, by_row, row_ids, date1904, shared_rulers
+    )
     local_rows = [_table_cells(by_row, low, high) for low, high in limits]
     title_owners = _section_title_owners(groups, group_cols, local_rows, starts, date1904)
     group_headers = [{axis.header_row for _band, axis in group} for group in groups]
@@ -794,7 +797,7 @@ def _group_bounds(
     return starts, ends
 
 
-def _split_side_tables(groups, by_row, row_ids, date1904):
+def _split_side_tables(groups, by_row, row_ids, date1904, shared_rulers=None):
     """Keep common-name series together and split runs with their own row names."""
     if all(len(group) == 1 for group in groups):
         return groups
@@ -808,7 +811,9 @@ def _split_side_tables(groups, by_row, row_ids, date1904):
             floor = max(_group_columns([left]))
             cols = _group_columns([right])
             slot += 1
-            if _side_label_col(by_row, row_ids, right[0], ends[slot], cols, floor, date1904):
+            if _side_label_col(
+                by_row, row_ids, right[0], ends[slot], cols, floor, date1904, shared_rulers
+            ):
                 result.append(part)
                 part = []
             part.append(right)
@@ -817,7 +822,11 @@ def _split_side_tables(groups, by_row, row_ids, date1904):
     return result
 
 
-def _side_label_col(by_row, row_ids, band, end, cols, floor, date1904):
+def _side_label_col(by_row, row_ids, band, end, cols, floor, date1904, shared_rulers=None):
+    # Respect positively established row continuity, also in the later
+    # ordinary axis grouping step. Metadata cannot acquire a new owner.
+    if shared_rulers and any((r, min(cols)) in shared_rulers for r in band):
+        return None
     if floor >= min(cols) - 1:
         return None
     _, roles = _column_headers(by_row, band, set(), cols, date1904)
@@ -851,7 +860,7 @@ def _side_label_col(by_row, row_ids, band, end, cols, floor, date1904):
     return min(found, default=None)
 
 
-def _side_limits(groups, group_cols, starts, ends, by_row, row_ids, date1904):
+def _side_limits(groups, group_cols, starts, ends, by_row, row_ids, date1904, shared_rulers):
     """Bound an independent table by the preceding ruler and its neighbour's name."""
     limits = [(0, None) for _ in groups]
     for i, cols in enumerate(group_cols):
@@ -862,7 +871,9 @@ def _side_limits(groups, group_cols, starts, ends, by_row, row_ids, date1904):
         if not left:
             continue
         floor = max(max(group_cols[j]) for j in left)
-        name = _side_label_col(by_row, row_ids, groups[i][0][0], ends[i], cols, floor, date1904)
+        name = _side_label_col(
+            by_row, row_ids, groups[i][0][0], ends[i], cols, floor, date1904, shared_rulers
+        )
         if name is None:
             continue
         limits[i] = (floor, limits[i][1])

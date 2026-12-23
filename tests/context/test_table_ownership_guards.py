@@ -108,21 +108,23 @@ def test_captioned_memo_and_currency_do_not_create_a_second_table_owner():
 
 @pytest.mark.parametrize("extra", [False, True])
 @pytest.mark.parametrize("left_caption", ["Item", "Сегменты продаж"])
-def test_merged_report_title_encloses_bespoke_field_and_own_ruler(extra, left_caption):
+@pytest.mark.parametrize("inset", [0, 1, 2])
+def test_merged_report_title_encloses_bespoke_field_and_own_ruler(extra, left_caption, inset):
     source = []
     for label, start, owner, curr in (
         (left_caption, 2, "Экспорт", "USD"),
         ("Источники покрытия", 12, "Овердрафт", "EUR"),
     ):
+        label_offset = inset if start == 12 else 0
         for row, offset, val in (
             (1, 0, f"Отчёт / {owner}"),
-            (3, 0, label),
+            (3, label_offset, label),
             (3, 4, "2026"),
             (3, 5, "2027"),
-            (6, 0, owner),
+            (6, label_offset, owner),
             (6, 4, "101"),
             (6, 5, "103"),
-            (7, 0, owner + " 2"),
+            (7, label_offset, owner + " 2"),
             (7, 4, "201"),
             (7, 5, "203"),
         ):
@@ -132,7 +134,7 @@ def test_merged_report_title_encloses_bespoke_field_and_own_ruler(extra, left_ca
             source.append(c)
         if extra:
             for row in (6, 7):
-                source.append(_c("Model", f"{index_to_col(start + 2)}{row}", curr))
+                source.append(_c("Model", f"{index_to_col(start + 3)}{row}", curr))
     layout, ctx = _publish(source)
     rows = {r.label: r for b in ctx.blocks for r in b.rows}
     for n, start in (("Экспорт", 2), ("Овердрафт", 12)):

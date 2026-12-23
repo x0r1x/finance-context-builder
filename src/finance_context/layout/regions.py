@@ -15,6 +15,7 @@ from typing import NamedTuple
 
 from finance_context.layout.cells import _is_number, _text
 from finance_context.layout.periods import classify_header
+from finance_context.layout.row_continuation import formula_continuation
 from finance_context.layout.rows import (
     _DEFAULT_NAME_HEADERS,
     _caption_role,
@@ -31,6 +32,7 @@ class _Heading(NamedTuple):
     label_end: int
     values: tuple[int, ...]
     declared: bool
+    enclosed: bool
 
 
 @lru_cache(maxsize=2048)
@@ -69,7 +71,7 @@ def _caption_candidate(c, date1904):
 
 
 def _captions(cells, name_headers, date1904, enclosed):
-    labels = {int(c["col"]) for c in cells if _named(c, name_headers)} | enclosed
+    labels = {int(c["col"]) for c in cells if _named(c, name_headers)} | set(enclosed)
     units = {
         int(c["col"])
         for c in cells
@@ -130,22 +132,33 @@ def _headings(by_row, date1904, name_headers):
         # Only unresolved headers remain active, never earlier data bands.
         by_col = {int(c["col"]): c for c in cells if _populated(c)} if enclosures else {}
         positions = sorted(by_col)
-        enclosed = set()
+        enclosed = {}
         done = set()
         for start, stop in enclosures.items():
-            stub = by_col.get(start)
-            # Sparse range lookup: do not rescan an entire wide data row
-            # once per pending horizontal heading.
-            lo, hi = bisect_right(positions, start), bisect_right(positions, stop)
+            # The merged title bounds an interval, not a required label
+            # coordinate. Leading whitespace/indentation is permitted.
+            lo, hi = bisect_left(positions, start), bisect_right(positions, stop)
             domain = [by_col[col] for col in positions[lo:hi]]
-            value_header = any(_value_header(c, date1904) for c in domain)
+            value_cols = {int(c["col"]) for c in domain if _value_header(c, date1904)}
             body = any(
-                _is_number(_text(c, date1904) or "") and not _value_header(c, date1904)
+                _is_number(_text(c, date1904) or "") and int(c["col"]) not in value_cols
                 for c in domain
             )
-            if stub and _caption_candidate(stub, date1904) and (value_header or not body):
-                enclosed.add(start)
-            if value_header or body:
+            if value_cols or not body:
+                # A named measure and its numbers must both lie inside
+                # this enclosure. Never use captions in the ruler itself.
+                edge = min(value_cols, default=stop + 1)
+                stubs = [c for c in domain if int(c["col"]) < edge]
+                stub = next((c for c in stubs if _named(c, name_headers)), None)
+                if stub is None:
+                    stub = next((c for c in stubs if _caption_candidate(c, date1904)), None)
+                if stub is not None:
+                    col = int(stub["col"])
+                    # Overlapping decorative titles do not extend a more
+                    # specific inner title across another table.
+                    if col not in enclosed or stop - start < enclosed[col][1] - enclosed[col][0]:
+                        enclosed[col] = (start, stop)
+            if value_cols or body:
                 done.add(start)
         for group, label in _captions(cells, name_headers, date1904, enclosed):
             name = int(label["col"])
@@ -165,15 +178,18 @@ def _headings(by_row, date1904, name_headers):
             # a narrower explicit merge: never borrow an unrelated field.
             end = int(fields[0]["col"]) - 1
             end = min(end, label.get("merge_end_col") or end)
+            boundary = enclosed.get(name)
+            if boundary and not boundary[0] <= name < values[0] <= boundary[1]:
+                boundary = None
             result.append(
                 _Heading(
                     row,
-                    int(group[0]["col"]),
+                    min(int(group[0]["col"]), boundary[0]) if boundary else int(group[0]["col"]),
                     name,
                     max(name, end),
                     tuple(values),
-                    _named(label, name_headers)
-                    or (name in enclosed and values[0] <= enclosures[name]),
+                    _named(label, name_headers),
+                    boundary is not None,
                 )
             )
         for start in done:
@@ -268,15 +284,17 @@ def _implicit_stubs(head, by_row, rows, end, date1904):
                 owners[right].add(names[0])
     result = []
     start, label, label_end, values = head.start, head.label, head.label_end, []
-    declared = head.declared
+    declared, enclosed = head.declared, head.enclosed
     for col in head.values:
         if len(owners[col]) == 1:
-            result.append(_Heading(head.row, start, label, label_end, tuple(values), declared))
+            result.append(
+                _Heading(head.row, start, label, label_end, tuple(values), declared, enclosed)
+            )
             start = label = label_end = next(iter(owners[col]))
-            declared = False
+            declared = enclosed = False
             values = []
         values.append(col)
-    result.append(_Heading(head.row, start, label, label_end, tuple(values), declared))
+    result.append(_Heading(head.row, start, label, label_end, tuple(values), declared, enclosed))
     return result
 
 
@@ -306,7 +324,7 @@ def report_regions(by_row, date1904, name_headers=None):
         by_row, date1904, _DEFAULT_NAME_HEADERS if name_headers is None else name_headers
     )
     if not heads:
-        return [(by_row, {})]
+        return [(by_row, {}, set())]
     rows = sorted(r for r, cells in by_row.items() if any(_populated(c) for c in cells))
     discovered = []
     header_rows = sorted({h.row for h in heads})
@@ -316,7 +334,7 @@ def report_regions(by_row, date1904, name_headers=None):
         discovered.extend(_implicit_stubs(h, by_row, rows, end, date1904))
     heads = sorted(discovered)
     if len(heads) < 2:
-        return [(by_row, {})]
+        return [(by_row, {}, set())]
     # Distinguish truly stacked tables from offset horizontal headers. Only
     # split at a vacant row AFTER an aligned body, not between heading levels.
     row_cuts = []
@@ -340,7 +358,7 @@ def report_regions(by_row, date1904, name_headers=None):
     ):
         starts = sorted({h.start for h in headers})
         if len(starts) < 2:
-            regions.append((band, {}))
+            regions.append((band, {}, set()))
             continue
         # Prove each boundary independently: one unresolved far-away
         # panel is not a reason to undo a demonstrated boundary elsewhere.
@@ -357,19 +375,31 @@ def report_regions(by_row, date1904, name_headers=None):
         owners = {
             start
             for start, group in groups.items()
-            if any(h.declared or _body(h, band, band_rows, float("inf"), date1904) for h in group)
+            if any(
+                h.declared or h.enclosed or _body(h, band, band_rows, float("inf"), date1904)
+                for h in group
+            )
         }
-        cuts = [
-            right
-            for left, right in pairwise(starts)
-            if left in owners
-            and right in owners
-            and not any(h.start < right <= h.values[-1] for h in headers)
-        ]
+        cuts = []
+        shared = set()
+        for left, right in pairwise(starts):
+            if left not in owners or right not in owners:
+                continue
+            if any(h.start < right <= h.values[-1] for h in headers):
+                continue
+            continuations = {
+                (b.row, b.values[0])
+                for b in groups[right]
+                if any(formula_continuation(a, b, band, band_rows, date1904) for a in groups[left])
+            }
+            shared.update(continuations)
+            if not continuations:
+                cuts.append(right)
         if cuts:
             regions.extend(
-                (local, inherited) for local, _, inherited in _slices(band, headers, cuts, True)
+                (local, inherited, shared)
+                for local, _, inherited in _slices(band, headers, cuts, True)
             )
         else:
-            regions.append((band, {}))
+            regions.append((band, {}, shared))
     return regions
