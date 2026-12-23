@@ -39,7 +39,7 @@ from finance_context.layout.models import (
     SheetLayout,
     TimeAxis,
 )
-from finance_context.layout.one_time import assign_one_time_values
+from finance_context.layout.one_time import declared_field, split_one_time_rows
 from finance_context.layout.params import (
     _header_slug,
     attach_orphan_switches,
@@ -300,8 +300,15 @@ def _blocks_indexed(
             local_rows, groups, reveal_rows, group_cols, strict=True
         )
     ]
+    fields = [
+        declared_field(group, cols, local)
+        for group, cols, local in zip(groups, group_cols, local_rows, strict=True)
+    ]
+    scalar_rows = _group_scalar_rows(
+        fields, raw_bodies, groups, local_rows, group_cols, limits, captions, date1904
+    )
     bodies = _assign_overlapping_rows(
-        raw_bodies, groups, group_cols, by_row, local_rows, limits, captions, date1904
+        raw_bodies, groups, group_cols, by_row, local_rows, limits, captions, date1904, scalar_rows
     )
     side_taken: set[tuple[int, int]] = set()
     if single_ruler is not None:
@@ -361,6 +368,10 @@ def _blocks_indexed(
                 for header in group_headers[other]
             }),
         )
+        data_rows, one_time = split_one_time_rows(
+            sheet, fields[index], data_rows, local, label_col, date1904, scalar_rows[index]
+        )
+        params_blocks.extend(one_time)
         data_rows, carved = carve_params_regions(
             sheet, data_rows, local, date1904, period_cols, label_col
         )
@@ -451,7 +462,6 @@ def _blocks_indexed(
             [*blocks, *local, *sparse_params],
             key=lambda block: min((row.row for row in block.rows), default=0),
         )
-    assign_one_time_values(sheet, blocks, found, by_row, date1904)
     report_units(blocks, original_block_axes, by_row, date1904)
     snapshot_units(sheet, snapshot_rows, groups_for_units, blocks, original_block_axes, date1904)
     return blocks, axes, [*axis_notes, *notes]
@@ -917,6 +927,47 @@ def _axis_replaces(current: set[int], later: set[int]) -> bool:
     return overlap >= 0.6 * len(current) and len(later) >= len(current)
 
 
+def _group_scalar_rows(fields, bodies, groups, locals_, columns, limits, captions, date1904):
+    """Bind each numeric input to an active, local header field.
+
+    A newer calendar claiming the same stub supersedes the old declaration,
+    including when its dates are in entirely different columns. Independent
+    horizontal lanes do not supersede one another. A scalar never competes
+    for another group's populated calendar series.
+    """
+    allowed = [{} for _ in groups]
+    if not any(fields):
+        return allowed
+    headers = [max(a.header_row for _, a in group) for group in groups]
+    for i, field in enumerate(fields):
+        if field is None:
+            continue
+        # Simultaneous side-by-side groups have separately bounded stubs.
+        # A later ruler that encompasses this stub and redefines its label
+        # or the field itself starts a new schema, independent of date overlap.
+        stops = []
+        for j, h in enumerate(headers):
+            if h <= field.header:
+                continue
+            same_stub = limits[j][0] < field.column < min(columns[j]) and any(
+                limits[i][0] < int(c["col"]) <= field.column
+                and isinstance(c.get("cached_value"), str)
+                and c["cached_value"].strip()
+                for c in locals_[j].get(h, ()) if not c.get("hidden")
+            )
+            if field.column in columns[j] or same_stub:
+                stops.append(h)
+        end = min(stops, default=float("inf"))
+        for n in bodies[i]:
+            if not field.header < n < end or n in captions[i][0]:
+                continue
+            cells = locals_[i].get(n, ())
+            names = _local_names(cells, columns[i], limits[i][0], captions[i][1], date1904)
+            if names and field.single_value(cells, min(int(c["col"]) for c in names), date1904):
+                allowed[i][n] = field.column
+    return allowed
+
+
 def _assign_overlapping_rows(
     bodies: list[list[int]],
     groups: list[list[tuple[list[int], TimeAxis]]],
@@ -926,6 +977,7 @@ def _assign_overlapping_rows(
     limits: list[tuple[int, int | None]],
     captions: list[tuple[set[int], dict[int, str]]],
     date1904: bool,
+    scalar_rows=None,
 ) -> list[list[int]]:
     """Resolve competing rulers by coverage and allow independent named rows."""
     owners: dict[int, list[int]] = defaultdict(list)
@@ -943,6 +995,21 @@ def _assign_overlapping_rows(
             limits[right][0] and max(group_cols[left]) <= limits[right][0]
             for right in indexes for left in indexes
         ):
+            typed = [i for i in indexes if scalar_rows and row_n in scalar_rows[i]]
+            # Only override an older ruler for the same physical input.
+            # Explicit period values of a competing table take precedence.
+            if len(typed) == 1:
+                i = typed[0]
+                header = max(a.header_row for _, a in groups[i])
+                scalar_col = scalar_rows[i][row_n]
+                if all(
+                    not (occupied & group_cols[j])
+                    or (max(a.header_row for _, a in groups[j]) <= header
+                        and occupied & group_cols[j] == {scalar_col})
+                    for j in indexes
+                ):
+                    chosen[i].add(row_n)
+                    continue
             chosen[_prefer_axis(row_n, indexes, groups, group_cols, occupied)].add(row_n)
             continue
         eligible = [i for i in indexes if row_n not in captions[i][0]]
