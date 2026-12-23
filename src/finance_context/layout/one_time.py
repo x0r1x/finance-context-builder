@@ -2,12 +2,12 @@
 
 from __future__ import annotations
 
-from bisect import bisect_right
 from collections import defaultdict
 from dataclasses import replace
 
 from finance_context.layout.cells import _is_number, _text
 from finance_context.layout.models import Axis, AxisHeader, Block, RowCell
+from finance_context.layout.rows import _caption_role
 from finance_context.layout.units import is_unit_text
 
 # A semantic type for a value column rather than a word in a metric name.
@@ -24,30 +24,48 @@ def assign_one_time_values(sheet, blocks, found, by_row, date1904):
     cells are empty. Other tables' inputs, text currency fields, and rows
     with real period values keep their original owners.
     """
-    periods = defaultdict(set)
+    timelines = defaultdict(list)
     for _, axis in found:
         if not axis.transposed:
-            periods[axis.header_row].update(p.col for p in axis.periods)
-    headers = sorted(periods)
-    if not headers:
-        return
-    declarations = {}
-    for h in headers:
-        cols = periods[h]
-        if len(cols) < 2:
-            continue
-        # If another calendar occupies the column on the same header it
-        # cannot be a neutral scalar. Scope has already been partitioned.
-        candidates = [
-            (int(c["col"]), str(c["cached_value"]).strip())
-            for c in by_row[h]
-            if not c.get("hidden")
-            and isinstance(c.get("cached_value"), str)
-            and c["cached_value"].strip().casefold() in _SCALAR_HEADERS
-            and int(c["col"]) < min(cols)
-        ]
-        if len(candidates) == 1:
-            declarations[h] = candidates[0]
+            timelines[axis.header_row].append({p.col for p in axis.periods})
+    declarations = []
+    for h, axes in timelines.items():
+        # Do not union distinct calendars on a shared header row: the
+        # neighbour's units and values cannot disqualify a local scalar.
+        lanes = []
+        for columns in sorted((c for c in axes if c), key=min):
+            if lanes and min(columns) <= max(lanes[-1]):
+                lanes[-1].update(columns)
+            else:
+                lanes.append(set(columns))
+        floor = 0
+        for cols in lanes:
+            stub = [
+                c for c in by_row[h] if not c.get("hidden") and floor < int(c["col"]) < min(cols)
+            ]
+            marks = [
+                (int(c["col"]), c["cached_value"].strip())
+                for c in stub
+                if isinstance(c.get("cached_value"), str)
+                and c["cached_value"].strip().casefold() in _SCALAR_HEADERS
+            ]
+            if len(cols) >= 2 and len(marks) == 1:
+                units = {
+                    int(c["col"]): c["cached_value"].strip()
+                    for c in stub
+                    if isinstance(c.get("cached_value"), str)
+                    and _caption_role(c["cached_value"]) == "unit"
+                }
+                end = min(
+                    (
+                        other
+                        for other, following in timelines.items()
+                        if other > h and any(cols & axis for axis in following)
+                    ),
+                    default=float("inf"),
+                )
+                declarations.append((h, end, floor, cols, *marks[0], units))
+            floor = max(cols)
     if not declarations:
         return
     owners = defaultdict(list)
@@ -56,49 +74,65 @@ def assign_one_time_values(sheet, blocks, found, by_row, date1904):
             owners[row.row].append((block, row))
     moved = defaultdict(list)
     emptied = set()
-    for n, candidates in owners.items():
-        i = bisect_right(headers, n) - 1
-        if i < 0 or headers[i] == n or headers[i] not in declarations:
-            continue
-        h = headers[i]
-        col, title = declarations[h]
-        xs = [
-            (b, r)
-            for b, r in candidates
-            if b.kind == "timeline" and (r.label_col or b.label_col) < col
-        ]
-        if len(xs) != 1:
-            continue
-        block, row = xs[0]
-        label_col = row.label_col or block.label_col
-        if not row.label:
-            continue
-        existing = {int(c["col"]): c for c in by_row[n] if not c.get("hidden")}
-        raw = existing.get(col)
-        if raw is None or not _is_number(_text(raw, date1904) or ""):
-            continue
-        # No other data/metadata between this name and the end of its local
-        # calendar may be mistaken for another business name or a period.
-        if any(
-            k != col
-            and label_col < k <= max(periods[h])
-            and (c.get("formula_raw") or c.get("formula_template") or _text(c, date1904))
-            and (k in periods[h] or not is_unit_text(_text(c, date1904)))
-            for k, c in existing.items()
-        ):
-            continue
-        moved[h, col, title, label_col].append(
-            replace(
-                row,
-                cells=[c for c in row.cells if c.role == "unit" and c.col != col]
-                + [RowCell(col=col, role="value", header=title)],
-                excluded_cols=[],
-                kind="fact",
+    for h, end, floor, periods, col, title, unit_schema in declarations:
+        for n, candidates in owners.items():
+            if not h < n < end:
+                continue
+            xs = [
+                (b, r)
+                for b, r in candidates
+                if b.kind == "timeline" and floor < (r.label_col or b.label_col) < col
+            ]
+            if len(xs) != 1:
+                continue
+            block, row = xs[0]
+            label_col = row.label_col or block.label_col
+            if not row.label:
+                continue
+            existing = {int(c["col"]): c for c in by_row[n] if not c.get("hidden")}
+            raw = existing.get(col)
+            if raw is None or not _is_number(_text(raw, date1904) or ""):
+                continue
+            # No other data/metadata between this name and the end of its local
+            # calendar may be mistaken for another business name or a period.
+            if any(
+                k != col
+                and label_col < k <= max(periods)
+                and (c.get("formula_raw") or c.get("formula_template") or _text(c, date1904))
+                and (k in periods or not is_unit_text(_text(c, date1904)))
+                for k, c in existing.items()
+            ):
+                continue
+            local_units = {
+                c.col: c
+                for c in row.cells
+                if c.role == "unit" and label_col < c.col < min(periods) and c.col != col
+            }
+            declared_units = {k: v for k, v in unit_schema.items() if label_col < k}
+            if declared_units:
+                # A neighbouring classification may also look like a currency.
+                # Its value cannot override the explicitly named unit field.
+                local_units = {}
+            for unit_col, caption in declared_units.items():
+                if (
+                    label_col < unit_col
+                    and unit_col != col
+                    and unit_col in existing
+                    and is_unit_text(_text(existing[unit_col], date1904))
+                ):
+                    local_units[unit_col] = RowCell(col=unit_col, role="unit", header=caption)
+            moved[h, col, title, label_col].append(
+                replace(
+                    row,
+                    cells=[local_units[k] for k in sorted(local_units)]
+                    + [RowCell(col=col, role="value", header=title)],
+                    excluded_cols=[],
+                    kind="fact",
+                )
             )
-        )
-        block.rows.remove(row)
-        if not block.rows:
-            emptied.add(id(block))
+            block.rows.remove(row)
+            if not block.rows:
+                emptied.add(id(block))
     for (h, col, title, label_col), rows in moved.items():
         identity = f"{sheet}!once{h}c{col}l{label_col}"
         blocks.append(

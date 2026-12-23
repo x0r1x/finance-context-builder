@@ -862,7 +862,7 @@ def _side_label_col(by_row, row_ids, band, end, cols, floor, date1904, shared_ru
     return min(found, default=None)
 
 
-def _side_limits(groups, group_cols, starts, ends, by_row, row_ids, date1904, shared_rulers):
+def _side_limits(groups, group_cols, starts, ends, by_row, row_ids, date1904, shared_rulers=None):
     """Bound an independent table by the preceding ruler and its neighbour's name."""
     limits = [(0, None) for _ in groups]
     for i, cols in enumerate(group_cols):

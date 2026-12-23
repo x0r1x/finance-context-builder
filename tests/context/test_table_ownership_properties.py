@@ -310,3 +310,88 @@ def test_currency_reference_left_of_active_ruler_is_not_a_historical_amount():
         v.value is None and v.source.cell != "F14" and v.period_id.startswith("2027")
         for v in obs.observations
     )
+
+
+@pytest.mark.parametrize("unit_col", ["C", "F"])
+def test_scalar_preserves_row_unit_on_either_side_of_value(unit_col):
+    from finance_context.context.observations import build_observations
+
+    cells = [
+        _c("Model", a, v)
+        for a, v in [
+            ("B4", "План"),
+            ("E4", "Разово"),
+            (unit_col + "4", "Ед. изм."),
+            ("G4", "2027Q1"),
+            ("H4", "2027Q2"),
+            ("B6", "Подключение сети"),
+            ("E6", "120"),
+            (unit_col + "6", "тыс. руб."),
+            ("B7", "Продажи"),
+            ("G7", "17"),
+            ("H7", "23"),
+            (unit_col + "7", "тыс. руб."),
+            ("B8", "Лицензия"),
+            ("E8", "40"),
+            (unit_col + "8", "USD"),
+            ("M4", "Наименование"),
+            ("N4", "Ед. изм."),
+            ("P4", "2030"),
+            ("Q4", "2031"),
+            ("M6", "Топливо"),
+            ("N6", "EUR"),
+            ("P6", "30"),
+            ("Q6", "40"),
+        ]
+    ]
+    _, ctx = _publish(cells)
+    rows = {r.label: r for b in ctx.blocks for r in b.rows}
+    for label, cell, amount, currency, scale, factor in [
+        ("Подключение сети", "E6", "120", "RUB", "k", 1000),
+        ("Лицензия", "E8", "40", "USD", "unit", 1),
+    ]:
+        result = build_observations(ctx, [], row_keys=[rows[label].row_key])
+        (o,) = result.observations
+        assert (
+            o.source.cell,
+            o.period_id,
+            o.value,
+            o.unit.kind,
+            o.unit.currency,
+            o.unit.scale,
+            o.scale_factor,
+        ) == (cell, "value", amount, "money", currency, scale, factor)
+
+
+@pytest.mark.parametrize("caption,both", [("Категория", False), ("Ед. изм.", True)])
+def test_scalar_does_not_treat_currency_like_metadata_as_its_unit(caption, both):
+    from finance_context.context.observations import build_observations
+
+    cells = [
+        _c("Model", a, v)
+        for a, v in [
+            ("B4", "План"),
+            ("E4", "Разово"),
+            ("C4", caption),
+            ("F4", "Unit"),
+            ("G4", "2027Q1"),
+            ("H4", "2027Q2"),
+            ("B6", "Подключение сети"),
+            ("E6", "120"),
+            ("C6", "USD"),
+            ("F6", "тыс. руб."),
+            ("B7", "Продажи"),
+            ("G7", "17"),
+            ("H7", "23"),
+            ("C7", "USD"),
+            ("F7", "тыс. руб."),
+        ]
+    ]
+    _, ctx = _publish(cells)
+    row = next(r for b in ctx.blocks for r in b.rows if r.label == "Подключение сети")
+    (o,) = build_observations(ctx, [], row_keys=[row.row_key]).observations
+    assert o.source.cell == "E6" and o.value == "120" and o.period_id == "value"
+    if both:
+        assert o.unit.currency is None and o.normalized_value is None
+    else:
+        assert (o.unit.currency, o.scale_factor, o.normalized_value) == ("RUB", 1000, "120000")
