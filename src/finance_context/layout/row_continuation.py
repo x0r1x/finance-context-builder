@@ -33,6 +33,17 @@ def _direct_columns(node, sheet, row):
     return cols
 
 
+def body_name(header, cells, date1904):
+    """Use the whole local name span, including indented labels."""
+    for cell in cells:
+        if cell.get("hidden") or not header.label <= int(cell["col"]) <= header.label_end:
+            continue
+        label = _label_piece(cell, date1904)
+        if label and not is_unit_text(label):
+            return label
+    return None
+
+
 def formula_continuation(left, right, band, rows, date1904):
     """Prove continuity only if no independent measurement schema contradicts it."""
     from finance_context.context.measure import parse_measure
@@ -42,7 +53,7 @@ def formula_continuation(left, right, band, rows, date1904):
     # table; an auxiliary text/currency attribute does not define its units.
     if right.unit_cols:
         return False
-    if right.declared or not left.declared or not right.enclosed or left.row != right.row:
+    if not left.declared or left.row != right.row or not (right.declared or right.enclosed):
         return False
     # A parent report above both local headings is supporting evidence;
     # arbitrary cross-table dependencies in unrelated tables are not enough.
@@ -82,16 +93,12 @@ def formula_continuation(left, right, band, rows, date1904):
         ]
         if not amounts:
             continue
-        name = next(
-            (
-                v
-                for col, c in by_col.items()
-                if left.label <= col <= left.label_end
-                and (v := _label_piece(c, date1904))
-                and not is_unit_text(v)
-            ),
-            None,
-        )
+        # A repeated name caption can be an empty stub on the next page.
+        # Once it names a measured row, even a direct same-row reference
+        # expresses a dependency between two independently named measures.
+        if right.declared and body_name(right, band[r], date1904):
+            return False
+        name = body_name(left, band[r], date1904)
         if not name:
             return False  # A standalone body row is evidence for another table.
         rooted = {

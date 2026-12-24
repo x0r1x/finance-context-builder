@@ -15,7 +15,7 @@ from typing import NamedTuple
 
 from finance_context.layout.cells import _is_number, _text
 from finance_context.layout.periods import classify_header
-from finance_context.layout.row_continuation import formula_continuation
+from finance_context.layout.row_continuation import body_name, formula_continuation
 from finance_context.layout.rows import (
     _DEFAULT_NAME_HEADERS,
     _caption_role,
@@ -214,16 +214,6 @@ def _headings(by_row, date1904, name_headers):
     return sorted(result)
 
 
-def _has_name(header, cells, date1904):
-    for c in cells:
-        if not header.label <= int(c["col"]) <= header.label_end or c.get("hidden"):
-            continue
-        label = _label_piece(c, date1904)
-        if label and not is_unit_text(label):
-            return True
-    return False
-
-
 def _populated(c):
     return (
         c.get("cached_value") not in (None, "") or c.get("formula_raw") or c.get("formula_template")
@@ -234,7 +224,7 @@ def _body_rows(header, by_row, rows, end, date1904, *, after=0):
     for i in range(bisect_right(rows, max(header.row, after)), bisect_left(rows, end)):
         r = rows[i]
         cells = by_row[r]
-        if not _has_name(header, cells, date1904):
+        if not body_name(header, cells, date1904):
             continue
         if any(
             int(c["col"]) in header.values
@@ -269,7 +259,7 @@ def _implicit_stubs(head, by_row, rows, end, date1904):
     for i in range(bisect_right(rows, head.row), bisect_left(rows, end)):
         cells = sorted(by_row[rows[i]], key=lambda c: int(c["col"]))
         by_col = {int(c["col"]): c for c in cells if _populated(c)}
-        if not _has_name(head, by_col.values(), date1904):
+        if not body_name(head, by_col.values(), date1904):
             continue
         for right, (left, _) in gaps.items():
             if left not in by_col or right not in by_col:
