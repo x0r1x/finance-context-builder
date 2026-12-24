@@ -1,0 +1,159 @@
+"""Single-year ownership is independent of the business subject and body density."""
+
+from itertools import product
+
+import pytest
+from tests.helpers.pipeline_api import published_rows
+from tests.helpers.xlsx import CellSpec, SheetSpec
+
+
+def _text(addr, value):
+    return CellSpec(addr, value, type="inlineStr")
+
+
+def _assert_amount(rows, label, addr, year, value, formula=None, currency="RUB", scale=1000):
+    [row] = [observations for item, observations in rows if item["label"] == label]
+    [obs] = row
+    assert obs["source"] == {"sheet": "Report", "cell": addr}
+    assert (obs["period_id"], obs["value"]) == (year, value)
+    assert (obs["unit"]["currency"], obs["scale_factor"]) == (currency, scale)
+    assert (obs.get("formula") or {}).get("text") == formula
+
+
+@pytest.mark.parametrize(
+    "title",
+    [
+        "Бухгалтерский баланс за 2032 год",
+        "Income statement for 2032",
+        "Cash flow statement for 2032",
+        "Свод за 2032 г.",
+        "План на 2032 год",
+        "Бюджет за 2032 год",
+    ],
+)
+def test_subject_does_not_override_child_reporting_year(tmp_path, title):
+    en = title.isascii()
+    cells = [
+        _text("C2", title),
+        _text("I5", "Reporting year" if en else "Отчётный год"),
+        _text("D6", "Item" if en else "Статья"),
+        _text("E6", "Unit" if en else "Ед. изм."),
+        CellSpec("J6", "2032"),
+        _text("D7", "Actual" if en else "Факт"),
+        CellSpec("J7", "1"),
+        _text("D8", "Plan" if en else "План"),
+        CellSpec("J8", "0"),
+        _text("D10", "EBITDA"),
+        _text("E10", "тыс. руб."),
+        CellSpec("J10", "732"),
+    ]
+    rows = published_rows(tmp_path, SheetSpec("Report", cells, merges=["C2:L2", "I5:J5"]))
+    _assert_amount(rows, "EBITDA", "J10", "2032", "732")
+
+
+def _report(variant, *, en=False, swap=False, note=None, flags=True):
+    name, unit = ("C", "B") if swap else ("B", "C")
+    revenue, costs = ("Revenue", "Costs") if en else ("Выручка", "Расходы")
+    measure = "USD" if en else "тыс. руб."
+    cells = [
+        _text("G3", "Fiscal year" if en else "Отчётный год"),
+        _text(name + "4", "Item" if en else "Статья"),
+        _text(unit + "4", "Unit" if en else "Ед. изм."),
+        CellSpec("G4", "2025"),
+    ]
+    if flags:
+        for r, word in enumerate(("Actual", "Forecast") if en else ("Факт", "Прогноз"), 5):
+            cells += [_text(f"{name}{r}", word), CellSpec(f"G{r}", str(6 - r))]
+    if note:
+        cells += [_text(note + "4", "Comment" if en else "Комментарий"), _text(note + "8", "OK")]
+    last = "9" if variant in ("plain", "note", "comment") else "10"
+    cells += [
+        _text(name + "8", revenue),
+        _text(unit + "8", measure),
+        CellSpec("G8", "500"),
+        _text(name + last, costs),
+        _text(unit + last, measure),
+        CellSpec("G" + last, "250", formula="G8/2"),
+    ]
+    if variant == "section":
+        cells.append(_text(name + "9", "Debt" if en else "Долг"))
+    if variant == "unitless":
+        cells += [_text(name + "9", "DSCR"), CellSpec("G9", "1.3")]
+    if variant == "dash":
+        cells += [_text(name + "9", "CAPEX"), _text(unit + "9", measure), _text("G9", "-")]
+    if variant == "note":
+        cells.append(_text(name + "11", "Note: provisional" if en else "Примечание к расчёту"))
+    return SheetSpec("Report", cells), revenue, costs, "G" + last
+
+
+@pytest.mark.parametrize(
+    "variant,flags,note",
+    [("plain", False, None), ("comment", True, "I")]
+    + [(v, True, None) for v in ("gap", "section", "unitless", "dash", "note")],
+)
+def test_variation_does_not_cancel_axis(tmp_path, variant, flags, note):
+    book, revenue, costs, addr = _report(variant, flags=flags, note=note)
+    rows = published_rows(tmp_path, book)
+    _assert_amount(rows, revenue, "G8", "2025", "500")
+    _assert_amount(rows, costs, addr, "2025", "250", "G8/2")
+    if variant == "unitless":
+        [obs] = [o for r, items in rows if r["label"] == "DSCR" for o in items]
+        assert (obs["source"]["cell"], obs["period_id"], obs["value"]) == ("G9", "2025", "1.3")
+        assert not obs["unit"]["currency"]
+
+
+@pytest.mark.parametrize(
+    "en,swap,note", list(product([False, True], [False, True], ["A", "E", "H"]))
+)
+def test_reorder_stubs_with_comment_and_no_flags(tmp_path, en, swap, note):
+    book, revenue, costs, addr = _report("section", en=en, swap=swap, note=note, flags=False)
+    rows = published_rows(tmp_path, book)
+    currency, scale = ("USD", 1) if en else ("RUB", 1000)
+    _assert_amount(rows, revenue, "G8", "2025", "500", None, currency, scale)
+    _assert_amount(rows, costs, addr, "2025", "250", "G8/2", currency, scale)
+
+
+@pytest.mark.parametrize(
+    "conflict",
+    [
+        "Год договора",
+        "Год открытия",
+        "Год выпуска",
+        "Year of issue",
+        "Year",
+        "План на 2026 год",
+        "Итоги за 9 месяцев 2025 года",
+        "March results for 2025",
+        "Q3 results for 2025",
+        "Год открытия за 2025 год",
+        "Contract date for 2025",
+        "value",
+        "formula",
+        "year",
+        "second_header",
+    ],
+)
+def test_unproven_or_conflicting_year(tmp_path, conflict):
+    book, *_ = _report("plain", flags=False, note="I")
+    if conflict in ("formula", "value"):
+        book.cells.append(
+            CellSpec("I9", "20") if conflict == "value" else CellSpec("I9", formula="G8+1")
+        )
+    elif conflict == "second_header":
+        book.cells += [
+            _text("B11", "Item"),
+            _text("C11", "Unit"),
+            CellSpec("G11", "2031"),
+            _text("B12", "Sales"),
+            _text("C12", "USD"),
+            CellSpec("G12", "900"),
+        ]
+    elif conflict == "year":
+        book.cells.append(CellSpec("E4", "2022"))
+    elif "202" in conflict:
+        book.cells.append(_text("A1", conflict))
+        book.merges = ["A1:J1"]
+    else:
+        book.cells[0].value = conflict
+    rows = published_rows(tmp_path, book)
+    assert not [o for _, items in rows for o in items if o["period_id"] == "2025"]

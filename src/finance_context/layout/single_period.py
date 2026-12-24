@@ -1,13 +1,14 @@
 """Recognize a standalone, explicitly marked, single-period report.
 
 A lone calendar-looking number is not a ruler. Do not loosen the general
-two-period requirement: this fallback needs the name/unit header, two
-complementary actual/forecast flags, and an aligned body on the same sheet.
+two-period requirement. A local reporting field or complementary scenario
+flags can establish the calendar role of a single aligned value column.
 """
 
 from __future__ import annotations
 
 import re
+from enum import Enum, auto
 from typing import NamedTuple
 
 from finance_context.layout.cells import _is_number, _text
@@ -34,23 +35,10 @@ _REPORTING = {"reporting year", "fiscal year", "financial year", "отчетны
 _YEAR_WORD = re.compile(r"\b(?:years?|fy|год(?:а|у|ы|ов|ом)?)\b", re.IGNORECASE)
 _DATE_ROLE = re.compile(r"\b(?:dates?|periods?|дат(?:а|ы|у|е|ой)|период(?:а|ы|у|ов|ом)?)\b")
 _CALENDAR_NUMBER = re.compile(r"(?<!\d)(?:19|20)\d{2}(?!\d)")
-# A specified period and a confirmed reporting field are independent evidence.
-# This bounded grammar recognizes report roles (not arbitrary two-word subjects).
-# A named statement may have modifiers and a short "of/on/о" subject.
-_WORD = r"[^\W\d_]+"
-_REPORT_SUBJECT = re.compile(
-    rf"(?:(?:(?:consolidated|financial|annual|management|operating) )*"
-    rf"(?:reports?|statements?|results?|summaries|summary|disclosures?|accounts)"
-    rf"(?: (?:of|on) {_WORD}(?: {_WORD}){{0,3}})?"
-    rf"|(?:(?:финансов[а-я]+|консолидированн[а-я]+|управленческ[а-я]+|операционн[а-я]+"
-    rf"|годов[а-я]+) )*"
-    rf"(?:отчет(?:ы|ность)?|результаты|итоги|свод(?:ка)?)"
-    rf"(?: (?:о|об) {_WORD}(?: {_WORD}){{0,3}})?"
-    rf"|(?:total|annual|итогов[а-я]+|суммарн[а-я]+|годов[а-я]+) {_WORD})"
-)
+# Check the time qualifier independently of the subject of the report.
 _ANNUAL_FRAME = re.compile(
-    rf"(?P<title>{_WORD}(?: {_WORD})*) "
-    r"(?:за (?:19|20)\d{2}(?: (?:отчетный |финансовый )?год)?"
+    r"(?P<title>.+?) "
+    r"(?:(?:за|на) (?:19|20)\d{2}(?: (?:(?:отчетный |финансовый )?год|г\.?))?"
     r"|for (?:(?:the )?(?:(?:fiscal |financial |reporting |calendar )?year|fy) )?(?:19|20)\d{2})"
 )
 _MONTH_ADJECTIVE = re.compile(
@@ -82,21 +70,42 @@ def _content(cells):
 
 
 def _columns(cells, date1904):
-    if len(cells) != 3:
+    # Only metadata may accompany the three required fields. Resolve roles
+    # before comparing positions so notes may be on either side of the year.
+    if len(cells) < 3:
         return None
-    left, right, period = sorted(cells)
-    columns = {_caption_role(_text(cells[c], date1904) or ""): c for c in (left, right)}
-    year = _text(cells[period], date1904) or ""
-    fmt = cells[period].get("number_format")
-    if (
-        set(columns) != {"label", "unit"}
-        or len(year) != 4
-        or not _is_bare_year_text(year)
-        or (fmt or "").casefold() not in {"", "general", "0", "0000", "@"}
-        or any(c.get("hidden") or c.get("merge_end_col") or _formula(c) for c in cells.values())
-    ):
+    columns = {}
+    for col, cell in cells.items():
+        if cell.get("hidden") or cell.get("merge_end_col") or _formula(cell):
+            return None
+        text = _text(cell, date1904) or ""
+        role = _caption_role(text)
+        if role == "note":
+            continue
+        if len(text) == 4 and _is_bare_year_text(text):
+            if (cell.get("number_format") or "").casefold() not in {
+                "",
+                "general",
+                "0",
+                "0000",
+                "@",
+            }:
+                return None
+            role = "year"
+        if role not in {"label", "unit", "year"} or role in columns:
+            return None
+        columns[role] = col
+    if len(columns) != 3:
         return None
-    return columns["label"], columns["unit"], period, year
+    name, unit, period = columns["label"], columns["unit"], columns["year"]
+    if period <= max(name, unit):
+        return None
+    return name, unit, period, _text(cells[period], date1904)
+
+
+class _Evidence(Enum):
+    NEEDS_FLAGS = auto()
+    REPORTING_FIELD = auto()
 
 
 class _Heading(NamedTuple):
@@ -137,7 +146,7 @@ def _selected_window(text):
 def _compatible_group(text, year):
     text = (normalize_header(text) or "").casefold()
     years = _CALENDAR_NUMBER.findall(text)
-    if _selected_window(text):
+    if _selected_window(text) or _DATE_ROLE.search(text):
         return False
     if not years and not _YEAR_WORD.search(text):
         return True  # An undated group still needs a separately typed leaf.
@@ -147,13 +156,12 @@ def _compatible_group(text, year):
     # Example: "cohort year for FY 2025" has two time roles, not one.
     return (
         frame is not None
-        and _REPORT_SUBJECT.fullmatch(frame["title"]) is not None
         and not _YEAR_WORD.search(frame["title"])
-        and not _DATE_ROLE.search(frame["title"])
+        and not re.search(r"\d", frame["title"])
     )
 
 
-def _owns_year(by_row, order, header, name, unit, period, year, date1904):
+def _year_evidence(by_row, order, header, name, unit, period, year, date1904):
     """Check only ancestors of this value column. Overlap alone is not ancestry."""
     owner = None
     needs_reporting_field = False
@@ -174,7 +182,7 @@ def _owns_year(by_row, order, header, name, unit, period, year, date1904):
                 if heading.anchor > min(name, unit) or not _compatible_group(text, year):
                     # The group may itself name another time dimension. Do not
                     # select *either* year when their relationship is unknown.
-                    return False
+                    return None
                 needs_reporting_field = True
             if owner and (
                 owner.row == row
@@ -182,85 +190,100 @@ def _owns_year(by_row, order, header, name, unit, period, year, date1904):
                 or end > owner.end
                 or (start == owner.anchor and end == owner.end and heading.is_year != owner.is_year)
             ):
-                return False
+                return None
             owner = heading
     if owner is None:
-        return True  # Nothing labels the bare year; the flags/body must still prove it.
-    # A group title alone cannot decide the meaning of a field. A local,
-    # explicit leaf below it can; never borrow one from the next panel.
-    return (
-        owner.is_year
-        and (not needs_reporting_field or owner.caption in _REPORTING)
-        and owner.anchor > max(name, unit)
-        and header - owner.row <= 3
-    )
+        return _Evidence.NEEDS_FLAGS
+    if not owner.is_year or owner.anchor <= max(name, unit) or header - owner.row > 3:
+        return None
+    if owner.caption in _REPORTING:
+        return _Evidence.REPORTING_FIELD
+    # A generic "Year" below another dimension might refer to a cohort.
+    return None if needs_reporting_field else _Evidence.NEEDS_FLAGS
 
 
-def single_report_axis(sheet, by_row, date1904, hidden_cols):
-    # Titles may precede this stand-alone table. A second region, or another
-    # value next to a title, makes ownership ambiguous: leave normal detection alone.
+def _aligned_body(by_row, rows, header, columns, evidence, date1904):
+    name, unit, period, _ = columns
     flags = {}
     saw_value = False
-    header = None
-    last_body = None
-    previous = None
-    ordered = sorted(by_row)
-    for row in ordered:
+    previous = header
+    for row in rows:
         cells = _content(by_row[row])
         if not cells:
             continue
-        if header is None:
-            columns = _columns(cells, date1904)
-            if columns:
-                name, unit, period, year = columns
-                if {name, unit, period} & hidden_cols or not _owns_year(
-                    by_row, ordered, row, name, unit, period, year, date1904
-                ):
-                    return None
-                header = previous = row
-            elif not all(
-                _year_caption(cell, date1904) or _label_piece(cell, date1904)
-                for cell in cells.values()
-            ):
-                return None
-            continue
-        # A distant row cannot borrow the report label or its period.
-        if row - previous > 3:
-            return None
+        # Textual section titles and footnotes are not extra measures.
+        # A numeric neighbour or even an uncached formula is a rival source.
+        if any(
+            _formula(c) or _is_number(_text(c, date1904) or "")
+            for col, c in cells.items()
+            if col != period
+        ):
+            return False
+        value = cells.get(period)
+        # A new schema with its own year cannot inherit this one. A year-like
+        # amount on an ordinary business row, on the other hand, is data.
+        if value and _is_bare_year_text(_text(value, date1904)) and _columns(cells, date1904):
+            return False
+        # Allow the space normally occupied by optional flag rows, and count
+        # sections and placeholders as part of the same contiguous report.
+        if row - previous > (4 if previous == header else 3):
+            if not value:
+                continue
+            return False
         previous = row
-        if len(flags) < 2:
-            if set(cells) != {name, period} or any(
-                _formula(c) or c.get("hidden") for c in cells.values()
+        if not value:
+            continue
+        text = _text(value, date1904) or ""
+        if not _formula(value) and text in {"-", "–", "—"}:
+            continue
+        label = _label_piece(cells[name], date1904) if name in cells else None
+        if not label or not (_formula(value) or _is_number(text)):
+            return False
+        word = label.strip().casefold()
+        if not saw_value and unit not in cells and word in _ACTUAL | _FORECAST:
+            role = "actual" if word in _ACTUAL else "forecast"
+            if (
+                role in flags
+                or text not in {"0", "1"}
+                or text in flags.values()
+                or _formula(value)
+                or value.get("hidden")
+                or cells[name].get("hidden")
+            ):
+                return False
+            flags[role] = text
+            continue
+        if unit in cells:
+            unit_text = _text(cells[unit], date1904) or ""
+            if not (is_unit_text(unit_text) or _caption_role(unit_text) == "unit"):
+                return False
+        saw_value = True
+    return saw_value and (evidence is _Evidence.REPORTING_FIELD or len(flags) == 2)
+
+
+def single_report_axis(sheet, by_row, date1904, hidden_cols):
+    ordered = sorted(by_row)
+    for index, header in enumerate(ordered):
+        cells = _content(by_row[header])
+        columns = _columns(cells, date1904)
+        if not columns:
+            if not all(
+                _year_caption(c, date1904) or _label_piece(c, date1904) for c in cells.values()
             ):
                 return None
-            word = (_text(cells[name], date1904) or "").strip().casefold()
-            role = "actual" if word in _ACTUAL else "forecast" if word in _FORECAST else ""
-            bit = _text(cells[period], date1904)
-            if not role or role in flags or bit not in {"0", "1"} or bit in flags.values():
-                return None
-            flags[role] = bit
             continue
-        # No other block after the body; a second group after a blank is not
-        # implicitly owned by the year. A formula counts even without cached value.
-        if last_body is not None and row != last_body + 1:
+        name, unit, period, year = columns
+        if {name, unit, period} & hidden_cols:
             return None
-        if set(cells) not in ({name, unit}, {name, unit, period}):
-            return None
-        unit_text = _text(cells[unit], date1904) or ""
-        if not _label_piece(cells[name], date1904) or not (
-            is_unit_text(unit_text) or _caption_role(unit_text) == "unit"
+        evidence = _year_evidence(by_row, ordered, header, name, unit, period, year, date1904)
+        if evidence is None or not _aligned_body(
+            by_row, ordered[index + 1 :], header, columns, evidence, date1904
         ):
             return None
-        if value := cells.get(period):
-            if not (_formula(value) or _is_number(_text(value, date1904) or "")):
-                return None
-            saw_value = True
-        last_body = row
-    if not saw_value:
-        return None
-    return [header], TimeAxis(
-        id=f"{sheet}!r{header}",
-        grain="year",
-        header_row=header,
-        periods=[AxisPeriod(col=period, text=year, period_key=year)],
-    )
+        return [header], TimeAxis(
+            id=f"{sheet}!r{header}",
+            grain="year",
+            header_row=header,
+            periods=[AxisPeriod(col=period, text=year, period_key=year)],
+        )
+    return None
