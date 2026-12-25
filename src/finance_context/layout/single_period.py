@@ -38,7 +38,8 @@ _CALENDAR_NUMBER = re.compile(r"(?<!\d)(?:19|20)\d{2}(?!\d)")
 # Check the time qualifier independently of the subject of the report.
 _ANNUAL_FRAME = re.compile(
     r"(?P<title>.+?)\s*"
-    r"(?:(?:\bза |\bна |(?<!\d)-\s*|[:–—]\s*)(?:19|20)\d{2}(?: (?:(?:отчетный |финансовый )?год|г\.?))?"
+    r"(?:(?:\bза |\bна |(?<!\d)-\s*|[:–—]\s*)(?:19|20)\d{2}"
+    r"(?: (?:(?:отчетный |финансовый )?год|г\.?))?"
     r"|\bfor (?:(?:the )?(?:(?:fiscal |financial |reporting |calendar )?year|fy) )?(?:19|20)\d{2})"
 )
 _MONTH_ADJECTIVE = re.compile(
