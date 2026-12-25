@@ -218,10 +218,11 @@ def _blocks_indexed(
         bind_row_index(by_row)
     found, axis_notes = _axis_candidates(sheet, by_row, date1904, hidden_cols)
     single_body = None
+    single_ruler = None
     if not found and not (grids or snapshots):
         single = single_report_axis(sheet, by_row, date1904, set(hidden_cols or ()))
         if single is not None:
-            single_body, axis = single
+            single_body, single_ruler, axis = single
             found.append(([axis.header_row], axis))
     if fallbacks:
         found = [(band, a) for band, a in found if not fallbacks.rejects(sheet, a, by_row)]
@@ -273,6 +274,9 @@ def _blocks_indexed(
         raw_bodies, groups, group_cols, by_row, local_rows, limits, captions, date1904
     )
     side_taken: set[tuple[int, int]] = set()
+    if single_ruler is not None:
+        # The following header must not reappear as an unperiodized amount.
+        side_taken.add(single_ruler)
     sparse_params: list[Block] = []
     for index, group in enumerate(groups):
         group_axes = [axis for _, axis in group]

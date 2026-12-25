@@ -11,6 +11,8 @@ import re
 from enum import Enum, auto
 from typing import NamedTuple
 
+from finance_context.excel.a1 import format_addr
+from finance_context.formulas.engine import FormulaEngine
 from finance_context.layout.cells import _is_number, _text
 from finance_context.layout.format_words import (
     HALF_WORDS,
@@ -35,6 +37,19 @@ _REPORTING = {"reporting year", "fiscal year", "financial year", "отчетны
 _YEAR_WORD = re.compile(r"\b(?:years?|fy|год(?:а|у|ы|ов|ом)?)\b", re.IGNORECASE)
 _DATE_ROLE = re.compile(r"\b(?:dates?|periods?|дат(?:а|ы|у|е|ой)|период(?:а|ы|у|ов|ом)?)\b")
 _CALENDAR_NUMBER = re.compile(r"(?<!\d)(?:19|20)\d{2}(?!\d)")
+_DATE_PAIR = re.compile(r"\b\d{1,2}([./‐‑–-])\d{1,2}(?:\1\d{2,4})?\b")
+_DATE_PREPOSITION = re.compile(
+    r"\b(?:с|со|по|на|к|до|от|за|from|to|at|through|thru|until|by|as of|on|ending|ended)\s*$"
+)
+# NFKC turns the numero sign into No. Identifiers can look like month/day.
+_IDENTIFIER = re.compile(
+    r"(?:[#№]|\b(?:no\.?|id|number|номер|код|объект(?:ы|а|ов|ам)?|"
+    r"units?|sites?|plants?|buildings?|projects?))\s*$"
+)
+_NOTE_START = re.compile(
+    r"^(?:[*†‡]|(?:прим|примечани[ея]|комментари[ий]|справочно|источник|"
+    r"(?:foot)?notes?|comments?|sources?)\b)"
+)
 # Check the time qualifier independently of the subject of the report.
 _ANNUAL_FRAME = re.compile(
     r"(?P<title>.+?)\s*"
@@ -144,14 +159,23 @@ def _selected_window(text):
     return False
 
 
+def _dated_window(text):
+    for pair in _DATE_PAIR.finditer(text):
+        before = text[: pair.start()]
+        if _IDENTIFIER.search(before):
+            continue
+        # A hyphen also denotes a range of numbers. A time preposition
+        # or a third date component resolves the ambiguity.
+        sep = pair[1]
+        if sep in "./" or pair[0].count(sep) > 1 or _DATE_PREPOSITION.search(before):
+            return True
+    return False
+
+
 def _compatible_group(text, year):
     text = (normalize_header(text) or "").casefold()
     years = _CALENDAR_NUMBER.findall(text)
-    if (
-        _selected_window(text)
-        or _DATE_ROLE.search(text)
-        or re.search(r"\b\d{1,2}(?:[./]\d{1,2}\b|-\d{1,2}-\d{4}\b)", text)
-    ):
+    if _selected_window(text) or _DATE_ROLE.search(text) or _dated_window(text):
         return False
     if not years and not _YEAR_WORD.search(text):
         return True  # An undated group still needs a separately typed leaf.
@@ -203,12 +227,44 @@ def _year_evidence(by_row, order, header, name, unit, period, year, date1904):
     return None if needs_reporting_field else _Evidence.NEEDS_FLAGS
 
 
+def _new_heading(text, year):
+    text = (normalize_header(text) or "").casefold()
+    # A date inside a note describes the note, even in the value column.
+    if _NOTE_START.match(text):
+        return False
+    return (
+        _CALENDAR_NUMBER.search(text) or _selected_window(text) or _dated_window(text)
+    ) and not _compatible_group(text, year)
+
+
+def _repeated_ruler(value, text, label, unit, header, date1904):
+    if not (_is_bare_year_text(text) or (not text and _formula(value))):
+        return False
+    # An actual unit marks a measure even when the amount resembles a year.
+    if unit:
+        return _caption_role(_text(unit, date1904) or "") == "unit"
+    if _caption_role(label) == "label":
+        return True
+    # Custom stubs need no vocabulary when the formula derives the new
+    # heading from the year itself. An unrelated body formula is not evidence.
+    if not value.get("formula_raw"):
+        return False
+    sheet = value["sheet"]
+    target = f"{sheet}!{format_addr(value['col'], header)}".casefold()
+    addr = format_addr(value["col"], value["row"])
+    parsed = FormulaEngine().parse(value["formula_raw"], sheet=sheet, addr=addr)
+    return bool(parsed.edges) and all(
+        not e.unresolved and (e.target or "").casefold() == target for e in parsed.edges
+    )
+
+
 def _body_rows(by_row, rows, header, columns, evidence, date1904):
     """Collect local rows, leaving textual value slots out of the calendar."""
     name, unit, period, year = columns
     flags = {}
     saw_value = False
     local = set()
+    ruler = None
     previous = header
     for row in rows:
         cells = _content(by_row[row])
@@ -233,25 +289,21 @@ def _body_rows(by_row, rows, header, columns, evidence, date1904):
         if not value or (not _formula(value) and not _is_number(text)):
             # The anchor of a merged heading may be outside the stub.
             # Check its coverage before treating it as a section or note.
-            captions = [
-                _text(c, date1904) or ""
-                for col, c in cells.items()
-                if col == name or col <= period <= (c.get("merge_end_col") or col)
-            ]
             if any(
-                (_CALENDAR_NUMBER.search(t) or _selected_window(t.casefold()))
-                and not _compatible_group(t, year)
-                for t in captions
+                _new_heading(_text(c, date1904), year)
+                for col, c in cells.items()
+                if any(col <= field <= (c.get("merge_end_col") or col) for field in (name, period))
             ):
                 break
             if not value or text in {"-", "–", "—"}:
                 local.add(row)
             previous = row
             continue
-        # A repeated ruler is structural even if a formula supplied the
-        # displayed year. Ordinary four-digit amounts retain their labels.
-        if _is_bare_year_text(text) and _caption_role(label_text) == "label":
-            return None
+        if _repeated_ruler(value, text, label_text, cells.get(unit), header, date1904):
+            if _columns(cells, date1904):
+                return None  # Two independently eligible reports are not standalone.
+            ruler = (row, period)
+            break
         local.add(row)
         label = _label_piece(cells[name], date1904) if name in cells else None
         if not label:
@@ -277,7 +329,7 @@ def _body_rows(by_row, rows, header, columns, evidence, date1904):
                 return None
         saw_value = True
     if saw_value and (evidence is _Evidence.REPORTING_FIELD or len(flags) == 2):
-        return local
+        return local, ruler
     return None
 
 
@@ -301,7 +353,8 @@ def single_report_axis(sheet, by_row, date1904, hidden_cols):
         body = _body_rows(by_row, ordered[index + 1 :], header, columns, evidence, date1904)
         if body is None:
             return None
-        return body, TimeAxis(
+        rows, ruler = body
+        return rows, ruler, TimeAxis(
             id=f"{sheet}!r{header}",
             grain="year",
             header_row=header,

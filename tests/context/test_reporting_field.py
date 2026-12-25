@@ -34,6 +34,10 @@ def _assert_amount(rows, label, addr, year, value, formula=None, currency="RUB",
         "Финансовая отчётность (IFRS 16) за 2032 год",
         "Оборотный капитал — 2032 год",
         "Unit 5: 2032",
+        "Ремонт помещений № 5/7 за 2032 год",
+        "План по объектам 03/09 за 2032 год",
+        "Building No. 03/09 expenses for 2032",
+        "Operating costs of units 03/09 for 2032",
     ],
 )
 def test_subject_does_not_override_child_reporting_year(tmp_path, title):
@@ -134,6 +138,10 @@ def test_reorder_stubs_with_comment_and_no_flags(tmp_path, en, swap, note):
         "Contract date for 2025",
         "Остатки на 31-12-2025",
         "Sales 01/06 for 2025",
+        "Sales through 09-30 for 2025",
+        "Продажи с 01-01 по 30-09 за 2025 год",
+        "Остатки на 30-09 за 2025 год",
+        "План по объектам 01/06 на 30-09 за 2025 год",
         "value",
         "formula",
         "year",
@@ -184,10 +192,9 @@ def test_following_block_cannot_inherit_year(tmp_path, en, boundary):
         if o["source"]["cell"] == "G11"
         or (o["source"]["cell"] == f"G{start}" and o["period_id"] == "2025")
     ]
-    if boundary != "partial":
-        _assert_amount(
-            rows, revenue, "G8", "2025", "500", None, *(("USD", 1) if en else ("RUB", 1000))
-        )
+    _assert_amount(
+        rows, revenue, "G8", "2025", "500", None, *(("USD", 1) if en else ("RUB", 1000))
+    )
 
 
 @pytest.mark.parametrize("en", [False, True])
@@ -212,17 +219,28 @@ def test_aligned_amounts_with_whitespace_and_value_column_footer(tmp_path, en, o
 
 
 @pytest.mark.parametrize("en,swap", list(product([False, True], repeat=2)))
-@pytest.mark.parametrize("boundary", ["linked", "constant_formula", "merged"])
+@pytest.mark.parametrize(
+    "boundary", ["linked", "constant_formula", "merged", "stub", "custom", "uncached", "unit"]
+)
 def test_calendar_boundary_uses_effective_value_and_span(tmp_path, en, swap, boundary):
     book, revenue, *_ = _report("plain", flags=False, en=en, swap=swap)
     name, unit = ("C", "B") if swap else ("B", "C")
-    if boundary == "merged":
+    if boundary in ("merged", "stub"):
         book.cells.append(_text("A10", "Limits for 2031" if en else "Лимиты на 2031 год"))
-        book.merges = ["A10:H10"]
+        book.merges = ["A10:H10" if boundary == "merged" else "A10:D10"]
     else:
+        label = "Item" if en else "Статья"
+        if boundary in ("custom", "uncached"):
+            label = "Expense category" if en else "Вид расходов"
+        if boundary == "unit":
+            book.cells.append(_text(unit + "10", "Unit" if en else "Ед. изм."))
         book.cells += [
-            _text(name + "10", "Item" if en else "Статья"),
-            CellSpec("G10", "2031", formula="G4+6" if boundary == "linked" else "2031"),
+            _text(name + "10", label),
+            CellSpec(
+                "G10",
+                None if boundary == "uncached" else "2031",
+                formula="2031" if boundary == "constant_formula" else "$G$4+6",
+            ),
         ]
     for r in (11, 12):
         book.cells.extend(
@@ -239,10 +257,44 @@ def test_calendar_boundary_uses_effective_value_and_span(tmp_path, en, swap, bou
         for _, obs in rows
         for o in obs
     )
-    if boundary == "merged":
-        _assert_amount(
-            rows, revenue, "G8", "2025", "500", None, *(("USD", 1) if en else ("RUB", 1000))
-        )
+    _assert_amount(
+        rows, revenue, "G8", "2025", "500", None, *(("USD", 1) if en else ("RUB", 1000))
+    )
+
+
+@pytest.mark.parametrize(
+    "note",
+    [
+        "Примечание: в ценах 2024 года",
+        "Справочно: переоценка в июне",
+        "* в редакции от 30.09.2025",
+        "Note: includes accruals from 2023",
+        "Source: June 2025 forecast",
+    ],
+)
+def test_date_in_note_does_not_restart_calendar(tmp_path, note):
+    book, _, costs, addr = _report("gap", flags=False)
+    book.cells.append(_text("G9", note))
+    rows = published_rows(tmp_path, book)
+    assert all(o["source"]["cell"] != "G9" for _, obs in rows for o in obs)
+    _assert_amount(rows, costs, addr, "2025", "250", "G8/2")
+
+
+@pytest.mark.parametrize("en", [False, True])
+@pytest.mark.parametrize("unit", [False, True])
+def test_amount_that_looks_like_year_is_still_a_fact(tmp_path, en, unit):
+    book, _, costs, _ = _report("gap", en=en, flags=False)
+    book.cells.extend(
+        [_text("B9", "Repairs" if en else "Ремонт"), CellSpec("G9", "2026", formula="G8+1526")]
+    )
+    if unit:
+        book.cells.append(_text("C9", "USD" if en else "тыс. руб."))
+    rows = published_rows(tmp_path, book)
+    [amount] = [o for _, obs in rows for o in obs if o["source"]["cell"] == "G9"]
+    assert (amount["period_id"], amount["value"]) == ("2025", "2026")
+    _assert_amount(
+        rows, costs, "G10", "2025", "250", "G8/2", *(("USD", 1) if en else ("RUB", 1000))
+    )
 
 
 @pytest.mark.parametrize("en,swap", list(product([False, True], repeat=2)))
