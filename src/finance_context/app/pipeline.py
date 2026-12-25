@@ -10,6 +10,7 @@ from contextlib import contextmanager
 from pathlib import Path
 
 from finance_context.adapters.soffice import SofficeConverter
+from finance_context.app.artifacts import clear_downstream_artifacts
 from finance_context.app.job_clock import process_mono_start
 from finance_context.app.publisher import build_commit, publisher_stamp, stamped_stages
 from finance_context.app.shared_cache import (
@@ -302,8 +303,11 @@ class Pipeline:
         else:
             _stage_reused("parse", root=book, saved=_PARSE_SAVED)
         set_stage("compile")
-        recompile = not ir_is_current(book)
-        if recompile:
+        if not ir_is_current(book):
+            # Drop dependent files before the new IR stamp can survive an interrupted run.
+            clear_downstream_artifacts(
+                dest_dir, stale_from="layout", shared=shared_dir, drop_meta=False
+            )
             profile: dict[str, int] = {}
             with _stage(
                 "compile",
@@ -327,7 +331,7 @@ class Pipeline:
             cell_count = _parquet_rows(book / "ir" / "cells.parquet")
             edge_count = _parquet_rows(book / "ir" / "edges.parquet")
         set_stage("layout")
-        if recompile or not (book / "layout" / "layout.json").is_file():
+        if not (book / "layout" / "layout.json").is_file():
             layout_profile = {"cells": cell_count, "edges": edge_count}
             with _stage(
                 "layout",
@@ -363,8 +367,7 @@ class Pipeline:
         # graph.json can outlive graph/edges.parquet (a publisher change drops the parquet).
         # Trace walks that file, so a missing parquet has to be rebuilt.
         if (
-            recompile
-            or not (dest_dir / "graph" / "graph.json").is_file()
+            not (dest_dir / "graph" / "graph.json").is_file()
             or not (dest_dir / "graph" / "edges.parquet").is_file()
         ):
             graph_profile = {
