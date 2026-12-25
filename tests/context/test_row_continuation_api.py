@@ -106,3 +106,56 @@ def test_different_row_reference_cannot_supply_a_name(tmp_path):
         if item["label"] in labels
         for o in observations
     ) == ["E5", "E6", "F5", "F6"]
+
+
+@pytest.mark.parametrize("en,swap", list(product([False, True], repeat=2)))
+@pytest.mark.parametrize("variant", ["stacked", "custom", "outdent", "scale", "currency", "banner"])
+def test_local_stub_and_calendar_depth(tmp_path, en, swap, variant):
+    book, labels = _bands(en, swap, "shared")
+    if variant == "stacked":
+        for c in book.cells:
+            if c.addr in ("L3", "M3"):
+                c.addr = c.addr[0] + "4"
+    elif variant in ("custom", "outdent"):
+        book.cells.append(_text("H2", "Provisions" if en else "Резервирование"))
+        book.merges.append("H2:M2")
+        if variant == "custom":
+            if swap:
+                book.cells.extend([_text("K3", "Comment"), _text("K5", "Provisional")])
+            next(c for c in book.cells if c.addr == "I3").value = (
+                "Reserve category" if en else "Виды резервов"
+            )
+        col = "I" if variant == "custom" else "H"
+        for r in (5, 6):
+            book.cells.append(_text(f"{col}{r}", f"Reserve {r}"))
+    else:
+        foreign = ("RUB" if en else "USD") if variant == "currency" else "млн руб."
+        if variant == "banner":
+            book.cells.append(_text("L2", foreign))
+            book.merges.append("L2:M2")
+        else:
+            for r in (5, 6):
+                book.cells.append(_text(f"K{r}", foreign))
+    rows = published_rows(tmp_path, book)
+    facts = [(o["source"]["cell"], item, o) for item, obs in rows for o in obs]
+    for r, label in enumerate(labels, 5):
+        for col, year in zip("EFLM", range(2025, 2029), strict=True):
+            matches = [(item, o) for addr, item, o in facts if addr == f"{col}{r}"]
+            if col in "LM" and variant in ("currency", "scale", "banner"):
+                # A conversion with no local row owner must not inherit a measure.
+                assert not matches
+                continue
+            [(item, o)] = matches
+            shared = col in "EF" or variant == "stacked"
+            assert item["label"] == (label if shared else f"Reserve {r}")
+            assert o["period_id"] == str(year)
+            if col in "LM":
+                assert o["formula"]["text"] == (
+                    f"L{r}+1" if col == "M" else (f"$F{r}+$F{r}" if swap else f"F{r}*2")
+                )
+            if shared:
+                assert (o["unit"]["currency"], o["scale_factor"]) == (
+                    ("USD", 1) if en else ("RUB", 1000)
+                )
+            else:
+                assert not o["unit"].get("currency")

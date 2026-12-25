@@ -36,7 +36,7 @@ def _direct_columns(node, sheet, row):
 def body_name(header, cells, date1904):
     """Use the whole local name span, including indented labels."""
     for cell in cells:
-        if cell.get("hidden") or not header.label <= int(cell["col"]) <= header.label_end:
+        if cell.get("hidden") or not header.start <= int(cell["col"]) <= header.label_end:
             continue
         label = _label_piece(cell, date1904)
         if label and not is_unit_text(label):
@@ -53,7 +53,11 @@ def formula_continuation(left, right, band, rows, date1904):
     # table; an auxiliary text/currency attribute does not define its units.
     if right.unit_cols:
         return False
-    if not left.declared or left.row != right.row or not (right.declared or right.enclosed):
+    if not left.declared or not (right.declared or right.enclosed):
+        return False
+    # A stub inherited from the preceding header level still belongs to
+    # that band. A separate header below a completed band does not.
+    if max(left.caption_row, right.caption_row) > min(left.row, right.row):
         return False
     # A parent report above both local headings is supporting evidence;
     # arbitrary cross-table dependencies in unrelated tables are not enough.
@@ -63,7 +67,7 @@ def formula_continuation(left, right, band, rows, date1904):
         and int(c["col"]) <= left.label
         and (c.get("merge_end_col") or 0) >= right.values[-1]
         for r in rows
-        if r < right.row
+        if r < min(left.caption_row, right.caption_row)
         for c in band[r]
     ):
         return False
@@ -72,13 +76,20 @@ def formula_continuation(left, right, band, rows, date1904):
             break
         for c in band[r]:
             start, end = int(c["col"]), c.get("merge_end_col") or 0
-            if right.start <= start <= right.label and end >= right.values[-1]:
+            if right.start <= start <= right.values[-1] and end >= right.values[0]:
                 title = c.get("cached_value")
                 if isinstance(title, str) and parse_measure(label=title).unit:
                     return False
+    # Multiple separately captioned auxiliary fields (e.g. supplier and
+    # contract currency) are not by themselves a declared row-name field.
+    attributes = {
+        int(c["col"])
+        for c in band[right.caption_row]
+        if right.label < int(c["col"]) < right.values[0] and _label_piece(c, date1904)
+    }
     seen_names = set()
     for r in rows:
-        if r <= right.row:
+        if r <= max(left.row, right.row):
             continue
         by_col = {int(c["col"]): c for c in band[r] if not c.get("hidden")}
         amounts = [
@@ -96,7 +107,17 @@ def formula_continuation(left, right, band, rows, date1904):
         # A repeated name caption can be an empty stub on the next page.
         # Once it names a measured row, even a direct same-row reference
         # expresses a dependency between two independently named measures.
-        if right.declared and body_name(right, band[r], date1904):
+        local_name = body_name(right, band[r], date1904)
+        if local_name and (right.declared or not attributes):
+            return False
+        # An uncaptioned local unit in the receiving stub is still a
+        # measurement declaration. Never guess the owner of a conversion.
+        if any(
+            right.start <= col < right.values[0]
+            and col not in attributes
+            and is_unit_text(_text(c, date1904))
+            for col, c in by_col.items()
+        ):
             return False
         name = body_name(left, band[r], date1904)
         if not name:
@@ -123,6 +144,15 @@ def formula_continuation(left, right, band, rows, date1904):
             unit_text=left_units[0] if len(left_units) == 1 else None,
             number_formats=[str(by_col[c].get("number_format") or "") for c in rooted],
         )
+        if local_name and not any(
+            source_unit.currency
+            and col in by_col
+            and (_text(by_col[col], date1904) or "").strip().upper() == source_unit.currency
+            for col in attributes
+        ):
+            # A second caption (for instance a comment) is insufficient
+            # evidence to demote an enclosed name to an attribute.
+            return False
         for c in amounts:
             local = parse_measure(number_formats=[str(c.get("number_format") or "")])
             if any(

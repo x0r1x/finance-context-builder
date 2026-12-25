@@ -34,6 +34,7 @@ class _Heading(NamedTuple):
     declared: bool
     enclosed: bool
     unit_cols: tuple[int, ...]
+    caption_row: int
 
 
 @lru_cache(maxsize=2048)
@@ -152,7 +153,16 @@ def _headings(by_row, date1904, name_headers):
                 stubs = [c for c in domain if int(c["col"]) < edge]
                 stub = next((c for c in stubs if _named(c, name_headers)), None)
                 if stub is None:
-                    stub = next((c for c in stubs if _caption_candidate(c, date1904)), None)
+                    # Prefer the local field over an inherited section title
+                    # that also spans this ruler.
+                    stub = next(
+                        (
+                            c for c in stubs
+                            if (c.get("merge_end_col") or 0) < edge
+                            and _caption_candidate(c, date1904)
+                        ),
+                        None,
+                    )
                 if stub is not None:
                     col = int(stub["col"])
                     # Overlapping decorative titles do not extend a more
@@ -196,6 +206,7 @@ def _headings(by_row, date1904, name_headers):
                         for c in group
                         if int(c["col"]) < values[0] and _role(_text(c, date1904) or "") == "unit"
                     ),
+                    int(label["row"]),
                 )
             )
         for start in done:
@@ -296,6 +307,7 @@ def _implicit_stubs(head, by_row, rows, end, date1904):
                     declared,
                     enclosed,
                     head.unit_cols if start == head.start else (),
+                    head.caption_row,
                 )
             )
             start = label = label_end = next(iter(owners[col]))
@@ -312,6 +324,7 @@ def _implicit_stubs(head, by_row, rows, end, date1904):
             declared,
             enclosed,
             head.unit_cols if start == head.start else (),
+            head.caption_row,
         )
     )
     return result
@@ -386,7 +399,7 @@ def report_regions(by_row, date1904, name_headers=None):
         by_row, date1904, _DEFAULT_NAME_HEADERS if name_headers is None else name_headers
     )
     if not heads:
-        return [(by_row, {}, set())]
+        return [(by_row, {}, {})]
     rows = sorted(r for r, cells in by_row.items() if any(_populated(c) for c in cells))
     discovered = []
     header_rows = sorted({h.row for h in heads})
@@ -396,7 +409,7 @@ def report_regions(by_row, date1904, name_headers=None):
         discovered.extend(_implicit_stubs(h, by_row, rows, end, date1904))
     heads = sorted(discovered)
     if len(heads) < 2:
-        return [(by_row, {}, set())]
+        return [(by_row, {}, {})]
     # Distinguish truly stacked tables from offset horizontal headers. Only
     # split at a vacant row AFTER an aligned body, not between heading levels.
     row_cuts = []
@@ -428,7 +441,7 @@ def report_regions(by_row, date1904, name_headers=None):
     ):
         starts = sorted({h.start for h in headers})
         if len(starts) < 2:
-            regions.append((band, {}, set()))
+            regions.append((band, {}, {}))
             continue
         # Prove each boundary independently: one unresolved far-away
         # panel is not a reason to undo a demonstrated boundary elsewhere.
@@ -451,16 +464,17 @@ def report_regions(by_row, date1904, name_headers=None):
             )
         }
         cuts = []
-        shared = set()
+        shared = {}
         for left, right in pairwise(starts):
             if left not in owners or right not in owners:
                 continue
             if any(h.start < right <= h.values[-1] for h in headers):
                 continue
             continuations = {
-                (b.row, b.values[0])
+                (b.row, b.values[0]): (a.row, a.values[0])
                 for b in groups[right]
-                if any(formula_continuation(a, b, band, band_rows, date1904) for a in groups[left])
+                for a in groups[left]
+                if formula_continuation(a, b, band, band_rows, date1904)
             }
             shared.update(continuations)
             if not continuations:

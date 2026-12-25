@@ -312,6 +312,7 @@ def _derived_axis(axis: TimeAxis, other: TimeAxis, by_row: dict[int, list[dict]]
 
 def _table_groups(
     candidates: list[tuple[list[int], TimeAxis]],
+    shared_rulers: dict[tuple[int, int], tuple[int, int]] | None = None,
 ) -> list[list[tuple[list[int], TimeAxis]]]:
     groups: list[list[tuple[list[int], TimeAxis]]] = []
     index: dict[tuple[int, tuple[int, ...]], int] = {}
@@ -323,6 +324,23 @@ def _table_groups(
             groups.append([(band_rows, axis)])
         else:
             groups[slot].append((band_rows, axis))
+    if shared_rulers:
+        # Keep both physical axes. Only proven continuations share a body
+        # across header levels, including the union of their header rows.
+        owners = {
+            (axis.header_row, min(_axis_cols(axis))): group
+            for group in groups for _, axis in group if _axis_cols(axis)
+        }
+        for target, source in sorted(shared_rulers.items(), key=lambda pair: pair[0][1]):
+            left, right = owners.get(source), owners.get(target)
+            if not left or not right or left is right:
+                continue
+            band = sorted({r for rows, _ in left + right for r in rows})
+            left[:] = [(band, axis) for _, axis in left + right]
+            for _, axis in right:
+                owners[axis.header_row, min(_axis_cols(axis))] = left
+            right.clear()
+        groups = [group for group in groups if group]
     groups.sort(key=lambda group: (min(group[0][0]), min(_axis_cols(group[0][1]) or {0})))
     return groups
 

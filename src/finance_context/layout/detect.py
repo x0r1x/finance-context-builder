@@ -228,7 +228,7 @@ def _blocks_indexed(
     name_headers: tuple[str, ...] | None = None,
     fallbacks: DateFallbacks | None = None,
     ancestors: dict[int, list[dict]] | None = None,
-    shared_rulers: set[tuple[int, int]] | None = None,
+    shared_rulers: dict[tuple[int, int], tuple[int, int]] | None = None,
 ) -> tuple[list[Block], list[TimeAxis], list[str]]:
     grids, grid_cells = sensitivity_blocks(sheet, by_row, date1904)
     if grid_cells:
@@ -271,7 +271,8 @@ def _blocks_indexed(
         and not any((period.row, period.col) in panel_cells for period in item[1].periods)
     ]
     candidates = [item for item in found if not item[1].transposed]
-    groups = _split_side_tables(_table_groups(candidates), by_row, row_ids, date1904, shared_rulers)
+    groups = _table_groups(candidates, shared_rulers)
+    groups = _split_side_tables(groups, by_row, row_ids, date1904, shared_rulers)
     blocks: list[Block] = []
     params_blocks: list[Block] = []
     scalar_blocks: list[Block] = []
@@ -323,6 +324,19 @@ def _blocks_indexed(
         period_cols = group_cols[index]
         local = local_rows[index]
         table_headers, column_roles = captions[index]
+        if ancestors and "label" in column_roles.values():
+            # A separate panel may have an empty name column and an
+            # uncaptioned unit. Do not promote that unit to a business name.
+            units = set()
+            other = set()
+            for r in body_rows:
+                for cell in local.get(r, ()):
+                    col = int(cell["col"])
+                    if col in column_roles or col >= min(period_cols) or cell.get("hidden"):
+                        continue
+                    if text := _label_piece(cell, date1904):
+                        (units if is_unit_text(text) else other).add(col)
+            column_roles.update(dict.fromkeys(units - other, "unit"))
         header_rows.update(table_headers)
         if limits[index][0]:
             body_rows, dropped = _keep_side_series(
