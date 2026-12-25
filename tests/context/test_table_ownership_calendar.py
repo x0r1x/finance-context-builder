@@ -1,0 +1,184 @@
+"""A forecast needs both a compatible calendar and a compatible measure."""
+
+import pytest
+from tests.context.test_side_table_coverage import _publish
+from tests.layout.test_detect_rows import _c
+
+from finance_context.context.observations import build_observations
+from finance_context.excel.a1 import parse_addr
+from finance_context.graph.ownership import GraphCells
+
+
+def _report(
+    *,
+    stub="Статья",
+    title=None,
+    field=None,
+    unit=None,
+    party=False,
+    dates=("2031", "2032"),
+    level=4,
+    extra=False,
+    early=False,
+):
+    cells = []
+
+    def put(address, text, **kw):
+        cells.append(_c("Model", address, text) | kw)
+
+    put("A1", "Бюджет закупок", merge_end_col=14)
+    if title:
+        put("A2", "Операционные расходы", merge_end_col=5)
+        put("G2", title, merge_end_col=14)
+    put("A4", "Статья")
+    put("B4", "Ед. изм.")
+    put("D4", "2028")
+    put("E4", "2029")
+    put("H4", stub)
+    put(f"M{level}", dates[0])
+    put(f"N{level}", dates[1])
+    if field:
+        put("K4", field)
+    if extra:
+        put("I4", "Вид расхода")
+    if early:
+        put("A5", "Поставка сырья")
+        put("B5", "тыс. руб.")
+        put("D5", "350")
+        put("E5", "620")
+    for row, name, supplier in ((10, "Аренда", "АО Лёд"), (11, "Доставка", "ООО Берег")):
+        put(f"A{row}", name)
+        put(f"B{row}", "тыс. руб.")
+        put(f"D{row}", "900")
+        put(f"E{row}", "1200")
+        if party:
+            put(f"H{row}", supplier)
+        if extra:
+            put(f"I{row}", "Страхование" if row == 10 else "Ремонт")
+        if unit:
+            put(f"K{row}", unit)
+        put(f"M{row}", "12", formula_raw=f"=E{row}/100")
+        put(f"N{row}", "13", formula_raw=f"=M{row}+1")
+
+    layout, ctx = _publish(cells)
+    graph = GraphCells(layout)
+    labels = {r.row_key: r.label for b in ctx.blocks for r in b.rows}
+    facts = {}
+    for key, label in labels.items():
+        for o in build_observations(ctx, [], row_keys=[key]).observations:
+            addr = o.source.cell
+            if o.value is None:
+                continue
+            assert addr not in facts
+            col, row = parse_addr(addr)
+            assert graph.at("Model", row, col) == (key, o.period_id)
+            facts[addr] = (key, label, o.period_id, o.unit.currency, o.scale_factor, o.value)
+    return facts
+
+
+def _check_shared(facts):
+    for row, label in ((10, "Аренда"), (11, "Доставка")):
+        key = facts[f"D{row}"][0]
+        for col, period, value in (
+            ("D", "2028", "900"),
+            ("E", "2029", "1200"),
+            ("M", "2031", "12"),
+            ("N", "2032", "13"),
+        ):
+            assert facts[f"{col}{row}"] == (key, label, period, "RUB", 1000, value)
+
+
+@pytest.mark.parametrize(
+    "unit,currency",
+    [
+        ("RUB млн", "RUB"),
+        ("руб., млн", "RUB"),
+        ("миллионы рублей", "RUB"),
+        ("млн российских рублей", "RUB"),
+        ("USD mln", "USD"),
+        ("US$ million", "USD"),
+        ("EUR millions", "EUR"),
+    ],
+)
+def test_explicit_foreign_measure_cannot_borrow_a_name_or_become_one(unit, currency):
+    from finance_context.context.measure import parse_measure
+    from finance_context.layout.units import is_unit_text
+
+    facts = _report(field="Scale" if currency != "RUB" else "Масштаб", unit=unit)
+    assert set(facts) == {"D10", "E10", "D11", "E11"}
+    assert is_unit_text(unit)
+    measure = parse_measure(unit_text=unit)
+    assert (measure.currency, measure.scale) == (currency, "m")
+
+
+@pytest.mark.parametrize(
+    "stub,field,title",
+    [
+        ("Контрагент:", "Валюта дог.", "Прогноз расходов"),
+        ("Наименование контрагента", "Валюта соглашения", "Прогноз, тыс. руб."),
+        ("Предприятие-поставщик", "Деноминация договора", "План затрат"),
+        ("Поставщик услуг", "Валюта расчётов по договору", "Базовый сценарий"),
+        ("Supplier name", "Currency of agreement", "Alternative scenario"),
+        ("Contractor", "Contract currency", "Forecast"),
+        ("Name of vendor", "Contract currency", "Downside case"),
+    ],
+)
+def test_scenario_attributes_do_not_replace_the_measure(stub, field, title):
+    _check_shared(_report(stub=stub, title=title, field=field, unit="USD", party=True))
+
+
+@pytest.mark.parametrize(
+    "dates,title,extra",
+    [
+        (("2028", "2029"), "К оплате в валюте договора", False),
+        (("2027", "2028"), "Прогноз расходов", False),
+        (("2029", "2030"), "Alternative scenario", False),
+        (("2025", "2026"), "К оплате в валюте договора", False),
+        (("2031", "2032"), "Amount payable in contract currency", False),
+        (("2031", "2032"), "Прогноз сумм в валюте контракта", False),
+        (("2031", "2032"), "Alternative scenario", True),
+    ],
+)
+def test_dependency_is_not_ownership_across_separate_tables(dates, title, extra):
+    facts = _report(
+        stub="Поставщик",
+        field="Валюта договора",
+        unit="USD",
+        party=True,
+        dates=dates,
+        title=title,
+        extra=extra,
+    )
+    for row, label, supplier in ((10, "Аренда", "АО Лёд"), (11, "Доставка", "ООО Берег")):
+        left, right = facts[f"D{row}"][0], facts[f"M{row}"][0]
+        assert left != right
+        assert facts[f"D{row}"] == (left, label, "2028", "RUB", 1000, "900")
+        assert facts[f"E{row}"] == (left, label, "2029", "RUB", 1000, "1200")
+        assert facts[f"M{row}"] == (right, supplier, dates[0], "USD", 1, "12")
+        assert facts[f"N{row}"] == (right, supplier, dates[1], "USD", 1, "13")
+
+
+@pytest.mark.parametrize("stub", ["Резерв по поставщикам", "Supplier fees"])
+def test_measure_named_after_party_is_still_a_measure(stub):
+    facts = _report(
+        stub=stub,
+        title="Forecast",
+        field="Contract currency",
+        unit="USD",
+        party=True,
+    )
+    assert facts["E10"][0] != facts["M10"][0]
+    assert facts["M10"][2:] == ("2031", "USD", 1, "12")
+
+
+@pytest.mark.parametrize("level", [6, 8])
+@pytest.mark.parametrize("stub", ["Статья", "Item"])
+def test_only_dates_move_down_across_empty_header_rows(stub, level):
+    _check_shared(_report(stub=stub, level=level))
+
+
+def test_a_started_body_is_not_empty_header_space():
+    facts = _report(level=7, early=True)
+    assert facts["E5"][1:] == ("Поставка сырья", "2029", "RUB", 1000, "620")
+    assert facts["E10"][1:] == ("Аренда", "2029", "RUB", 1000, "1200")
+    assert "M10" not in facts or facts["M10"][0] != facts["E10"][0]

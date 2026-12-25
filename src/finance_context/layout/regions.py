@@ -116,18 +116,32 @@ def _captions(cells, name_headers, date1904, enclosed):
 def _headings(by_row, date1904, name_headers):
     result = []
     pending = {}
+    open_panel = False
     previous = None
     enclosures = {}
     for row in sorted(by_row):
         cells = by_row[row]
+        if not any(_populated(c) for c in cells):
+            continue
         # Stacked header levels: inherit physical stubs from an unfinished
         # neighbouring header, never its values. Occupied cells below them
-        # supersede the old captions. A blank row ends the header band.
-        if pending and row == previous + 1:
+        # supersede the old captions. A stub beside a completed ruler has
+        # its own local whitespace: the neighbour may already have data.
+        # Across blank rows only a calendar can complete that open stub.
+        defer = open_panel and not any(
+            int(c["col"]) >= min(pending) and _populated(c) for c in cells
+        )
+        if pending and not defer and (
+            row == previous + 1 or open_panel and any(
+                int(c["col"]) > max(pending) and _value_header(c, date1904) for c in cells
+            )
+        ):
             joined = dict(pending)
             joined.update((int(c["col"]), c) for c in cells if _populated(c))
             cells = joined.values()
-        pending = {}
+        if not defer:
+            pending = {}
+            open_panel = False
         # A merged report title can give a bespoke field name its own
         # scope, without any dictionary or unit column. The title must
         # cover the name stub AND a value header, not just a calendar.
@@ -176,13 +190,16 @@ def _headings(by_row, date1904, name_headers):
             fields = [c for c in group if int(c["col"]) > name]
             values = [int(c["col"]) for c in fields if _value_header(c, date1904)]
             if not values:
-                if all(
+                if not defer and all(
                     not c.get("formula_raw")
                     and not c.get("formula_template")
                     and not _is_number(_text(c, date1904) or "")
                     for c in group
                 ):
                     pending.update((int(c["col"]), c) for c in group)
+                    open_panel = bool(
+                        result and result[-1].row == row and result[-1].values[-1] < min(pending)
+                    )
                 continue
             # A name can govern an indented body cell in its own stub
             # area; code/unit/note/value headings delimit that area. Honour
@@ -221,7 +238,8 @@ def _headings(by_row, date1904, name_headers):
                     and not _value_header(c, date1904)
                 ):
                     enclosures[start] = stop
-        previous = row
+        if not defer:
+            previous = row
     return sorted(result)
 
 

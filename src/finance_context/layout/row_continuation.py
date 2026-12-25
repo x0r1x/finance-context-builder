@@ -6,11 +6,41 @@ must be rooted there too. Do not reinterpret an explicit second measure stub.
 """
 
 import re
+from itertools import pairwise
 
 from finance_context.layout.cells import _is_number, _text
+from finance_context.layout.format_words import searcher
 from finance_context.layout.formulas_shape import _ast_for
+from finance_context.layout.periods import calendar_position, classify_header
 from finance_context.layout.rows import _label_piece
 from finance_context.layout.units import is_unit_text
+
+_SCENARIO = searcher(
+    (
+        "сценарий",
+        "прогноз",
+        "план",
+        "вариант",
+        "scenario",
+        "projection",
+        "forecast",
+        "case",
+    )
+)
+_PARTY = searcher(
+    (
+        "контрагент",
+        "поставщик",
+        "подрядчик",
+        "counterparty",
+        "counterparties",
+        "supplier",
+        "vendor",
+        "contractor",
+    )
+)
+_AGREEMENT = searcher(("договор", "дог", "контракт", "соглашение", "contract", "agreement"))
+_CURRENCY = searcher(("валют", "деноминация", "currency", "denomination"))
 
 
 def _direct_columns(node, sheet, row):
@@ -46,9 +76,32 @@ def body_name(header, cells, date1904):
     return None
 
 
-def _contract_attributes(header, band, date1904):
-    """A party and the currency of its contract describe the same attribute group."""
-    if header.declared or not header.enclosed:
+def _contract_currency(text):
+    return _AGREEMENT.search(text) and _CURRENCY.search(text)
+
+
+def _party_field(text):
+    # The party must be the subject of the field. A measure BY party
+    # ("Резерв по поставщикам", "Supplier fees") names a different row.
+    words = re.findall(r"[^\W\d_]+", text.casefold())
+    for i, word in enumerate(words):
+        if not _PARTY.search(word):
+            continue
+        if word.isascii():
+            return words[i + 1 :] in ([], ["name"]) and (not i or words[:i] == ["name", "of"])
+        return i == 0 or words[:i] in (["наименование"], ["название"], ["предприятие"])
+    return False
+
+
+def _contract_attributes(header, band, date1904, titles):
+    """Only a scenario can treat a supplier and contract currency as annotations.
+
+    A settlement schedule denominated in the contract currency is a separate
+    measure, even if calculated from this row of the expense schedule.
+    """
+    if not header.enclosed or not any(_SCENARIO.search(t) for t in titles):
+        return set()
+    if any(_contract_currency(t) for t in titles):
         return set()
     captions = {
         int(c["col"]): (_text(c, date1904) or "").strip().casefold()
@@ -56,17 +109,23 @@ def _contract_attributes(header, band, date1904):
         for c in band.get(r, ())
         if header.label <= int(c["col"]) < header.values[0] and not c.get("hidden")
     }
-    if not re.fullmatch(
-        r"(?:контрагент[ыа]?|поставщик[иа]?|counterpart(?:y|ies)|supplier|vendor)",
-        captions.get(header.label, ""),
-    ):
+    if not _party_field(captions.get(header.label, "")):
         return set()
-    return {
-        col
-        for col, text in captions.items()
-        if re.search(r"\b(?:договор[а-я]*|контракт[а-я]*|contract|agreement)\b", text)
-        and re.search(r"\b(?:валют[а-я]*|деноминаци[а-я]*|currency|denomination)\b", text)
-    }
+    return {col for col, text in captions.items() if _contract_currency(text)}
+
+
+def _forward_calendar(left, right, band, date1904):
+    """Require ordered, disjoint calendar keys of the same grain, allowing gaps."""
+    positions = []
+    for h in (left, right):
+        cells = {int(c["col"]): c for c in band[h.row]}
+        for col in h.values:
+            hit = classify_header(_text(cells[col], date1904) or "")
+            position = calendar_position(hit.period_key) if hit and hit.kind == "period" else None
+            if position is None:
+                return False
+            positions.append(position)
+    return all(a[0] == b[0] and a[1] < b[1] for a, b in pairwise(positions))
 
 
 def _header_band(left, right, band, rows):
@@ -97,7 +156,9 @@ def formula_continuation(left, right, band, rows, date1904):
         return False
     if not left.declared or not (right.declared or right.enclosed):
         return False
-    if not _header_band(left, right, band, rows):
+    if not _header_band(left, right, band, rows) or not _forward_calendar(
+        left, right, band, date1904
+    ):
         return False
     # A parent report above both local headings is supporting evidence;
     # arbitrary cross-table dependencies in unrelated tables are not enough.
@@ -111,6 +172,7 @@ def formula_continuation(left, right, band, rows, date1904):
         for c in band[r]
     ):
         return False
+    titles = []
     for r in rows:
         if r >= right.row:
             break
@@ -118,9 +180,12 @@ def formula_continuation(left, right, band, rows, date1904):
             start, end = int(c["col"]), c.get("merge_end_col") or int(c["col"])
             if right.start <= start <= right.values[-1] and end >= right.values[0]:
                 title = c.get("cached_value")
-                if isinstance(title, str) and parse_measure(label=title).unit:
-                    return False
-    attributes = _contract_attributes(right, band, date1904)
+                if isinstance(title, str) and not c.get("hidden"):
+                    titles.append(title)
+    attributes = _contract_attributes(right, band, date1904, titles)
+    measures = [parse_measure(label=t) for t in titles]
+    if not attributes and any(m.unit for m in measures):
+        return False
     seen_names = set()
     for r in rows:
         if r <= max(left.row, right.row):
@@ -146,13 +211,18 @@ def formula_continuation(left, right, band, rows, date1904):
             return False
         # A caption does not turn currency or scale into neutral metadata.
         # Only a scoped contract currency can belong to the counterparty.
-        if any(
-            right.start <= col < right.values[0]
-            and (col not in attributes or not local_name)
-            and is_unit_text(_text(c, date1904))
-            for col, c in by_col.items()
-        ):
-            return False
+        for col, c in by_col.items():
+            if not right.start <= col < right.values[0]:
+                continue
+            text = _text(c, date1904)
+            if col in attributes and local_name and text:
+                currency = parse_measure(unit_text=text)
+                if currency.unit != "money" or currency.scale != "unit" or not is_unit_text(text):
+                    return False
+            elif is_unit_text(text):
+                return False
+            elif attributes and col != right.label and _label_piece(c, date1904):
+                return False  # A second business name is not part of the party field.
         name = body_name(left, band[r], date1904)
         if not name:
             return False  # A standalone body row is evidence for another table.
@@ -178,6 +248,12 @@ def formula_continuation(left, right, band, rows, date1904):
             unit_text=left_units[0] if len(left_units) == 1 else None,
             number_formats=[str(by_col[c].get("number_format") or "") for c in rooted],
         )
+        if any(
+            getattr(m, k) and getattr(m, k) != getattr(source_unit, k)
+            for m in measures
+            for k in ("unit", "currency", "per", "scale")
+        ):
+            return False
         for c in amounts:
             local = parse_measure(number_formats=[str(c.get("number_format") or "")])
             if any(

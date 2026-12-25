@@ -64,15 +64,24 @@ _SCALED_ISO = _SAFE_ISO + "|TRY|ALL|PEN|COP|GEL|MAD|TOP|SOS|CUP"
 _PAIR_ISO = _SCALED_ISO + "|BYR"
 _FX_PAIR = re.compile(rf"(?<!\w)(?:{_PAIR_ISO})\s*/\s*(?:{_PAIR_ISO})(?!\w)", re.I)
 # Bare `000` is a number (`1000 USD`), not a scale. The quoted form is `RUB'000`.
-_SCALE_TOKEN = r"mn|mm|bn|k|m|'000"
+_SCALE_TOKEN = r"mln|mn|mm|bn|k|m|'000"
 _ISO_SCALED = re.compile(
     rf"(?<![A-Za-z])(?:(?P<pre>{_SCALE_TOKEN})\s*)?(?P<code>{_SCALED_ISO})"
     rf"(?:\s*(?P<post>{_SCALE_TOKEN}))(?![A-Za-z0-9])"
     rf"|(?<![A-Za-z])(?P<pre2>{_SCALE_TOKEN})\s*(?P<code2>{_SCALED_ISO})(?![A-Za-z0-9])",
     re.IGNORECASE,
 )
+# A bare multiplier word names the multiplier row, not a scaled amount.
+_MULTIPLIER_WORD = re.compile(
+    r"thousands?|millions?|billions?|тысяч[аи]?|милли(?:он|ард)(?:а|ов|ы)?"
+)
+_LOCAL_MULTIPLIER = rf"(?:(?:тыс|млн|млрд)\.?|{_MULTIPLIER_WORD.pattern})"
+_LOCAL_CURRENCY = (
+    rf"(?:{_SAFE_ISO}|US\$|(?:российских\s+)?руб(?:лей|\.)?|долл(?:ар(?:ов|а|ы)?)?\.?\s+США)"
+)
 _LOCAL_SCALED = re.compile(
-    rf"(?:тыс|млн|млрд)(?:\.\s*|\s+)(?:{_SAFE_ISO}|долл(?:ар(?:ов|а|ы)?)?\.?\s+США)",
+    rf"{_LOCAL_MULTIPLIER}\s+{_LOCAL_CURRENCY}|{_LOCAL_CURRENCY}(?:,\s*|\s+){_LOCAL_MULTIPLIER}"
+    rf"|(?:тыс|млн|млрд)\.{_LOCAL_CURRENCY}",
     re.IGNORECASE,
 )
 _ISO_BARE = re.compile(
@@ -82,12 +91,8 @@ _ISO_BARE = re.compile(
 # "тыс. руб.", "т.р.", "млн ₽", "в тысячах рублей": the multiplier stands before the currency.
 # Whole words only: "тысячная доля" and "миллионер" are not a scale.
 _RU_THOUSANDS = re.compile(r"\bтыс\b|\bтысяч(?:а|и|ах)?\b|\bт(?:\.\s*|\s+)(?=руб|р\.)", re.I)
-_RU_MILLIONS = re.compile(r"\bмлн\b|\bмиллион(?:а|ов|ах)?\b", re.I)
-_RU_BILLIONS = re.compile(r"\bмлрд\b|\bмиллиард(?:а|ов|ах)?\b", re.I)
-# A label that is only the multiplier word names the multiplier row (`Thousand` = 1000).
-_MULTIPLIER_WORD = re.compile(
-    r"thousands?|millions?|billions?|тысяч[аи]?|миллион(?:а|ов)?|миллиард(?:а|ов)?"
-)
+_RU_MILLIONS = re.compile(r"\bмлн\b|\bмиллион(?:а|ов|ах|ы)?\b", re.I)
+_RU_BILLIONS = re.compile(r"\bмлрд\b|\bмиллиард(?:а|ов|ах|ы)?\b", re.I)
 _RATIO_TEXT = re.compile(r"^\s*x\s*$", re.I)
 _DATE_TEXT = re.compile(r"^\s*date\s*$", re.I)
 # A trailing period marker is not a second unit: "MWh p.a." is the same count as "MWh".
@@ -495,7 +500,7 @@ def _iso_scale(text: str) -> str | None:
     token = (
         match.group("pre") or match.group("post") or match.group("pre2") or ""
     ).casefold()
-    if token in {"m", "mn", "mm"}:
+    if token in {"m", "mn", "mm", "mln"}:
         return "m"
     if token in {"k", "'000", "000"}:
         return "k"
