@@ -7,6 +7,7 @@ from tests.helpers.xlsx import CellSpec, SheetSpec, build_xlsx
 from finance_context.excel import parse_workbook
 from finance_context.formulas import compile_workbook
 from finance_context.formulas.engine import FormulaEngine, shift_parsed
+from finance_context.formulas.names import resolve_defined_name_edges
 from finance_context.settings import Settings
 
 
@@ -47,6 +48,23 @@ def test_omissions_do_not_repair_invalid_expressions(text):
     assert result.unparsed and not result.edges
 
 
+def test_boolean_literal_does_not_hide_a_declared_or_qualified_name():
+    engine = FormulaEngine("ru")
+    parsed = engine.parse("=ЕСЛИ(false;;Ставка)", sheet="План", addr="D1")
+    assert not parsed.unparsed
+    resolve_defined_name_edges(parsed.edges)
+    assert [(e.target, e.unresolved) for e in parsed.edges] == [("Ставка", True)]
+    parsed = engine.parse("=ЕСЛИ(True;Другой!FALSE;)", sheet="План", addr="D1")
+    assert not parsed.unparsed
+    resolve_defined_name_edges(
+        parsed.edges, [{"name": "TRUE", "sheet": "План", "formula": "$B$2"}]
+    )
+    assert [(e.target, e.unresolved) for e in parsed.edges] == [
+        ("План!B2", False),
+        ("Другой!FALSE", True),
+    ]
+
+
 @pytest.mark.parametrize("streaming", [False, True])
 def test_compilation_preserves_excel_cache_and_real_precedents(tmp_path, dest, streaming):
     source = tmp_path / "omitted.xlsx"
@@ -56,6 +74,8 @@ def test_compilation_preserves_excel_cache_and_real_precedents(tmp_path, dest, s
             CellSpec(addr="A1", value="1"),
             CellSpec(addr="B1", value="37"),
             CellSpec(addr="C1", value="37", formula="=IF(A1,B1,)"),
+            CellSpec(addr="D1", value="37", formula="=IF(A1=TRUE,B1,)"),
+            CellSpec(addr="E1", value="37", formula="=IF(A1,VLOOKUP(B1,C1:D1,2,FALSE),)"),
         ],
     )
     build_xlsx(source, sheets=[sheet])
@@ -68,3 +88,8 @@ def test_compilation_preserves_excel_cache_and_real_precedents(tmp_path, dest, s
     assert compiled["cached_value"] == "37"
     edges = load_parquet(dest / "ir" / "cell_edges.parquet")
     assert {e["target"] for e in edges if e["source"] == "Plan!C1"} == {"Plan!A1", "Plan!B1"}
+    assert {e["target"] for e in edges if e["source"] == "Plan!D1"} == {"Plan!A1", "Plan!B1"}
+    # Compilation expands the short lookup range into its two physical cells.
+    assert {e["target"] for e in edges if e["source"] == "Plan!E1"} == {
+        "Plan!A1", "Plan!B1", "Plan!C1", "Plan!D1"
+    }
