@@ -77,17 +77,42 @@ def test_date_interval_without_a_leading_preposition(title, annual):
     "caption,inline,continues",
     [
         ("Примечания к консолидированной отчётности за 2032 год", False, False),
+        ("Примечания к отчётности за 2032 год, млн руб.", False, False),
+        ("Примечания к расчёту за II полугодие 2032 года", False, False),
         ("Справочно: Прогноз на 2032 год", False, False),
         ("Справочно: Свод затрат за 2032 год.", False, False),
+        ("Справочно: Свод затрат за IV квартал 2032 года, тыс. руб.", False, False),
+        ("Справочно: год открытия 2020", False, True),
+        ("Справочно: цены на уровне 2030 года", False, True),
         ("Notes to the statements for fiscal year 2032", False, False),
+        ("Notes to the accounts for 2032 (IFRS)", False, False),
+        ("Notes to the accounts for the year ended June 30, 2032", False, False),
+        ("1) Notes to the accounts for 2032 (USD)", False, False),
         ("Примечание: стоимость в ценах 2030 года", False, True),
         ("2) Примечание: стоимость в ценах 2030 года", True, True),
+        ("1) В расчёте учтено изменение с июня 2030 года", True, True),
+        ("30.06.2032", True, False),
         ("[3] Note: includes charges for 2030", True, True),
     ],
 )
 def test_heading_and_note_can_start_with_the_same_word(caption, inline, continues):
     rows = _facts(caption=caption, inline=inline, en=caption.isascii())
     assert rows == ({8, 11, 12} if continues else {8})
+
+
+@pytest.mark.parametrize("inline", [False, True])
+@pytest.mark.parametrize(
+    "caption",
+    [
+        "Примечание: включена корректировка за 2030 год",
+        "1) Примечание: учтены расходы за IV квартал 2030 года",
+        "Примечание 2. Учтены затраты за 2030 год",
+        "Note: includes expenses for 2030",
+        "(2) Notes: excludes fees for the year ended June 30, 2030",
+    ],
+)
+def test_note_position_does_not_change_its_role(caption, inline):
+    assert _facts(caption=caption, inline=inline, en=caption.isascii()) == {8, 11, 12}
 
 
 @pytest.mark.parametrize(

@@ -48,10 +48,14 @@ _IDENTIFIER = re.compile(
     r"(?:[#№]|\b(?:no\.?|id|number|номер|код|объект(?:ы|а|ов|ам)?|"
     r"units?|sites?|plants?|buildings?|projects?))\s*$"
 )
+_LIST_MARKER = re.compile(r"^(?:\d+\.(?=\s)|\d+\)|\[\d+\]|\(\d+\))\s*")
 _NOTE_START = re.compile(
-    r"^(?:\d+[.)]\s*|\[\d+\]\s*)?(?:[*†‡]|(?:прим|примечани[ея]|комментари[ий]|справочно|источник|"
+    r"^(?:[*†‡]|(?:прим|примечани[ея]|комментари[ий]|источник|"
     r"(?:foot)?notes?|comments?|sources?)\b)"
 )
+_NOTES_SECTION = re.compile(r"^(?:примечания (?:к|по|за)|notes (?:to|on|for))\b")
+_REFERENCE = re.compile(r"^справочно\b")
+_TIME_QUALIFIER = re.compile(r"\b(?:за|на|с|по|for|as of|through)\s+")
 # A field describing a category of items can qualify a literal year. A
 # specific item on its own cannot distinguish that year from an amount.
 _CATEGORY_FIELD = re.compile(
@@ -239,13 +243,24 @@ def _year_evidence(by_row, order, header, name, unit, period, year, date1904):
 
 def _new_heading(text, year, *, covers_name):
     text = (normalize_header(text) or "").casefold()
-    # A dated report title over the label stub can itself start with
-    # "Notes". Dates in inline notes or references to a price base cannot.
-    if _NOTE_START.match(text) and not (covers_name and _ANNUAL_FRAME.fullmatch(text.rstrip(".:"))):
+    marker = _LIST_MARKER.match(text)
+    if marker:
+        text = text[marker.end() :]
+    # "Note: ..." still explains a calculation when merged across the table.
+    # "Notes to ..." introduces a section. Its period can conflict with the
+    # current one without supplying a valid annual title for a new axis.
+    if (_NOTE_START.match(text) or (marker and not covers_name)) and not _NOTES_SECTION.match(text):
         return False
-    return (
-        _CALENDAR_NUMBER.search(text) or _selected_window(text) or _dated_window(text)
-    ) and not _compatible_group(text, year)
+    window = _selected_window(text) or _dated_window(text)
+    # "Справочно" qualifies either an aside (e.g. an issue year) or a
+    # section with its own time frame. "на уровне" does not select a year.
+    if _REFERENCE.match(text):
+        if not covers_name or not any(
+            window or _CALENDAR_NUMBER.match(text, qualifier.end())
+            for qualifier in _TIME_QUALIFIER.finditer(text)
+        ):
+            return False
+    return window or bool(_CALENDAR_NUMBER.search(text) and not _compatible_group(text, year))
 
 
 def _repeated_ruler(value, text, label, unit, header, date1904):
