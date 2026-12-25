@@ -209,3 +209,67 @@ def test_aligned_amounts_with_whitespace_and_value_column_footer(tmp_path, en, o
         rows, costs, f"G{12 + offset}", "2025", "250", f"G{8 + offset}/2", currency, scale
     )
     assert all(o["source"]["cell"] != "G15" for _, items in rows for o in items)
+
+
+@pytest.mark.parametrize("en,swap", list(product([False, True], repeat=2)))
+@pytest.mark.parametrize("boundary", ["linked", "constant_formula", "merged"])
+def test_calendar_boundary_uses_effective_value_and_span(tmp_path, en, swap, boundary):
+    book, revenue, *_ = _report("plain", flags=False, en=en, swap=swap)
+    name, unit = ("C", "B") if swap else ("B", "C")
+    if boundary == "merged":
+        book.cells.append(_text("A10", "Limits for 2031" if en else "Лимиты на 2031 год"))
+        book.merges = ["A10:H10"]
+    else:
+        book.cells += [
+            _text(name + "10", "Item" if en else "Статья"),
+            CellSpec("G10", "2031", formula="G4+6" if boundary == "linked" else "2031"),
+        ]
+    for r in (11, 12):
+        book.cells.extend(
+            [
+                _text(f"{name}{r}", f"Rent {r}"),
+                _text(f"{unit}{r}", "USD" if en else "тыс. руб."),
+                CellSpec(f"G{r}", str(12 * r)),
+            ]
+        )
+    rows = published_rows(tmp_path, book)
+    assert not any(
+        o["source"]["cell"] == "G10"
+        or (o["source"]["cell"] in {"G11", "G12"} and o["period_id"] == "2025")
+        for _, obs in rows
+        for o in obs
+    )
+    if boundary == "merged":
+        _assert_amount(
+            rows, revenue, "G8", "2025", "500", None, *(("USD", 1) if en else ("RUB", 1000))
+        )
+
+
+@pytest.mark.parametrize("en,swap", list(product([False, True], repeat=2)))
+@pytest.mark.parametrize("note", ["inline", "placeholder", "ratio"])
+def test_report_continuity_with_sparse_text_and_ranges(tmp_path, en, swap, note):
+    book, revenue, costs, _ = _report("gap", flags=False, en=en, swap=swap)
+    name, unit = ("C", "B") if swap else ("B", "C")
+    currency, scale = ("USD", 1) if en else ("RUB", 1000)
+    book.cells.append(_text("A1", "Plants 4-8 for 2025" if en else "План цехов 4-8 за 2025 год"))
+    book.merges = ["A1:H1"]
+    if note == "ratio":
+        book.cells = [c for c in book.cells if c.addr != unit + "8"]
+        next(c for c in book.cells if c.addr == name + "8").value = "DSCR"
+        next(c for c in book.cells if c.addr == "G8").value = "1.4"
+        next(c for c in book.cells if c.addr == "G10").formula = None
+    else:
+        book.cells.append(_text("G9", "Pending" if en else "Нет данных"))
+        if note == "placeholder":
+            book.cells += [_text(name + "9", "Budget"), _text(unit + "9", currency)]
+    rows = published_rows(tmp_path, book)
+    if note == "ratio":
+        [o] = [o for r, obs in rows if r["label"] == "DSCR" for o in obs]
+        assert (o["source"]["cell"], o["period_id"], o["value"]) == ("G8", "2025", "1.4")
+        assert not o["unit"]["currency"]
+    else:
+        _assert_amount(rows, revenue, "G8", "2025", "500", None, currency, scale)
+        assert not [o for _, obs in rows for o in obs if o["source"]["cell"] == "G9"]
+    _assert_amount(
+        rows, costs, "G10", "2025", "250", None if note == "ratio" else "G8/2", currency, scale
+    )

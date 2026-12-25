@@ -150,7 +150,7 @@ def _compatible_group(text, year):
     if (
         _selected_window(text)
         or _DATE_ROLE.search(text)
-        or re.search(r"\b\d{1,2}[./-]\d{1,2}\b", text)
+        or re.search(r"\b\d{1,2}(?:[./]\d{1,2}\b|-\d{1,2}-\d{4}\b)", text)
     ):
         return False
     if not years and not _YEAR_WORD.search(text):
@@ -203,26 +203,22 @@ def _year_evidence(by_row, order, header, name, unit, period, year, date1904):
     return None if needs_reporting_field else _Evidence.NEEDS_FLAGS
 
 
-def _body_end(by_row, rows, header, columns, evidence, date1904):
-    """Return the last local row, or None when the candidate itself is ambiguous."""
+def _body_rows(by_row, rows, header, columns, evidence, date1904):
+    """Collect local rows, leaving textual value slots out of the calendar."""
     name, unit, period, year = columns
     flags = {}
     saw_value = False
+    local = set()
     previous = header
     for row in rows:
         cells = _content(by_row[row])
         if not cells:
             continue
-        # A gap by itself is weak evidence. An aligned row with its own unit
-        # or a formula can resume across a section break. A remote block
-        # cannot borrow the axis, but does not invalidate earlier facts.
+        # Distance only bounds the search. Aligned ratios need neither
+        # a unit nor a formula, just like the other rows in this band.
+        if row - previous - 1 > 4:
+            break
         value = cells.get(period)
-        blank_rows = row - previous - 1
-        if blank_rows > 2:
-            if blank_rows > 4 or not (
-                name in cells and value and (unit in cells or _formula(value))
-            ):
-                break
         # Textual section titles and footnotes are not extra measures.
         # A numeric neighbour or even an uncached formula is a rival source.
         if any(
@@ -232,24 +228,31 @@ def _body_end(by_row, rows, header, columns, evidence, date1904):
         ):
             return None
         label_text = _text(cells.get(name, {}), date1904) or ""
-        if not value:
-            # A dated heading in the stub can introduce another table even
-            # without a repeated year cell. Do not attach its following rows.
-            if _CALENDAR_NUMBER.search(label_text) and not _compatible_group(label_text, year):
+        text = _text(value, date1904) if value else None
+        text = text or ""
+        if not value or (not _formula(value) and not _is_number(text)):
+            # The anchor of a merged heading may be outside the stub.
+            # Check its coverage before treating it as a section or note.
+            captions = [
+                _text(c, date1904) or ""
+                for col, c in cells.items()
+                if col == name or col <= period <= (c.get("merge_end_col") or col)
+            ]
+            if any(
+                (_CALENDAR_NUMBER.search(t) or _selected_window(t.casefold()))
+                and not _compatible_group(t, year)
+                for t in captions
+            ):
                 break
+            if not value or text in {"-", "–", "—"}:
+                local.add(row)
             previous = row
             continue
-        text = _text(value, date1904) or ""
-        if not _formula(value):
-            if text in {"-", "–", "—"}:
-                previous = row
-                continue
-            if not _is_number(text):
-                break
-            # Recognise the start of a new ruler independently of optional
-            # unit and note fields. Four-digit business amounts remain facts.
-            if _is_bare_year_text(text) and _caption_role(label_text) == "label":
-                return None
+        # A repeated ruler is structural even if a formula supplied the
+        # displayed year. Ordinary four-digit amounts retain their labels.
+        if _is_bare_year_text(text) and _caption_role(label_text) == "label":
+            return None
+        local.add(row)
         label = _label_piece(cells[name], date1904) if name in cells else None
         if not label:
             return None
@@ -274,7 +277,7 @@ def _body_end(by_row, rows, header, columns, evidence, date1904):
                 return None
         saw_value = True
     if saw_value and (evidence is _Evidence.REPORTING_FIELD or len(flags) == 2):
-        return previous
+        return local
     return None
 
 
@@ -295,10 +298,10 @@ def single_report_axis(sheet, by_row, date1904, hidden_cols):
         evidence = _year_evidence(by_row, ordered, header, name, unit, period, year, date1904)
         if evidence is None:
             return None
-        end = _body_end(by_row, ordered[index + 1 :], header, columns, evidence, date1904)
-        if end is None:
+        body = _body_rows(by_row, ordered[index + 1 :], header, columns, evidence, date1904)
+        if body is None:
             return None
-        return end, TimeAxis(
+        return body, TimeAxis(
             id=f"{sheet}!r{header}",
             grain="year",
             header_row=header,

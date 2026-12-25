@@ -217,11 +217,11 @@ def _blocks_indexed(
         by_row = _without_taken(by_row, reserved)
         bind_row_index(by_row)
     found, axis_notes = _axis_candidates(sheet, by_row, date1904, hidden_cols)
-    single_end = None
+    single_body = None
     if not found and not (grids or snapshots):
         single = single_report_axis(sheet, by_row, date1904, set(hidden_cols or ()))
         if single is not None:
-            single_end, axis = single
+            single_body, axis = single
             found.append(([axis.header_row], axis))
     if fallbacks:
         found = [(band, a) for band, a in found if not fallbacks.rejects(sheet, a, by_row)]
@@ -257,8 +257,8 @@ def _blocks_indexed(
         _group_body(index, group_cols, row_ids, starts, ends, title_owners)
         for index in range(len(groups))
     ]
-    if single_end is not None:
-        raw_bodies = [[r for r in body if r <= single_end] for body in raw_bodies]
+    if single_body is not None:
+        raw_bodies = [[r for r in body if r in single_body] for body in raw_bodies]
     reveal_rows = [
         {row for row, owners in title_owners.items() if index in owners}
         for index in range(len(groups))
