@@ -37,7 +37,9 @@ _REPORTING = {"reporting year", "fiscal year", "financial year", "отчетны
 _YEAR_WORD = re.compile(r"\b(?:years?|fy|год(?:а|у|ы|ов|ом)?)\b", re.IGNORECASE)
 _DATE_ROLE = re.compile(r"\b(?:dates?|periods?|дат(?:а|ы|у|е|ой)|период(?:а|ы|у|ов|ом)?)\b")
 _CALENDAR_NUMBER = re.compile(r"(?<!\d)(?:19|20)\d{2}(?!\d)")
+_YEAR_FORMATS = {"", "general", "0", "0000", "@"}
 _DATE_PAIR = re.compile(r"\b\d{1,2}([./‐‑–-])\d{1,2}(?:\1\d{2,4})?\b")
+_INTERVAL_LINK = re.compile(r"\s*(?:[‐‑‒–—−-]|to|through|thru|until|по|до)\s*")
 _DATE_PREPOSITION = re.compile(
     r"\b(?:с|со|по|на|к|до|от|за|from|to|at|through|thru|until|by|as of|on|ending|ended)\s*$"
 )
@@ -47,8 +49,15 @@ _IDENTIFIER = re.compile(
     r"units?|sites?|plants?|buildings?|projects?))\s*$"
 )
 _NOTE_START = re.compile(
-    r"^(?:[*†‡]|(?:прим|примечани[ея]|комментари[ий]|справочно|источник|"
+    r"^(?:\d+[.)]\s*|\[\d+\]\s*)?(?:[*†‡]|(?:прим|примечани[ея]|комментари[ий]|справочно|источник|"
     r"(?:foot)?notes?|comments?|sources?)\b)"
+)
+# A field describing a category of items can qualify a literal year. A
+# specific item on its own cannot distinguish that year from an amount.
+_CATEGORY_FIELD = re.compile(
+    r"^(?:виды?|типы?|наименовани[ея]|категори[ия]|групп[аы])\s+\w"
+    r"|\b(?:types?|categor(?:y|ies)|names?|descriptions?) of \w"
+    r"|\w\s+(?:types?|categor(?:y|ies)|names?|descriptions?)$"
 )
 # Check the time qualifier independently of the subject of the report.
 _ANNUAL_FRAME = re.compile(
@@ -99,13 +108,7 @@ def _columns(cells, date1904):
         if role == "note":
             continue
         if len(text) == 4 and _is_bare_year_text(text):
-            if (cell.get("number_format") or "").casefold() not in {
-                "",
-                "general",
-                "0",
-                "0000",
-                "@",
-            }:
+            if (cell.get("number_format") or "").casefold() not in _YEAR_FORMATS:
                 return None
             role = "year"
         if role not in {"label", "unit", "year"} or role in columns:
@@ -160,10 +163,17 @@ def _selected_window(text):
 
 
 def _dated_window(text):
+    previous_end = None
     for pair in _DATE_PAIR.finditer(text):
         before = text[: pair.start()]
         if _IDENTIFIER.search(before):
+            previous_end = None
             continue
+        # Two endpoints joined into an interval are evidence even without
+        # a preposition, including a window in parentheses after a title.
+        if previous_end is not None and _INTERVAL_LINK.fullmatch(before[previous_end:]):
+            return True
+        previous_end = pair.end()
         # A hyphen also denotes a range of numbers. A time preposition
         # or a third date component resolves the ambiguity.
         sep = pair[1]
@@ -227,10 +237,11 @@ def _year_evidence(by_row, order, header, name, unit, period, year, date1904):
     return None if needs_reporting_field else _Evidence.NEEDS_FLAGS
 
 
-def _new_heading(text, year):
+def _new_heading(text, year, *, covers_name):
     text = (normalize_header(text) or "").casefold()
-    # A date inside a note describes the note, even in the value column.
-    if _NOTE_START.match(text):
+    # A dated report title over the label stub can itself start with
+    # "Notes". Dates in inline notes or references to a price base cannot.
+    if _NOTE_START.match(text) and not (covers_name and _ANNUAL_FRAME.fullmatch(text.rstrip(".:"))):
         return False
     return (
         _CALENDAR_NUMBER.search(text) or _selected_window(text) or _dated_window(text)
@@ -245,16 +256,25 @@ def _repeated_ruler(value, text, label, unit, header, date1904):
         return _caption_role(_text(unit, date1904) or "") == "unit"
     if _caption_role(label) == "label":
         return True
+    category = (
+        (value.get("number_format") or "").casefold() in _YEAR_FORMATS
+        and _CATEGORY_FIELD.search(label.strip().casefold()) is not None
+    )
+    if not value.get("formula_raw"):
+        return category and _is_bare_year_text(text)
     # Custom stubs need no vocabulary when the formula derives the new
     # heading from the year itself. An unrelated body formula is not evidence.
-    if not value.get("formula_raw"):
-        return False
     sheet = value["sheet"]
-    target = f"{sheet}!{format_addr(value['col'], header)}".casefold()
+    source = format_addr(value["col"], header)
+    target = f"{sheet}!{source}".casefold()
+    single_cell = f"{target}:{source.casefold()}"
     addr = format_addr(value["col"], value["row"])
     parsed = FormulaEngine().parse(value["formula_raw"], sheet=sheet, addr=addr)
+    if category and parsed.ast and parsed.ast.get("op") == "num":
+        return _is_bare_year_text(str(parsed.ast["value"]))
     return bool(parsed.edges) and all(
-        not e.unresolved and (e.target or "").casefold() == target for e in parsed.edges
+        not e.unresolved and (e.target or "").casefold() in {target, single_cell}
+        for e in parsed.edges
     )
 
 
@@ -289,10 +309,14 @@ def _body_rows(by_row, rows, header, columns, evidence, date1904):
         if not value or (not _formula(value) and not _is_number(text)):
             # The anchor of a merged heading may be outside the stub.
             # Check its coverage before treating it as a section or note.
-            if any(
-                _new_heading(_text(c, date1904), year)
+            headings = [
+                (col, c.get("merge_end_col") or col, _text(c, date1904))
                 for col, c in cells.items()
-                if any(col <= field <= (c.get("merge_end_col") or col) for field in (name, period))
+            ]
+            if any(
+                _new_heading(t, year, covers_name=start <= name <= end)
+                for start, end, t in headings
+                if start <= name <= end or start <= period <= end
             ):
                 break
             if not value or text in {"-", "–", "—"}:
