@@ -481,8 +481,8 @@ def compile_schema_id() -> str:
     # RANGE_NODE_MIN_CELLS decides which ranges compile to one node edge, so IR
     # compiled under another threshold is stale.
     node_min = f"range-node-min={active_range_node_min_cells()}"
-    # Прежняя версия сохраняла разное написание цели в двух списках рёбер.
-    payload = "\n".join([*names, "name-edges-2", "range-nodes-2", node_min])
+    # Older IR lost the edges of calls containing omitted arguments.
+    payload = "\n".join([*names, "name-edges-2", "range-nodes-2", "omitted-args-1", node_min])
     return hashlib.sha256(payload.encode()).hexdigest()
 
 

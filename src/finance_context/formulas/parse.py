@@ -154,10 +154,16 @@ class _Parser:
         self.eat("LPAREN")
         args: list[dict[str, Any]] = []
         if self.peek() is not None and self.peek().kind != "RPAREN":
-            args.append(self.parse_expr())
-            while self.peek() is not None and self.peek().kind == "SEP":
+            while True:
+                token = self.peek()
+                if token is not None and token.kind in {"SEP", "RPAREN"}:
+                    # A missing slot has a function-specific meaning in Excel.
+                    args.append({"op": "missing"})
+                else:
+                    args.append(self.parse_expr())
+                if self.peek() is None or self.peek().kind != "SEP":
+                    break
                 self.eat("SEP")
-                args.append(self.parse_expr())
         self.eat("RPAREN")
         return {"op": "func", "name": _canonical_func_name(name), "args": args}
 

@@ -336,6 +336,9 @@ def test_bad_schema_id_recompiles(tmp_path: Path) -> None:
     pipeline.run(dest, job_id="stamp-job", source_filename="model.xlsx")
     (dest / "ir" / "cells.parquet").parent.mkdir(parents=True, exist_ok=True)
     (dest / "ir" / "cells.parquet").write_bytes(b"broken")
+    # The old layout and graph may both lack references from omitted arguments.
+    for path in ("layout/layout.json", "graph/graph.json"):
+        (dest / path).write_text("stale", encoding="utf-8")
     write_json(
         dest / "ir" / "compile.json",
         {
@@ -347,6 +350,8 @@ def test_bad_schema_id_recompiles(tmp_path: Path) -> None:
     (dest / "context" / "context.md").unlink()
     pipeline.run(dest, job_id="stamp-job", source_filename="model.xlsx")
     assert (dest / "ir" / "cells.parquet").read_bytes() != b"broken"
+    for path in ("layout/layout.json", "graph/graph.json"):
+        assert json.loads((dest / path).read_text(encoding="utf-8"))
     stamp = json.loads((dest / "ir" / "compile.json").read_text(encoding="utf-8"))
     assert stamp["schema_id"] == compile_schema_id()
 
