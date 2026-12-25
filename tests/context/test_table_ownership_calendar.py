@@ -116,6 +116,7 @@ def test_explicit_foreign_measure_cannot_borrow_a_name_or_become_one(unit, curre
     "field,unit",
     [
         ("Масштаб", "млн евро"),
+        ("Масштаб", "тыс. евро (без НДС)"),
         ("Разрядность", "в миллионах рублей"),
         ("Масштаб", "тыс. долл. без НДС"),
         ("Scale", "USD in millions"),

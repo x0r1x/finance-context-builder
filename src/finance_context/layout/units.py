@@ -24,7 +24,12 @@ def is_measure_value(text: str | None) -> bool:
     """
     from finance_context.context.measure import is_money_field
 
-    return is_unit_text(text) or bool(annotated_unit_caption(text) or text and is_money_field(text))
+    if not text:
+        return False
+    prefix, marker, annotation = text.strip().partition("(")
+    if marker and annotation.endswith(")"):
+        text = prefix.strip()
+    return is_unit_text(text) or is_money_field(text)
 
 
 _UNIT_TEXT = re.compile(
