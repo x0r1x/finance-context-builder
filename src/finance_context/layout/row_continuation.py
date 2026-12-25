@@ -13,7 +13,12 @@ from finance_context.layout.format_words import searcher
 from finance_context.layout.formulas_shape import _ast_for
 from finance_context.layout.periods import calendar_position, classify_header
 from finance_context.layout.rows import _label_piece
-from finance_context.layout.units import is_unit_text
+from finance_context.layout.units import (
+    contract_currency,
+    is_measure_value,
+    is_unit_text,
+    names_currency,
+)
 
 _SCENARIO = searcher(
     (
@@ -39,8 +44,6 @@ _PARTY = searcher(
         "contractor",
     )
 )
-_AGREEMENT = searcher(("договор", "дог", "контракт", "соглашение", "contract", "agreement"))
-_CURRENCY = searcher(("валют", "деноминация", "currency", "denomination"))
 
 
 def _direct_columns(node, sheet, row):
@@ -76,14 +79,10 @@ def body_name(header, cells, date1904):
     return None
 
 
-def _contract_currency(text):
-    return _AGREEMENT.search(text) and _CURRENCY.search(text)
-
-
 def _party_field(text):
     # The party must be the subject of the field. A measure BY party
     # ("Резерв по поставщикам", "Supplier fees") names a different row.
-    words = re.findall(r"[^\W\d_]+", text.casefold())
+    words = [w for w in re.findall(r"[^\W\d_]+", text.casefold()) if w != "the"]
     for i, word in enumerate(words):
         if not _PARTY.search(word):
             continue
@@ -101,7 +100,9 @@ def _contract_attributes(header, band, date1904, titles):
     """
     if not header.enclosed or not any(_SCENARIO.search(t) for t in titles):
         return set()
-    if any(_contract_currency(t) for t in titles):
+    # A currency named by the table itself (settlement, supplier, contract,
+    # etc.) makes the local denomination material to the amount.
+    if any(names_currency(t) for t in titles):
         return set()
     captions = {
         int(c["col"]): (_text(c, date1904) or "").strip().casefold()
@@ -111,7 +112,7 @@ def _contract_attributes(header, band, date1904, titles):
     }
     if not _party_field(captions.get(header.label, "")):
         return set()
-    return {col for col, text in captions.items() if _contract_currency(text)}
+    return {col for col, text in captions.items() if contract_currency(text)}
 
 
 def _forward_calendar(left, right, band, date1904):
@@ -219,7 +220,7 @@ def formula_continuation(left, right, band, rows, date1904):
                 currency = parse_measure(unit_text=text)
                 if currency.unit != "money" or currency.scale != "unit" or not is_unit_text(text):
                     return False
-            elif is_unit_text(text):
+            elif is_measure_value(text):
                 return False
             elif attributes and col != right.label and _label_piece(c, date1904):
                 return False  # A second business name is not part of the party field.

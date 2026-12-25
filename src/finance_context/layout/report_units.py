@@ -12,7 +12,7 @@ from finance_context.layout.cells import _cell_at, _text, parse_number
 from finance_context.layout.models import Block, TimeAxis, is_series_column
 from finance_context.layout.periods import classify_header, is_calendar_hit
 from finance_context.layout.rows import _row_kind
-from finance_context.layout.units import is_block_unit_caption
+from finance_context.layout.units import contract_currency, is_block_unit_caption
 
 _DECLARATION = re.compile(r"^(?:units?|currency|единиц[аы] (?:расч[её]та|измерения))\s*:\s*", re.I)
 
@@ -86,7 +86,9 @@ def report_units(
             declaration = _DECLARATION.match(caption)
             if declaration:
                 caption = caption[declaration.end():]
-            if not is_block_unit_caption(caption):
+            merged = cell.get("merge_end_col")
+            standalone = is_block_unit_caption(caption)
+            if not standalone and not merged:
                 continue
             measure = parse_measure(caption)
             if measure.unit != "money" or not measure.currency or measure.scale is None:
@@ -100,6 +102,22 @@ def report_units(
                 band.header < row <= band.bottom and band.left <= col <= band.right
                 for band in bands
             ):
+                continue
+            if merged:
+                # A merged amount heading can start in the margin before
+                # the label column. Its currency outranks the denomination
+                # of an agreement in the stub, including after a panel split.
+                enclosed = [
+                    band for band in bands
+                    if row < band.header and col <= band.left and band.right <= merged
+                ]
+                if enclosed:
+                    header = min(band.header for band in enclosed)
+                    nearest = [band for band in enclosed if band.header == header]
+                    if len(nearest) == 1 and _contract_notes(nearest[0], row, by_row, date1904):
+                        found[nearest[0].block.block_id].append((measure, caption, False))
+                        continue
+            if not standalone:
                 continue
             owners = [
                 band for band in bands if band.left <= col <= band.right
@@ -160,6 +178,29 @@ def report_units(
                         "row_kind_change reason=money_report previous=%s row=%s", row.kind, row.row
                     )
                     row.kind = "fact"
+
+
+def _contract_notes(band: _HeaderBand, title: int, by_row: dict, date1904: bool) -> bool:
+    """Retain contract currency as metadata under an explicit monetary title."""
+    if any(a.transposed for a in band.axes):
+        return False
+    first = min(p.col for axis in band.axes for p in axis.periods)
+    captions = {
+        int(c["col"]): text
+        for r in sorted(by_row)
+        if title < r <= band.header
+        for c in by_row[r]
+        if band.left <= int(c["col"]) < first and not c.get("hidden")
+        and (text := _text(c, date1904))
+    }
+    attributes = {col for col, text in captions.items() if contract_currency(text)}
+    if not attributes:
+        return False
+    for row in band.block.rows:
+        for cell in row.cells:
+            if cell.col in attributes and cell.role == "unit":
+                cell.role = "note"
+    return True
 
 
 def _has_data_value(cells: list[dict], band: _HeaderBand, date1904: bool) -> bool:

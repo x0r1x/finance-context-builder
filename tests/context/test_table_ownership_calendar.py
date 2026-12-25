@@ -112,6 +112,23 @@ def test_explicit_foreign_measure_cannot_borrow_a_name_or_become_one(unit, curre
 
 
 @pytest.mark.parametrize(
+    "field,unit",
+    [
+        ("Масштаб", "млн евро"),
+        ("Разрядность", "в миллионах рублей"),
+        ("Масштаб", "тыс. долл. без НДС"),
+        ("Scale", "USD in millions"),
+        ("Scale", "USD million (ex VAT)"),
+        ("Ед. изм.", "млн руб. (без НДС)"),
+    ],
+)
+def test_local_amount_description_cannot_supply_a_row_name(field, unit):
+    facts = _report(field=field, unit=unit)
+    assert set(facts) == {"D10", "E10", "D11", "E11"}
+    assert facts["E10"][1:] == ("Аренда", "2029", "RUB", 1000, "1200")
+
+
+@pytest.mark.parametrize(
     "stub,field,title",
     [
         ("Контрагент:", "Валюта дог.", "Прогноз расходов"),
@@ -121,6 +138,7 @@ def test_explicit_foreign_measure_cannot_borrow_a_name_or_become_one(unit, curre
         ("Supplier name", "Currency of agreement", "Alternative scenario"),
         ("Contractor", "Contract currency", "Forecast"),
         ("Name of vendor", "Contract currency", "Downside case"),
+        ("Name of the supplier", "Contract currency", "Forecast, RUB thousands"),
     ],
 )
 def test_scenario_attributes_do_not_replace_the_measure(stub, field, title):
@@ -136,6 +154,9 @@ def test_scenario_attributes_do_not_replace_the_measure(stub, field, title):
         (("2025", "2026"), "К оплате в валюте договора", False),
         (("2031", "2032"), "Amount payable in contract currency", False),
         (("2031", "2032"), "Прогноз сумм в валюте контракта", False),
+        (("2031", "2032"), "Прогноз сумм в валюте поставщика", False),
+        (("2031", "2032"), "Forecast in supplier currency", False),
+        (("2031", "2032"), "План платежей в валюте расчётов", False),
         (("2031", "2032"), "Alternative scenario", True),
     ],
 )
@@ -156,6 +177,24 @@ def test_dependency_is_not_ownership_across_separate_tables(dates, title, extra)
         assert facts[f"E{row}"] == (left, label, "2029", "RUB", 1000, "1200")
         assert facts[f"M{row}"] == (right, supplier, dates[0], "USD", 1, "12")
         assert facts[f"N{row}"] == (right, supplier, dates[1], "USD", 1, "13")
+
+
+@pytest.mark.parametrize(
+    "stub,field,title,expected",
+    [
+        ("Контрагент", "Валюта договора", "Прогноз, млн руб.", "RUB"),
+        ("Name of the supplier", "Contract currency", "Forecast, EUR millions", "EUR"),
+        ("Поставщик", "Валюта контракта", "Платежи, млн евро", "EUR"),
+        ("Supplier name", "Currency of agreement", "Costs, USD million", "USD"),
+    ],
+)
+def test_independent_amount_title_takes_precedence_over_contract(stub, field, title, expected):
+    facts = _report(stub=stub, title=title, field=field, unit="USD", party=True)
+    for row in (10, 11):
+        assert facts[f"E{row}"][0] != facts[f"M{row}"][0]
+        assert facts[f"E{row}"][2:] == ("2029", "RUB", 1000, "1200")
+        assert facts[f"M{row}"][2:] == ("2031", expected, 1_000_000, "12")
+        assert facts[f"N{row}"][2:] == ("2032", expected, 1_000_000, "13")
 
 
 @pytest.mark.parametrize("stub", ["Резерв по поставщикам", "Supplier fees"])

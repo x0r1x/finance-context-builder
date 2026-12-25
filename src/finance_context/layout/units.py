@@ -2,6 +2,31 @@ from __future__ import annotations
 
 import re
 
+from finance_context.layout.format_words import searcher
+
+_AGREEMENT = searcher(("договор", "дог", "контракт", "соглашение", "contract", "agreement"))
+_CURRENCY = searcher(("валют", "деноминация", "currency", "denomination"))
+
+
+def names_currency(text: str) -> bool:
+    return bool(_CURRENCY.search(text))
+
+
+def contract_currency(text: str) -> bool:
+    return names_currency(text) and bool(_AGREEMENT.search(text))
+
+
+def is_measure_value(text: str | None) -> bool:
+    """Within a measure field, allow annotations such as 'USD in millions'.
+
+    Do not use this to classify arbitrary line labels or report banners:
+    a business name can mention the currency too.
+    """
+    from finance_context.context.measure import parse_measure
+
+    return is_unit_text(text) or bool(text and parse_measure(unit_text=text).currency)
+
+
 _UNIT_TEXT = re.compile(
     r"^(k?[£$€₽]|gbp|usd|eur|euro|pound|руб\.?|долл\.?|евро|"
     r"%|years?|year|months?|month|days?|day|"

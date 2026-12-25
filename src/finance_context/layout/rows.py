@@ -42,7 +42,7 @@ from finance_context.layout.periods import (
     is_start_period_label,
     normalize_header,
 )
-from finance_context.layout.units import annotated_unit_caption, is_unit_text
+from finance_context.layout.units import annotated_unit_caption, is_measure_value, is_unit_text
 
 # `должен` is a whole word: the bare stem also hits `задолженность`.
 # `проверк` is a substring (`Перепроверка` has no such collision).
@@ -1598,6 +1598,12 @@ def _column_headers(
             if text and not _is_number(text):
                 captions[col] = text
         row_roles = {col: role for col, text in captions.items() if (role := _caption_role(text))}
+        # In a table with an explicit name field a scale or currency column
+        # cannot supply missing names, even when its values are prose.
+        if "label" in row_roles.values():
+            for col, text in captions.items():
+                if _header_key(text) in {"масштаб", "разрядность", "scale", "валюта", "currency"}:
+                    row_roles[col] = "unit"
         # A section title above the column captions remains a row of the table.
         if row_n < top and (len(captions) < 2 or not row_roles):
             break
@@ -1677,7 +1683,7 @@ def _left_of_axis_label(
         if int(cell["col"]) in unit_cols
         and (include_hidden or not cell.get("hidden"))
         and (text := _label_piece(cell, date1904)) is not None
-        and not is_unit_text(text)
+        and not is_measure_value(text)
         and not is_entry_instruction(text)
         and not _SERVICE_MARK.fullmatch(text.strip())
     ]
