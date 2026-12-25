@@ -32,6 +32,12 @@ class NameIndex:
             else:
                 self._workbook[key] = formula
 
+    def is_boolean_literal(self, edge: Edge) -> bool:
+        """Only bare TRUE/FALSE without a visible definition are literals."""
+        if not _is_open_name(edge) or str(edge.target).upper() not in {"TRUE", "FALSE"}:
+            return False
+        return self._formula(str(edge.target), _source_sheet(edge.source), local_only=False) is None
+
     def apply(self, edge: Edge) -> None:
         if not _is_open_name(edge):
             return
@@ -94,8 +100,16 @@ def resolve_defined_name_edges(
     ``index`` is the book-wide table; without it the names are indexed for this call.
     """
     chosen = index if index is not None else NameIndex(defined_names)
+    # The parser keeps boolean tokens as names until workbook scopes are known.
+    # Compact in place so a large workbook needs no second list of edges.
+    kept = 0
     for edge in edges:
+        if edge.named and chosen.is_boolean_literal(edge):
+            continue
         chosen.apply(edge)
+        edges[kept] = edge
+        kept += 1
+    del edges[kept:]
 
 
 def _defined_fields(item: object) -> tuple[str, str, str | None] | None:
