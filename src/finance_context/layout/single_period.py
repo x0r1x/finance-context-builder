@@ -37,9 +37,9 @@ _DATE_ROLE = re.compile(r"\b(?:dates?|periods?|дат(?:а|ы|у|е|ой)|пер
 _CALENDAR_NUMBER = re.compile(r"(?<!\d)(?:19|20)\d{2}(?!\d)")
 # Check the time qualifier independently of the subject of the report.
 _ANNUAL_FRAME = re.compile(
-    r"(?P<title>.+?) "
-    r"(?:(?:за|на) (?:19|20)\d{2}(?: (?:(?:отчетный |финансовый )?год|г\.?))?"
-    r"|for (?:(?:the )?(?:(?:fiscal |financial |reporting |calendar )?year|fy) )?(?:19|20)\d{2})"
+    r"(?P<title>.+?)\s*"
+    r"(?:(?:\bза |\bна |(?<!\d)-\s*|[:–—]\s*)(?:19|20)\d{2}(?: (?:(?:отчетный |финансовый )?год|г\.?))?"
+    r"|\bfor (?:(?:the )?(?:(?:fiscal |financial |reporting |calendar )?year|fy) )?(?:19|20)\d{2})"
 )
 _MONTH_ADJECTIVE = re.compile(
     r"(?P<stem>[а-я]+?)(?:ов)?ск(?:ий|ая|ое|ие|их|ой|ую|им|ими|ого|ому|ом)"
@@ -146,7 +146,11 @@ def _selected_window(text):
 def _compatible_group(text, year):
     text = (normalize_header(text) or "").casefold()
     years = _CALENDAR_NUMBER.findall(text)
-    if _selected_window(text) or _DATE_ROLE.search(text):
+    if (
+        _selected_window(text)
+        or _DATE_ROLE.search(text)
+        or re.search(r"\b\d{1,2}[./-]\d{1,2}\b", text)
+    ):
         return False
     if not years and not _YEAR_WORD.search(text):
         return True  # An undated group still needs a separately typed leaf.
@@ -154,11 +158,7 @@ def _compatible_group(text, year):
         return False
     frame = _ANNUAL_FRAME.fullmatch(text)
     # Example: "cohort year for FY 2025" has two time roles, not one.
-    return (
-        frame is not None
-        and not _YEAR_WORD.search(frame["title"])
-        and not re.search(r"\d", frame["title"])
-    )
+    return frame is not None and not _YEAR_WORD.search(frame["title"])
 
 
 def _year_evidence(by_row, order, header, name, unit, period, year, date1904):
@@ -202,8 +202,9 @@ def _year_evidence(by_row, order, header, name, unit, period, year, date1904):
     return None if needs_reporting_field else _Evidence.NEEDS_FLAGS
 
 
-def _aligned_body(by_row, rows, header, columns, evidence, date1904):
-    name, unit, period, _ = columns
+def _body_end(by_row, rows, header, columns, evidence, date1904):
+    """Return the last local row, or None when the candidate itself is ambiguous."""
+    name, unit, period, year = columns
     flags = {}
     saw_value = False
     previous = header
@@ -211,6 +212,16 @@ def _aligned_body(by_row, rows, header, columns, evidence, date1904):
         cells = _content(by_row[row])
         if not cells:
             continue
+        # A gap by itself is weak evidence. An aligned row with its own unit
+        # or a formula can resume across a section break. A remote block
+        # cannot borrow the axis, but does not invalidate earlier facts.
+        value = cells.get(period)
+        blank_rows = row - previous - 1
+        if blank_rows > 2:
+            if blank_rows > 4 or not (
+                name in cells and value and (unit in cells or _formula(value))
+            ):
+                break
         # Textual section titles and footnotes are not extra measures.
         # A numeric neighbour or even an uncached formula is a rival source.
         if any(
@@ -218,27 +229,30 @@ def _aligned_body(by_row, rows, header, columns, evidence, date1904):
             for col, c in cells.items()
             if col != period
         ):
-            return False
-        value = cells.get(period)
-        # A new schema with its own year cannot inherit this one. A year-like
-        # amount on an ordinary business row, on the other hand, is data.
-        if value and _is_bare_year_text(_text(value, date1904)) and _columns(cells, date1904):
-            return False
-        # Allow the space normally occupied by optional flag rows, and count
-        # sections and placeholders as part of the same contiguous report.
-        if row - previous > (4 if previous == header else 3):
-            if not value:
-                continue
-            return False
-        previous = row
+            return None
+        label_text = _text(cells.get(name, {}), date1904) or ""
         if not value:
+            # A dated heading in the stub can introduce another table even
+            # without a repeated year cell. Do not attach its following rows.
+            if _CALENDAR_NUMBER.search(label_text) and not _compatible_group(label_text, year):
+                break
+            previous = row
             continue
         text = _text(value, date1904) or ""
-        if not _formula(value) and text in {"-", "–", "—"}:
-            continue
+        if not _formula(value):
+            if text in {"-", "–", "—"}:
+                previous = row
+                continue
+            if not _is_number(text):
+                break
+            # Recognise the start of a new ruler independently of optional
+            # unit and note fields. Four-digit business amounts remain facts.
+            if _is_bare_year_text(text) and _caption_role(label_text) == "label":
+                return None
         label = _label_piece(cells[name], date1904) if name in cells else None
-        if not label or not (_formula(value) or _is_number(text)):
-            return False
+        if not label:
+            return None
+        previous = row
         word = label.strip().casefold()
         if not saw_value and unit not in cells and word in _ACTUAL | _FORECAST:
             role = "actual" if word in _ACTUAL else "forecast"
@@ -250,15 +264,17 @@ def _aligned_body(by_row, rows, header, columns, evidence, date1904):
                 or value.get("hidden")
                 or cells[name].get("hidden")
             ):
-                return False
+                return None
             flags[role] = text
             continue
         if unit in cells:
             unit_text = _text(cells[unit], date1904) or ""
             if not (is_unit_text(unit_text) or _caption_role(unit_text) == "unit"):
-                return False
+                return None
         saw_value = True
-    return saw_value and (evidence is _Evidence.REPORTING_FIELD or len(flags) == 2)
+    if saw_value and (evidence is _Evidence.REPORTING_FIELD or len(flags) == 2):
+        return previous
+    return None
 
 
 def single_report_axis(sheet, by_row, date1904, hidden_cols):
@@ -276,11 +292,12 @@ def single_report_axis(sheet, by_row, date1904, hidden_cols):
         if {name, unit, period} & hidden_cols:
             return None
         evidence = _year_evidence(by_row, ordered, header, name, unit, period, year, date1904)
-        if evidence is None or not _aligned_body(
-            by_row, ordered[index + 1 :], header, columns, evidence, date1904
-        ):
+        if evidence is None:
             return None
-        return [header], TimeAxis(
+        end = _body_end(by_row, ordered[index + 1 :], header, columns, evidence, date1904)
+        if end is None:
+            return None
+        return end, TimeAxis(
             id=f"{sheet}!r{header}",
             grain="year",
             header_row=header,

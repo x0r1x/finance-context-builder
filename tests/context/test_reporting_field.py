@@ -29,6 +29,11 @@ def _assert_amount(rows, label, addr, year, value, formula=None, currency="RUB",
         "Свод за 2032 г.",
         "План на 2032 год",
         "Бюджет за 2032 год",
+        "Ведомость цеха № 17 за 2032 год",
+        "Operating costs of Plant 7 for 2032",
+        "Финансовая отчётность (IFRS 16) за 2032 год",
+        "Оборотный капитал — 2032 год",
+        "Unit 5: 2032",
     ],
 )
 def test_subject_does_not_override_child_reporting_year(tmp_path, title):
@@ -127,6 +132,8 @@ def test_reorder_stubs_with_comment_and_no_flags(tmp_path, en, swap, note):
         "Q3 results for 2025",
         "Год открытия за 2025 год",
         "Contract date for 2025",
+        "Остатки на 31-12-2025",
+        "Sales 01/06 for 2025",
         "value",
         "formula",
         "year",
@@ -157,3 +164,48 @@ def test_unproven_or_conflicting_year(tmp_path, conflict):
         book.cells[0].value = conflict
     rows = published_rows(tmp_path, book)
     assert not [o for _, items in rows for o in items if o["period_id"] == "2025"]
+
+
+@pytest.mark.parametrize("en", [False, True])
+@pytest.mark.parametrize("boundary", ["partial", "dated", "remote"])
+def test_following_block_cannot_inherit_year(tmp_path, en, boundary):
+    book, revenue, *_ = _report("plain", flags=en, en=en)
+    if boundary == "partial":
+        book.cells += [_text("B11", "Item" if en else "Статья"), CellSpec("G11", "2031")]
+    if boundary == "dated":
+        book.cells.append(_text("B11", "Limits for 2031" if en else "Лимиты на 2031 год"))
+    start = 80 if boundary == "remote" else 12
+    book.cells += [_text(f"B{start}", "Rent"), CellSpec(f"G{start}", "407")]
+    rows = published_rows(tmp_path, book)
+    assert not [
+        o
+        for _, items in rows
+        for o in items
+        if o["source"]["cell"] == "G11"
+        or (o["source"]["cell"] == f"G{start}" and o["period_id"] == "2025")
+    ]
+    if boundary != "partial":
+        _assert_amount(
+            rows, revenue, "G8", "2025", "500", None, *(("USD", 1) if en else ("RUB", 1000))
+        )
+
+
+@pytest.mark.parametrize("en", [False, True])
+@pytest.mark.parametrize("offset", [0, 1])
+def test_aligned_amounts_with_whitespace_and_value_column_footer(tmp_path, en, offset):
+    book, revenue, costs, _ = _report("plain", flags=False, en=en)
+    for cell in book.cells:
+        if cell.addr.endswith("8"):
+            cell.addr = cell.addr[0] + str(8 + offset)
+        elif cell.addr.endswith("9"):
+            cell.addr = cell.addr[0] + str(12 + offset)
+        if cell.formula:
+            cell.formula = f"G{8 + offset}/2"
+    book.cells.append(_text("G15", "Note: provisional" if en else "Примечание: до аудита"))
+    rows = published_rows(tmp_path, book)
+    currency, scale = ("USD", 1) if en else ("RUB", 1000)
+    _assert_amount(rows, revenue, f"G{8 + offset}", "2025", "500", None, currency, scale)
+    _assert_amount(
+        rows, costs, f"G{12 + offset}", "2025", "250", f"G{8 + offset}/2", currency, scale
+    )
+    assert all(o["source"]["cell"] != "G15" for _, items in rows for o in items)
