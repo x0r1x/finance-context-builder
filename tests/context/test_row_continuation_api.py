@@ -159,3 +159,58 @@ def test_local_stub_and_calendar_depth(tmp_path, en, swap, variant):
                 )
             else:
                 assert not o["unit"].get("currency")
+
+
+@pytest.mark.parametrize("en,swap", list(product([False, True], repeat=2)))
+@pytest.mark.parametrize("variant", ["scale", "currency", "offset", "reserve", "past", "party"])
+def test_measure_and_name_evidence_are_independent(tmp_path, en, swap, variant):
+    book, labels = _bands(en, swap, "shared")
+    shared = variant in {"offset", "party"}
+    header = {c.addr: c for c in book.cells}
+    if variant == "offset":
+        for col in "ILM":
+            header[col + "3"].addr = col + "4"
+    else:
+        if variant in {"reserve", "party", "past"}:
+            party = variant == "party"
+            book.cells += [
+                _text("B2", "Base scenario" if en else "Базовый сценарий"),
+                _text("H2", "Alternative scenario" if party else "Reserves"),
+            ]
+            book.merges += ["B2:F2", "H2:M2"]
+            header["I3"].value = (
+                ("Counterparty" if en else "Контрагент")
+                if party
+                else ("Reserve category" if en else "Виды резервов")
+            )
+            caption = "Contract currency" if en else "Валюта договора"
+            measure = ("EUR" if en else "USD") if party else ("USD" if en else "RUB")
+            for r in (5, 6):
+                book.cells.append(_text(f"I{r}", f"Company {r}" if party else f"Reserve {r}"))
+            if variant == "past":
+                header["L3"].value, header["M3"].value = "2019", "2020"
+            elif swap:
+                header["L3"].addr, header["M3"].addr = "L4", "M4"
+        elif variant == "currency":
+            caption, measure = ("Currency", "EUR") if en else ("Валюта", "USD")
+        else:
+            caption, measure = ("Scale", "million USD") if en else ("Масштаб", "млн руб.")
+        book.cells.append(_text("K3", caption))
+        book.cells.extend(_text(f"K{r}", measure) for r in (5, 6))
+    rows = published_rows(tmp_path, book)
+    for r, label in enumerate(labels, 5):
+        for col, year in zip("EFLM", (2025, 2026, 2027, 2028), strict=True):
+            matches = [(i, o) for i, obs in rows for o in obs if o["source"]["cell"] == f"{col}{r}"]
+            if col in "LM" and variant in {"currency", "scale"}:
+                assert not matches
+                continue
+            [(item, o)] = matches
+            own = col in "LM" and not shared
+            assert item["label"] == (f"Reserve {r}" if own else label)
+            assert o["period_id"] == str(year - 8 if own and variant == "past" else year)
+            if not own:
+                assert (o["unit"]["currency"], o["scale_factor"]) == (
+                    ("USD", 1) if en else ("RUB", 1000)
+                )
+            elif not en:
+                assert o["scale_factor"] != 1000

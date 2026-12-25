@@ -5,6 +5,8 @@ must be derived from that same row of the other ruler; every subsequent value
 must be rooted there too. Do not reinterpret an explicit second measure stub.
 """
 
+import re
+
 from finance_context.layout.cells import _is_number, _text
 from finance_context.layout.formulas_shape import _ast_for
 from finance_context.layout.rows import _label_piece
@@ -44,6 +46,46 @@ def body_name(header, cells, date1904):
     return None
 
 
+def _contract_attributes(header, band, date1904):
+    """A party and the currency of its contract describe the same attribute group."""
+    if header.declared or not header.enclosed:
+        return set()
+    captions = {
+        int(c["col"]): (_text(c, date1904) or "").strip().casefold()
+        for r in range(header.caption_row, header.row + 1)
+        for c in band.get(r, ())
+        if header.label <= int(c["col"]) < header.values[0] and not c.get("hidden")
+    }
+    if not re.fullmatch(
+        r"(?:контрагент[ыа]?|поставщик[иа]?|counterpart(?:y|ies)|supplier|vendor)",
+        captions.get(header.label, ""),
+    ):
+        return set()
+    return {
+        col
+        for col, text in captions.items()
+        if re.search(r"\b(?:договор[а-я]*|контракт[а-я]*|contract|agreement)\b", text)
+        and re.search(r"\b(?:валют[а-я]*|деноминаци[а-я]*|currency|denomination)\b", text)
+    }
+
+
+def _header_band(left, right, band, rows):
+    # Two offset captions may still precede one body. A populated amount
+    # under the earlier ruler proves that its own body has already begun.
+    early, late = sorted((left, right), key=lambda h: h.row)
+    return not any(
+        int(c["col"]) in early.values
+        and (
+            c.get("cached_value") not in (None, "")
+            or c.get("formula_raw")
+            or c.get("formula_template")
+        )
+        for r in rows
+        if early.row < r <= late.row
+        for c in band[r]
+    )
+
+
 def formula_continuation(left, right, band, rows, date1904):
     """Prove continuity only if no independent measurement schema contradicts it."""
     from finance_context.context.measure import parse_measure
@@ -55,9 +97,7 @@ def formula_continuation(left, right, band, rows, date1904):
         return False
     if not left.declared or not (right.declared or right.enclosed):
         return False
-    # A stub inherited from the preceding header level still belongs to
-    # that band. A separate header below a completed band does not.
-    if max(left.caption_row, right.caption_row) > min(left.row, right.row):
+    if not _header_band(left, right, band, rows):
         return False
     # A parent report above both local headings is supporting evidence;
     # arbitrary cross-table dependencies in unrelated tables are not enough.
@@ -75,18 +115,12 @@ def formula_continuation(left, right, band, rows, date1904):
         if r >= right.row:
             break
         for c in band[r]:
-            start, end = int(c["col"]), c.get("merge_end_col") or 0
+            start, end = int(c["col"]), c.get("merge_end_col") or int(c["col"])
             if right.start <= start <= right.values[-1] and end >= right.values[0]:
                 title = c.get("cached_value")
                 if isinstance(title, str) and parse_measure(label=title).unit:
                     return False
-    # Multiple separately captioned auxiliary fields (e.g. supplier and
-    # contract currency) are not by themselves a declared row-name field.
-    attributes = {
-        int(c["col"])
-        for c in band[right.caption_row]
-        if right.label < int(c["col"]) < right.values[0] and _label_piece(c, date1904)
-    }
+    attributes = _contract_attributes(right, band, date1904)
     seen_names = set()
     for r in rows:
         if r <= max(left.row, right.row):
@@ -108,13 +142,13 @@ def formula_continuation(left, right, band, rows, date1904):
         # Once it names a measured row, even a direct same-row reference
         # expresses a dependency between two independently named measures.
         local_name = body_name(right, band[r], date1904)
-        if local_name and (right.declared or not attributes):
+        if local_name and not attributes:
             return False
-        # An uncaptioned local unit in the receiving stub is still a
-        # measurement declaration. Never guess the owner of a conversion.
+        # A caption does not turn currency or scale into neutral metadata.
+        # Only a scoped contract currency can belong to the counterparty.
         if any(
             right.start <= col < right.values[0]
-            and col not in attributes
+            and (col not in attributes or not local_name)
             and is_unit_text(_text(c, date1904))
             for col, c in by_col.items()
         ):
@@ -144,15 +178,6 @@ def formula_continuation(left, right, band, rows, date1904):
             unit_text=left_units[0] if len(left_units) == 1 else None,
             number_formats=[str(by_col[c].get("number_format") or "") for c in rooted],
         )
-        if local_name and not any(
-            source_unit.currency
-            and col in by_col
-            and (_text(by_col[col], date1904) or "").strip().upper() == source_unit.currency
-            for col in attributes
-        ):
-            # A second caption (for instance a comment) is insufficient
-            # evidence to demote an enclosed name to an attribute.
-            return False
         for c in amounts:
             local = parse_measure(number_formats=[str(c.get("number_format") or "")])
             if any(

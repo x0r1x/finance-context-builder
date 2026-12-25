@@ -325,11 +325,13 @@ def _blocks_indexed(
         local = local_rows[index]
         table_headers, column_roles = captions[index]
         if ancestors and "label" in column_roles.values():
-            # A separate panel may have an empty name column and an
-            # uncaptioned unit. Do not promote that unit to a business name.
+            # A separate panel may have an empty name column and a
+            # local unit. Only body cells determine the field contents.
             units = set()
             other = set()
             for r in body_rows:
+                if r in table_headers:
+                    continue
                 for cell in local.get(r, ()):
                     col = int(cell["col"])
                     if col in column_roles or col >= min(period_cols) or cell.get("hidden"):

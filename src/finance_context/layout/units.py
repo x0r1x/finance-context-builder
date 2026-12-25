@@ -16,8 +16,8 @@ _RU_PER_UNIT = (
     r"|(?:кв|куб)\.?\s*м|м[²³23]|[кмг]?вт\s*[-*·]?\s*ч)"
 )
 _UNIT_TOKEN = re.compile(
-    r"^(?:(?:k|m|mn|bn)\s*)?(?:eur|usd|gbp|rub|chf|[£$€₽])\s*"
-    r"(?:'?000|k|m|mn|bn|thousands?|millions?)?"
+    r"^(?:(?:k|m|mn|bn|thousands?|millions?|billions?)\s*)?(?:eur|usd|gbp|rub|chf|[£$€₽])\s*"
+    r"(?:'?000|k|m|mn|bn|thousands?|millions?|billions?)?"
     r"(?:\s*/\s*(?:mwh|mw|mwp|kwh|kw|year|yr|month|unit|veh))?(?:\s*p\.?\s*a\.?)?$"
     r"|^%(?:\s*p\.?\s*a\.?)?$|^x$|^#$"
     r"|^(?:mwh|mw|mwp|kwh|kw|gwh)(?:\s*/\s*(?:mw|mwp|kw|year|yr))?$"
