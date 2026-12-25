@@ -200,6 +200,8 @@ def _paren(child: dict[str, Any], text: str, parent_prec: int, *, right: bool, o
 
 def _render(node: dict[str, Any], ocol: int, orow: int, sep: str, decimal: str) -> str:
     op = node["op"]
+    if op == "missing":
+        return ""
     if op == "num":
         value = node["value"]
         if isinstance(value, float) and value.is_integer():

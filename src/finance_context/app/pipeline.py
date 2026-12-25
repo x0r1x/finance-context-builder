@@ -302,7 +302,8 @@ class Pipeline:
         else:
             _stage_reused("parse", root=book, saved=_PARSE_SAVED)
         set_stage("compile")
-        if not ir_is_current(book):
+        recompile = not ir_is_current(book)
+        if recompile:
             profile: dict[str, int] = {}
             with _stage(
                 "compile",
@@ -326,7 +327,7 @@ class Pipeline:
             cell_count = _parquet_rows(book / "ir" / "cells.parquet")
             edge_count = _parquet_rows(book / "ir" / "edges.parquet")
         set_stage("layout")
-        if not (book / "layout" / "layout.json").is_file():
+        if recompile or not (book / "layout" / "layout.json").is_file():
             layout_profile = {"cells": cell_count, "edges": edge_count}
             with _stage(
                 "layout",
@@ -362,7 +363,8 @@ class Pipeline:
         # graph.json can outlive graph/edges.parquet (a publisher change drops the parquet).
         # Trace walks that file, so a missing parquet has to be rebuilt.
         if (
-            not (dest_dir / "graph" / "graph.json").is_file()
+            recompile
+            or not (dest_dir / "graph" / "graph.json").is_file()
             or not (dest_dir / "graph" / "edges.parquet").is_file()
         ):
             graph_profile = {
