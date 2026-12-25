@@ -22,9 +22,9 @@ def is_measure_value(text: str | None) -> bool:
     Do not use this to classify arbitrary line labels or report banners:
     a business name can mention the currency too.
     """
-    from finance_context.context.measure import parse_measure
+    from finance_context.context.measure import is_money_field
 
-    return is_unit_text(text) or bool(text and parse_measure(unit_text=text).currency)
+    return is_unit_text(text) or bool(annotated_unit_caption(text) or text and is_money_field(text))
 
 
 _UNIT_TEXT = re.compile(

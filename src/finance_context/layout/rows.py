@@ -42,7 +42,12 @@ from finance_context.layout.periods import (
     is_start_period_label,
     normalize_header,
 )
-from finance_context.layout.units import annotated_unit_caption, is_measure_value, is_unit_text
+from finance_context.layout.units import (
+    annotated_unit_caption,
+    contract_currency,
+    is_measure_value,
+    is_unit_text,
+)
 
 # `должен` is a whole word: the bare stem also hits `задолженность`.
 # `проверк` is a substring (`Перепроверка` has no such collision).
@@ -803,6 +808,7 @@ def _data_rows(
             name_cols=name_cols,
             note_cols=note_cols,
             index_cols=index_cols,
+            unit_cols=unit_cols,
             by_row=by_row,
             floor_row=band_rows[0] if band_rows else None,
         )
@@ -877,6 +883,7 @@ def _data_rows(
             name_cols=name_cols,
             note_cols=note_cols,
             index_cols=index_cols,
+            unit_cols=unit_cols,
         )
         out.append(item)
         previous_name_template = name_template
@@ -1598,6 +1605,12 @@ def _column_headers(
             if text and not _is_number(text):
                 captions[col] = text
         row_roles = {col: role for col, text in captions.items() if (role := _caption_role(text))}
+        # Contract currency can precede a bespoke name. Keep the column
+        # out of the name span in either order, including stacked headers.
+        if len(captions) > 1:
+            for col, text in captions.items():
+                if contract_currency(text):
+                    row_roles[col] = "unit"
         # In a table with an explicit name field a scale or currency column
         # cannot supply missing names, even when its values are prose.
         if "label" in row_roles.values():

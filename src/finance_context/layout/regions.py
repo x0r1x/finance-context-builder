@@ -22,7 +22,7 @@ from finance_context.layout.rows import (
     _is_name_header,
     _label_piece,
 )
-from finance_context.layout.units import is_unit_text
+from finance_context.layout.units import contract_currency, is_unit_text
 
 
 class _Heading(NamedTuple):
@@ -68,6 +68,7 @@ def _caption_candidate(c, date1904):
         and isinstance(raw, str)
         and raw[:1].isalpha()
         and _role(raw) is None
+        and not contract_currency(raw)
         and not classify_header(_text(c, date1904) or "")
     )
 
@@ -105,7 +106,14 @@ def _captions(cells, name_headers, date1904, enclosed):
     groups = []
     for index, c in enumerate(ordered):
         if int(c["col"]) in labels:
-            preceding = index - 1 if index and int(ordered[index - 1]["col"]) in units else index
+            # Keep a leading attribute with its name even when the ruler
+            # occupies a later header level. It is not a declared row unit.
+            preceding = index
+            if index and (
+                int(ordered[index - 1]["col"]) in units
+                or contract_currency(_text(ordered[index - 1], date1904) or "")
+            ):
+                preceding -= 1
             groups.append((preceding, index))
     return [
         (ordered[begin : (groups[n + 1][0] if n + 1 < len(groups) else len(ordered))], ordered[idx])

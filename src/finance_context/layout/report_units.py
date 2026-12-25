@@ -114,7 +114,9 @@ def report_units(
                 if enclosed:
                     header = min(band.header for band in enclosed)
                     nearest = [band for band in enclosed if band.header == header]
-                    if len(nearest) == 1 and _contract_notes(nearest[0], row, by_row, date1904):
+                    if len(nearest) == 1 and _contract_notes(
+                        nearest[0], row, col, by_row, date1904
+                    ):
                         found[nearest[0].block.block_id].append((measure, caption, False))
                         continue
             if not standalone:
@@ -180,7 +182,9 @@ def report_units(
                     row.kind = "fact"
 
 
-def _contract_notes(band: _HeaderBand, title: int, by_row: dict, date1904: bool) -> bool:
+def _contract_notes(
+    band: _HeaderBand, title: int, start: int, by_row: dict, date1904: bool,
+) -> bool:
     """Retain contract currency as metadata under an explicit monetary title."""
     if any(a.transposed for a in band.axes):
         return False
@@ -190,7 +194,7 @@ def _contract_notes(band: _HeaderBand, title: int, by_row: dict, date1904: bool)
         for r in sorted(by_row)
         if title < r <= band.header
         for c in by_row[r]
-        if band.left <= int(c["col"]) < first and not c.get("hidden")
+        if start <= int(c["col"]) < first and not c.get("hidden")
         and (text := _text(c, date1904))
     }
     attributes = {col for col, text in captions.items() if contract_currency(text)}

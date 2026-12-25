@@ -108,7 +108,7 @@ def _contract_attributes(header, band, date1904, titles):
         int(c["col"]): (_text(c, date1904) or "").strip().casefold()
         for r in range(header.caption_row, header.row + 1)
         for c in band.get(r, ())
-        if header.label <= int(c["col"]) < header.values[0] and not c.get("hidden")
+        if header.start <= int(c["col"]) < header.values[0] and not c.get("hidden")
     }
     if not _party_field(captions.get(header.label, "")):
         return set()
@@ -212,6 +212,7 @@ def formula_continuation(left, right, band, rows, date1904):
             return False
         # A caption does not turn currency or scale into neutral metadata.
         # Only a scoped contract currency can belong to the counterparty.
+        party_seen = False
         for col, c in by_col.items():
             if not right.start <= col < right.values[0]:
                 continue
@@ -222,8 +223,12 @@ def formula_continuation(left, right, band, rows, date1904):
                     return False
             elif is_measure_value(text):
                 return False
-            elif attributes and col != right.label and _label_piece(c, date1904):
-                return False  # A second business name is not part of the party field.
+            elif attributes and _label_piece(c, date1904):
+                # Allow indentation within the named field, but not a
+                # second populated field alongside the party.
+                if party_seen or not right.label <= col <= right.label_end:
+                    return False
+                party_seen = True
         name = body_name(left, band[r], date1904)
         if not name:
             return False  # A standalone body row is evidence for another table.

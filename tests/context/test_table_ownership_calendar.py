@@ -15,6 +15,7 @@ def _report(
     title=None,
     field=None,
     unit=None,
+    field_col="K",
     party=False,
     dates=("2031", "2032"),
     level=4,
@@ -38,7 +39,7 @@ def _report(
     put(f"M{level}", dates[0])
     put(f"N{level}", dates[1])
     if field:
-        put("K4", field)
+        put(f"{field_col}4", field)
     if extra:
         put("I4", "Вид расхода")
     if early:
@@ -56,7 +57,7 @@ def _report(
         if extra:
             put(f"I{row}", "Страхование" if row == 10 else "Ремонт")
         if unit:
-            put(f"K{row}", unit)
+            put(f"{field_col}{row}", unit)
         put(f"M{row}", "12", formula_raw=f"=E{row}/100")
         put(f"N{row}", "13", formula_raw=f"=M{row}+1")
 
@@ -195,6 +196,72 @@ def test_independent_amount_title_takes_precedence_over_contract(stub, field, ti
         assert facts[f"E{row}"][2:] == ("2029", "RUB", 1000, "1200")
         assert facts[f"M{row}"][2:] == ("2031", expected, 1_000_000, "12")
         assert facts[f"N{row}"][2:] == ("2032", expected, 1_000_000, "13")
+
+
+@pytest.mark.parametrize("level", [4, 6])
+@pytest.mark.parametrize(
+    "stub,field,title,currency,scale",
+    [
+        ("Контрагент", "Валюта договора", "Прогноз, млн руб.", "RUB", 1_000_000),
+        ("Контрагент", "Валюта договора", "План в валюте расчётов", "USD", 1),
+        ("Name of the supplier", "Contract currency", "Forecast, EUR millions", "EUR", 1_000_000),
+        ("Supplier name", "Contract currency", "Forecast, RUB thousands", "RUB", 1000),
+    ],
+)
+def test_contract_before_name_preserves_owner_and_measure(
+    level, stub, field, title, currency, scale
+):
+    facts = _report(
+        stub=stub,
+        title=title,
+        field=field,
+        field_col="G",
+        unit="USD",
+        party=True,
+        level=level,
+    )
+    if scale == 1000:
+        _check_shared(facts)
+        return
+    for row, supplier in ((10, "АО Лёд"), (11, "ООО Берег")):
+        key = facts[f"M{row}"][0]
+        assert key != facts[f"E{row}"][0]
+        assert facts[f"M{row}"] == (key, supplier, "2031", currency, scale, "12")
+        assert facts[f"N{row}"] == (key, supplier, "2032", currency, scale, "13")
+
+
+@pytest.mark.parametrize(
+    "name,currency,scale",
+    [
+        ("Капвложения, тыс. руб.", "RUB", 1000),
+        ("Погашение долга, млн евро", "EUR", 1_000_000),
+        ("Provisions (USD)", "USD", 1),
+        ("Debt repayments in EUR", "EUR", 1),
+    ],
+)
+def test_business_label_in_unit_column_can_include_its_measure(name, currency, scale):
+    facts = _report(field="Ед. изм.", unit=name)
+    for row in (10, 11):
+        key = facts[f"M{row}"][0]
+        assert key != facts[f"E{row}"][0]
+        assert facts[f"M{row}"] == (key, name, "2031", currency, scale, "12")
+        assert facts[f"N{row}"] == (key, name, "2032", currency, scale, "13")
+
+
+@pytest.mark.parametrize(
+    "unit,currency,scale",
+    [
+        ("млн евро", "EUR", 1_000_000),
+        ("в тыс. долл. США", "USD", 1000),
+        ("USD in millions", "USD", 1_000_000),
+        ("USD, mln", "USD", 1_000_000),
+    ],
+)
+def test_measure_alone_needs_a_separate_name(unit, currency, scale):
+    empty = _report(field="Unit", unit=unit)
+    assert set(empty) == {"D10", "E10", "D11", "E11"}
+    named = _report(field="Unit", unit=unit, party=True)
+    assert named["M10"][1:] == ("АО Лёд", "2031", currency, scale, "12")
 
 
 @pytest.mark.parametrize("stub", ["Резерв по поставщикам", "Supplier fees"])

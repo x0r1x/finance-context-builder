@@ -51,7 +51,7 @@ _PER_YEAR = re.compile(r"per year|/year", re.I)
 _COUNT_PER = re.compile(r"^\s*(months?|days?|hours?|weeks?)\s+(per|in a|/)\s+", re.I)
 _PER_UNIT = re.compile(r"/\s*(mwh|mw|mwp|kwh|kw|gwh|unit|veh|tonne|t|т|bbl|m3)\b", re.I)
 _THOUSANDS = re.compile(r"'000(?!')|\b000s\b|\(000\)", re.I)
-_MILLIONS = re.compile(r"'000'000|\bmn\b|\bmm\b", re.I)
+_MILLIONS = re.compile(r"'000'000|\b(?:mln|mn|mm)\b", re.I)
 # ISO codes that are not ordinary English words. RUR is the old rouble code.
 # TRY/ALL/PEN and the other word-like codes are recognized only next to a scale.
 _SAFE_ISO = (
@@ -82,6 +82,19 @@ _LOCAL_CURRENCY = (
 _LOCAL_SCALED = re.compile(
     rf"{_LOCAL_MULTIPLIER}\s+{_LOCAL_CURRENCY}|{_LOCAL_CURRENCY}(?:,\s*|\s+){_LOCAL_MULTIPLIER}"
     rf"|(?:тыс|млн|млрд)\.{_LOCAL_CURRENCY}",
+    re.IGNORECASE,
+)
+# An entire monetary field may use a preposition, reverse scale order
+# or spell out the currency. A measure inside a line name is not enough.
+_FIELD_CURRENCY = (
+    rf"(?:{_LOCAL_CURRENCY}|[£$€₽]|евро|долл(?:ар(?:ов|а|ы)?)?\.?(?:\s*США)?|"
+    r"pounds?|dollars?|euros?)"
+)
+_FIELD_SCALE = rf"(?:{_LOCAL_MULTIPLIER}|{_SCALE_TOKEN}|(?:тысяч|миллион|миллиард)ах)\.?"
+_MONEY_FIELD = re.compile(
+    rf"(?:(?:в|in)\s+)?(?:{_FIELD_SCALE}\s*{_FIELD_CURRENCY}"
+    rf"|{_FIELD_CURRENCY}(?:(?:,\s*|\s+)(?:in\s+|в\s+)?{_FIELD_SCALE})?)"
+    r"(?:\s+(?:без\s+НДС|ex\.?\s+VAT))?",
     re.IGNORECASE,
 )
 _ISO_BARE = re.compile(
@@ -491,6 +504,10 @@ def is_iso_unit_caption(text: str | None) -> bool:
         _ISO_SCALED.fullmatch(blob) or _ISO_BARE.fullmatch(blob) or _LOCAL_SCALED.fullmatch(blob)
         or _FX_PAIR.fullmatch(blob)
     )
+
+
+def is_money_field(text: str) -> bool:
+    return _MONEY_FIELD.fullmatch(text.strip()) is not None
 
 
 def _iso_scale(text: str) -> str | None:
