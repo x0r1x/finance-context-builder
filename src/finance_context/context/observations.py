@@ -213,6 +213,7 @@ class CopyResolver:
             self.rows.add((sheet, line))
             self.cols.add((sheet, col))
         self.views: dict[str, list[tuple[CopyPoint, BlockRow]]] = {}
+        self._verified: dict[str, str] = {}
 
     def record(self, block: FinancialBlock, row: BlockRow, axes: dict) -> None:
         if row.value_col:
@@ -242,11 +243,22 @@ class CopyResolver:
             and (item.scale_factor is None or item.unit.currency is None)
         ):
             return
-        chain = _proven_sources(cell, self.proven)
+        chain = _proven_sources(cell, self.proven, verified=self._verified)
         if not chain:
             return
         origin = _money_context_origin(chain, self.views, self.cells)
         if origin is not None and origin in self.cells and cell in self.cells:
+            # The suffix has already passed the full currency, scale, cache,
+            # format and cycle checks. Only a complete money unit proves that
+            # every hop up to it accepts the same denomination. Keep checking
+            # the immediate source, the origin itself and everything after it.
+            if origin != chain[0]:
+                unit = _published_unit(self.views, origin)
+                if unit and unit[0] == "money" and unit[3] is not None:
+                    for hop in chain:
+                        if hop == origin:
+                            break
+                        self._verified[hop] = origin
             inherit_copy_unit(
                 item, row, self.cells[cell], self.views.get(origin, ()), self.cells[origin],
             )

@@ -44,8 +44,14 @@ class CopyPoint:
     scale_factor: int | None
 
 
-def _proven_sources(start: str, proven: dict[str, str]) -> list[str] | None:
-    """Return the full confirmed path, or None if it enters a cycle."""
+def _proven_sources(
+    start: str, proven: dict[str, str], *, verified: dict[str, str] | None = None,
+) -> list[str] | None:
+    """Walk selected links, keeping the immediate source and rejecting cycles.
+
+    A resolver can skip a previously checked stretch to its money origin.
+    Structural callers always inspect the full path.
+    """
     seen = {start}
     chain: list[str] = []
     current = proven.get(start)
@@ -54,7 +60,10 @@ def _proven_sources(start: str, proven: dict[str, str]) -> list[str] | None:
             return None
         seen.add(current)
         chain.append(current)
-        current = proven.get(current)
+        if verified and current in verified:
+            current = verified[current]
+        else:
+            current = proven.get(current)
     return chain
 
 
