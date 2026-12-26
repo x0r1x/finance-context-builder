@@ -14,6 +14,7 @@ from itertools import groupby, islice, pairwise
 from typing import NamedTuple
 
 from finance_context.layout.cells import _is_number, _text
+from finance_context.layout.one_time import is_one_time_header
 from finance_context.layout.periods import classify_header
 from finance_context.layout.row_continuation import _forward_calendar, body_name, row_continuation
 from finance_context.layout.rows import (
@@ -76,15 +77,17 @@ def _caption_candidate(c, date1904):
 
 def _captions(cells, name_headers, date1904, enclosed):
     labels = {int(c["col"]) for c in cells if _named(c, name_headers)} | set(enclosed)
-    units = {
-        int(c["col"])
-        for c in cells
-        if isinstance(c.get("cached_value"), str)
-        and c["cached_value"][:1].isalpha()
-        and not c.get("hidden")
-        and _role(c["cached_value"]) == "unit"
-    }
-    if not labels and not units:
+    units, scalars = set(), set()
+    for cell in cells:
+        text = cell.get("cached_value")
+        if not isinstance(text, str) or cell.get("hidden"):
+            continue
+        if text[:1].isalpha() and _role(text) == "unit":
+            units.add(int(cell["col"]))
+        elif is_one_time_header(text):
+            scalars.add(int(cell["col"]))
+    fields = units | scalars
+    if not labels and not fields:
         return []
     ordered = sorted((c for c in cells if _populated(c)), key=lambda c: int(c["col"]))
     # An existing name declaration governs ALL structural fields up to its
@@ -100,7 +103,9 @@ def _captions(cells, name_headers, date1904, enclosed):
             hit = classify_header(text)
             if (hit and hit.kind == "period") or _role(text) == "value":
                 active_name = False
-        if not active_name and int(right["col"]) in units:
+        # A one-time field, like Unit, follows the name. Keep it in the
+        # stub for value extraction, never infer it as the name before Unit.
+        if not active_name and col not in fields and int(right["col"]) in fields:
             if _caption_candidate(left, date1904):
                 labels.add(col)
                 active_name = True
