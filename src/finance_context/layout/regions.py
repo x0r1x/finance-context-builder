@@ -13,7 +13,7 @@ from functools import lru_cache
 from itertools import groupby, islice, pairwise
 from typing import NamedTuple
 
-from finance_context.layout.cells import _is_number, _text
+from finance_context.layout.cells import _is_number, _populated, _text
 from finance_context.layout.one_time import is_one_time_header
 from finance_context.layout.periods import classify_header
 from finance_context.layout.row_continuation import _forward_calendar, body_name, row_continuation
@@ -119,14 +119,18 @@ def _captions(cells, name_headers, date1904, enclosed):
     groups = []
     for index, c in enumerate(ordered):
         if int(c["col"]) in labels:
-            # Keep a leading attribute with its name even when the ruler
-            # occupies a later header level. It is not a declared row unit.
+            # Keep a leading unit or contract currency with its name even
+            # across a note. A note alone cannot move the table boundary.
             preceding = index
-            if index and (
-                int(ordered[index - 1]["col"]) in units
-                or contract_currency(_text(ordered[index - 1], date1904) or "")
+            while preceding and int(ordered[preceding - 1]["col"]) in notes:
+                preceding -= 1
+            if preceding and (
+                int(ordered[preceding - 1]["col"]) in units
+                or contract_currency(_text(ordered[preceding - 1], date1904) or "")
             ):
                 preceding -= 1
+            else:
+                preceding = index
             groups.append((preceding, index))
     return [
         (ordered[begin : (groups[n + 1][0] if n + 1 < len(groups) else len(ordered))], ordered[idx])
@@ -262,12 +266,6 @@ def _headings(by_row, date1904, name_headers):
         if not defer:
             previous = row
     return sorted(result)
-
-
-def _populated(c):
-    return (
-        c.get("cached_value") not in (None, "") or c.get("formula_raw") or c.get("formula_template")
-    )
 
 
 def _measure_rows(header, by_row, rows, end, date1904, *, after=0):

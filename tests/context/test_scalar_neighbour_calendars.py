@@ -97,6 +97,10 @@ def test_parallel_calendars_match_isolated_tables(
         put(budget, left + 2, 16, tr("Договор аренды", "Lease signed"))
     isolated = _facts(border + budget) | _facts(suppliers)
     assert _facts(border + budget + suppliers) == isolated == expected
+    put(budget, left + 2, 15, tr("Согласовано", "Approved"))
+    put(budget, left + 2, 17, tr("Платёж в мае", "Due in May"))
+    isolated = _facts(border + budget) | _facts(suppliers)
+    assert _facts(border + budget + suppliers) == isolated == expected
 
 
 @pytest.mark.parametrize("english,shift", [(False, 0), (True, 6)])
@@ -152,3 +156,163 @@ def test_empty_fields_alone_do_not_split_a_continuing_row(title, field, unit):
     assert actual == {
         col + "6": (str(2024 + i), str(11 + i), "USD") for i, col in enumerate("CDKL")
     }
+
+
+@pytest.mark.parametrize("en,shift", [(False, 0), (True, 4)])
+@pytest.mark.parametrize("columns", ["lnou", "lonu", "luno", "ulno", "unlo"])
+def test_note_is_local_to_its_own_field_on_a_formula_row(en, shift, columns):
+    def addr(key, n):
+        return index_to_col(9 + shift + columns.index(key)) + str(n + shift)
+
+    unit = "RUB thousands" if en else "тыс. руб."
+    label = "Warehouse launch" if en else "Ввод склада"
+    cells = []
+    for key, title, payment, rent in (
+        ("l", "Branch costs" if en else "Расходы сети", label, "Rent" if en else "Аренда"),
+        ("u", "Unit" if en else "Ед. изм.", unit, unit),
+        ("n", "Comments" if en else "Прим.", "Agreed" if en else "Согласовано", None),
+        ("o", "Once" if en else "Единовременно", "101", None),
+    ):
+        cells.append(_c("Model", addr(key, 5), title))
+        cells.append(_c("Model", addr(key, 7), payment, formula="=99+2" if key == "o" else None))
+        if rent:
+            cells.append(_c("Model", addr(key, 8), rent))
+    for i in range(3):
+        col = index_to_col(13 + shift + i)
+        cells.append(_c("Model", col + str(5 + shift), str(2031 + i)))
+        cells.append(_c("Model", col + str(8 + shift), str(40 + i)))
+    facts = _facts(cells)
+    assert facts[addr("o", 7)] == (label, "value", "101", "101000", "RUB", 1000)
+    assert len(facts) == 4
+    other = [
+        _c("Model", col + str(row + shift), text)
+        for row, values in [
+            (5, ("Item", "Unit", "2026", "2027")),
+            (7, ("Delivery", "EUR", "25", "26")),
+            (8, ("Transport", "EUR", "31", "32")),
+        ]
+        for col, text in zip("ABCD", values, strict=True)
+    ]
+    assert _facts(other + cells) == _facts(other) | facts
+
+
+@pytest.mark.parametrize(
+    "extra",
+    [
+        _c("Model", "B4", "0"),
+        _c("Model", "B4", None, formula="=F3"),
+        _c("Model", "D4", "Не согласовано"),
+        _c("Model", "E4", "11"),
+        _c("Model", "F4", None, formula="=G4", hidden=True),
+    ],
+)
+def test_a_declared_note_does_not_exempt_another_input(extra):
+    from finance_context.layout.one_time import OneTimeField
+
+    field = OneTimeField(2, 3, "Разово", frozenset({6, 7}), (), frozenset({2}))
+    row = [_c("Model", "A4", "Подключение"), _c("Model", "C4", "48")]
+    if extra["col"] != 2:
+        row.append(_c("Model", "B4", "Оплата в мае"))
+    assert not field.single_value([*row, extra], 1, False)
+
+
+def _linked_calendars(en, shift, fields, filled):
+    def addr(col, row):
+        return index_to_col(col + shift) + str(row + shift)
+
+    cells = []
+    unit, rub = ("Units", "RUB thousands") if en else ("Ед. изм.", "тыс. руб.")
+    names = ("Sales", "Rent") if en else ("Выручка", "Аренда")
+    for col, title in (
+        (1, "Item" if en else "Статья"), (2, unit), (3, "2025"), (4, "2026"),
+        (7, "Forecast method" if en else "Методика прогноза"),
+        (8, "Note" if en else "Примечание"), (11, "2027"), (12, "2028"),
+    ):
+        cells.append(_c("Model", addr(col, 3), title))
+    if fields in ("once", "both"):
+        cells.append(_c("Model", addr(9, 3), "One-off" if en else "Разово"))
+    if fields in ("unit", "both"):
+        cells.append(_c("Model", addr(10, 3), unit))
+    for row, name in enumerate(names, 5):
+        value = 35 if row == 5 else 18
+        cells.extend([
+            _c("Model", addr(1, row), name),
+            _c("Model", addr(2, row), rub),
+            _c("Model", addr(3, row), str(value)),
+            _c("Model", addr(4, row), str(value + 3)),
+            _c("Model", addr(11, row), str(value + 5), formula=f"={addr(4, row)}+2"),
+            _c("Model", addr(12, row), str(value + 9), formula=f"={addr(11, row)}+4"),
+        ])
+    cells.append(_c("Model", addr(7, 5), "Indexation" if en else "Индексация"))
+    if filled:
+        cells.append(_c("Model", addr(7, 6), "Contractual" if en else "По договору"))
+    return cells, names, addr
+
+
+@pytest.mark.parametrize("en,shift", [(False, 0), (True, 4)])
+@pytest.mark.parametrize("fields", ["once", "unit", "both", "none"])
+@pytest.mark.parametrize("filled", [False, True])
+def test_inferred_annotation_preserves_linked_calendars(en, shift, fields, filled):
+    cells, names, addr = _linked_calendars(en, shift, fields, filled)
+    title = next(c for c in cells if c["addr"] == addr(7, 3))
+    if fields == "both":
+        title["cached_value"] = "Estimation approach" if en else "Способ расчёта"
+    elif fields == "unit" and not filled:
+        title["cached_value"] = "Pricing basis" if en else "База для индексации"
+    facts, warnings = _observed(cells)
+    assert not warnings and len(facts) == 8
+    for row, name in enumerate(names, 5):
+        first = facts[addr(3, row)][1]
+        values = (35, 38, 40, 44) if row == 5 else (18, 21, 23, 27)
+        for i, col in enumerate((3, 4, 11, 12)):
+            label, o = facts[addr(col, row)]
+            assert (label, o.row_key, o.period_id) == (name, first.row_key, str(2025 + i))
+            assert (o.value, o.normalized_value, o.unit.currency, o.scale_factor) == (
+                str(values[i]), str(1000 * values[i]), "RUB", 1000,
+            )
+
+
+@pytest.mark.parametrize("en,shift", [(False, 0), (True, 2)])
+@pytest.mark.parametrize(
+    "variant",
+    ["names", "label", "category", "unit", "payment", "backward", "cross", "typed", "single"],
+)
+def test_independent_calendar_keeps_its_local_names(en, shift, variant):
+    cells, _, addr = _linked_calendars(en, shift, "both", True)
+    source = {c["addr"]: c for c in cells}
+    title = "Forecast method" if en else "Методика прогноза"
+    names = ("Rent provision", "Tax provision") if en else ("Резерв аренды", "Резерв по налогам")
+    if variant == "names":
+        title = "Provisions" if en else "Резервы"
+    elif variant == "label":
+        title = "Item" if en else "Статья"
+    elif variant == "category":
+        title = "Provision type" if en else "Вид резерва"
+    elif variant == "unit":
+        for row in (5, 6):
+            cells.append(_c("Model", addr(10, row), "EUR"))
+    elif variant == "payment":
+        cells.append(_c("Model", addr(7, 8), "Deposit" if en else "Депозит"))
+        cells.append(_c("Model", addr(9, 8), "22"))
+    elif variant == "backward":
+        for col, year in [(11, "2022"), (12, "2023")]:
+            source[addr(col, 3)]["cached_value"] = year
+    elif variant == "cross":
+        source[addr(11, 6)]["formula_raw"] = f"={addr(4, 5)}-15"
+    elif variant == "typed":
+        source[addr(11, 6)]["formula_raw"] = None
+    elif variant == "single":
+        cells = [c for c in cells if c["row"] != 6 + shift]
+    source[addr(7, 3)]["cached_value"] = title
+    for row, name in enumerate(names, 5):
+        source[addr(7, row)]["cached_value"] = name
+    facts, _ = _observed(cells)
+    for row in (5,) if variant == "single" else (5, 6):
+        for col in (11, 12):
+            label, o = facts[addr(col, row)]
+            assert label == names[row - 5]
+            assert o.row_key != facts[addr(3, row)][1].row_key
+            assert o.period_id == source[addr(col, 3)]["cached_value"]
+            assert o.unit.currency == ("EUR" if variant == "unit" else None)
+    if variant == "payment":
+        assert facts[addr(9, 8)][1].period_id == "value"

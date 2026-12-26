@@ -199,6 +199,15 @@ def _cell_covering(row_cells: list[dict], col: int) -> dict | None:
     return covered.get(col)
 
 
+def _populated(cell: dict) -> bool:
+    """Include formulas whose cached result is absent or empty."""
+    return bool(
+        cell.get("cached_value") not in (None, "")
+        or cell.get("formula_raw")
+        or cell.get("formula_template")
+    )
+
+
 def _text(cell: dict, date1904: bool = False) -> str | None:
     return display_cell_text(
         cell.get("cached_value") if cell.get("cached_value") is not None else None,

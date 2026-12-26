@@ -1,18 +1,19 @@
 """Identify the owner of amounts under a second calendar.
 
 An empty repeated name field can continue aligned rows with typed amounts.
-A populated scenario annotation needs stronger proof: a common parent and
-a formula chain back to the same source row.
+Populated annotations need a formula chain back to the same source row
+and evidence that the second calendar has no independent measure.
 """
 
 import re
 from itertools import pairwise
 
-from finance_context.layout.cells import _is_number, _text
+from finance_context.layout.cells import _is_number, _populated, _text
 from finance_context.layout.format_words import searcher
 from finance_context.layout.formulas_shape import _ast_for
+from finance_context.layout.one_time import is_one_time_header
 from finance_context.layout.periods import calendar_position, classify_header
-from finance_context.layout.rows import _label_piece
+from finance_context.layout.rows import _is_category_field, _label_piece
 from finance_context.layout.units import (
     contract_currency,
     is_measure_value,
@@ -31,6 +32,9 @@ _SCENARIO = searcher(
         "forecast",
         "case",
     )
+)
+_METHOD = searcher(
+    ("метод", "методика", "способ", "подход", "методология", "method", "methodology", "approach")
 )
 _PARTY = searcher(
     (
@@ -74,8 +78,11 @@ def _direct_columns(node, sheet, row):
 
 def body_name(header, cells, date1904):
     """Use the whole local name span, including indented labels."""
+    # A unit and optional notes to the left belong to this table, but
+    # cannot supply the name. A merged title still allows outdents.
+    start = header.label if header.start in header.unit_cols else header.start
     for cell in cells:
-        if cell.get("hidden") or not header.start <= int(cell["col"]) <= header.label_end:
+        if cell.get("hidden") or not start <= int(cell["col"]) <= header.label_end:
             continue
         label = _label_piece(cell, date1904)
         if label and not is_unit_text(label):
@@ -96,6 +103,15 @@ def _party_field(text):
     return False
 
 
+def _stub_captions(header, band, date1904):
+    return {
+        int(c["col"]): (_text(c, date1904) or "").strip().casefold()
+        for r in range(header.caption_row, header.row + 1)
+        for c in band.get(r, ())
+        if header.start <= int(c["col"]) < header.values[0] and not c.get("hidden")
+    }
+
+
 def _contract_attributes(header, band, date1904, titles):
     """Only a scenario can treat a supplier and contract currency as annotations.
 
@@ -108,12 +124,7 @@ def _contract_attributes(header, band, date1904, titles):
     # etc.) makes the local denomination material to the amount.
     if any(names_currency(t) for t in titles):
         return set()
-    captions = {
-        int(c["col"]): (_text(c, date1904) or "").strip().casefold()
-        for r in range(header.caption_row, header.row + 1)
-        for c in band.get(r, ())
-        if header.start <= int(c["col"]) < header.values[0] and not c.get("hidden")
-    }
+    captions = _stub_captions(header, band, date1904)
     if not _party_field(captions.get(header.label, "")):
         return set()
     return {col for col, text in captions.items() if contract_currency(text)}
@@ -138,16 +149,32 @@ def _header_band(left, right, band, rows):
     # under the earlier ruler proves that its own body has already begun.
     early, late = sorted((left, right), key=lambda h: h.row)
     return not any(
-        int(c["col"]) in early.values
-        and (
-            c.get("cached_value") not in (None, "")
-            or c.get("formula_raw")
-            or c.get("formula_template")
-        )
+        int(c["col"]) in early.values and _populated(c)
         for r in rows
         if early.row < r <= late.row
         for c in band[r]
     )
+
+
+def _annotation_caption(header, band, rows, date1904):
+    """An inferred field may be descriptive if the local measure fields are unused."""
+    captions = _stub_captions(header, band, date1904)
+    label = captions.get(header.label, "")
+    if not label or _is_category_field(label) or is_one_time_header(label):
+        return None
+    fields = set(header.unit_cols) | {
+        col for col, text in captions.items() if is_one_time_header(text)
+    }
+    # A separate row can contain just the one-time payment. Check the
+    # whole local body, including hidden inputs and formulas without caches.
+    if any(
+        int(c["col"]) in fields and _populated(c)
+        for r in rows
+        if r > header.row
+        for c in band[r]
+    ):
+        return None
+    return label
 
 
 def row_continuation(left, right, band, rows, date1904, *, previous=()):
@@ -160,9 +187,8 @@ def row_continuation(left, right, band, rows, date1904, *, previous=()):
     # The immediate neighbour establishes adjacency and calendar order.
     # The first band retains the row name and unit across repeated stubs.
     owner = previous[0] if previous else left
-    if right.unit_cols:
-        return False
-    if not left.declared or not (right.declared or right.enclosed):
+    inferred = not (right.declared or right.enclosed)
+    if not left.declared or (right.unit_cols and not inferred):
         return False
     if not _header_band(left, right, band, rows) or not _forward_calendar(
         left, right, band, date1904
@@ -183,12 +209,18 @@ def row_continuation(left, right, band, rows, date1904, *, previous=()):
                 if isinstance(title, str) and not c.get("hidden"):
                     titles.append(title)
     attributes = _contract_attributes(right, band, date1904, titles)
+    # An unscoped attribute before empty payment/unit fields has no
+    # schema of its own. Still require the stronger, multi-row formula
+    # proof below. An explicit name, category or local title takes priority.
+    caption = _annotation_caption(right, band, rows, date1904) if inferred else None
+    if inferred and (titles or not caption):
+        return False
     # For an ordinary repeated stub the evidence is in the body. A
     # separate local title or a bespoke field needs the stronger proof.
     aligned = right.declared and not attributes and (
         not right.enclosed or any(_SCENARIO.search(t) for t in titles)
     )
-    if not aligned and not any(
+    if not aligned and not inferred and not any(
         not c.get("hidden")
         and isinstance(c.get("cached_value"), str)
         and int(c["col"]) <= owner.label
@@ -202,6 +234,7 @@ def row_continuation(left, right, band, rows, date1904, *, previous=()):
     if not attributes and any(m.unit for m in measures):
         return False
     seen_names = set()
+    fully_named = True
     for r in rows:
         if r <= max(left.row, right.row):
             continue
@@ -222,7 +255,9 @@ def row_continuation(left, right, band, rows, date1904, *, previous=()):
         # Once it names a measured row, even a direct same-row reference
         # expresses a dependency between two independently named measures.
         local_name = body_name(right, band[r], date1904)
-        if local_name and not attributes:
+        if not local_name:
+            fully_named = False
+        if local_name and not attributes and not inferred:
             return False
         # A caption does not turn currency or scale into neutral metadata.
         # Only a scoped contract currency can belong to the counterparty.
@@ -297,4 +332,9 @@ def row_continuation(left, right, band, rows, date1904, *, previous=()):
                 return False
             rooted.add(int(c["col"]))
         seen_names.add(name)
+    # Complete local names normally indicate another table, even when
+    # every amount references the same row. A calculation method describes
+    # the formula instead, and can be filled in on every forecast row.
+    if caption and fully_named and not _METHOD.search(caption):
+        return False
     return bool(seen_names) if aligned else len(seen_names) > 1

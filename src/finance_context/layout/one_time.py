@@ -5,7 +5,7 @@ from __future__ import annotations
 from collections import defaultdict
 from dataclasses import dataclass, replace
 
-from finance_context.layout.cells import _is_number, _text
+from finance_context.layout.cells import _is_number, _populated, _text
 from finance_context.layout.models import Axis, AxisHeader, Block, RowCell
 from finance_context.layout.rows import _caption_role, _outline_level
 from finance_context.layout.units import is_measure_value, is_unit_text
@@ -26,6 +26,7 @@ class OneTimeField:
     title: str
     periods: frozenset[int]
     units: tuple[tuple[int, str], ...]
+    notes: frozenset[int] = frozenset()
 
     def single_value(self, cells, label_col, date1904):
         """The field is populated; the named row has no other input in its own lane."""
@@ -37,11 +38,7 @@ class OneTimeField:
             k = int(cell["col"])
             if k not in declared and not label_col < k <= max(self.periods):
                 continue
-            if k in self.periods and (
-                cell.get("cached_value") not in (None, "")
-                or cell.get("formula_raw")
-                or cell.get("formula_template")
-            ):
+            if k in self.periods and _populated(cell):
                 # Hidden periods and formulas lacking a cache are not empty
                 # cells. Preserve the ordinary timeline and its evidence.
                 return False
@@ -50,6 +47,10 @@ class OneTimeField:
             value = _text(cell, date1904)
             if k == self.column:
                 present = _is_number(value or "")
+            elif k in self.notes and value and not _is_number(str(cell["cached_value"])):
+                # A text note in this table is neither a second input nor
+                # a measure. Numeric cells and uncached formulas still veto.
+                continue
             elif value or cell.get("formula_raw") or cell.get("formula_template"):
                 # Only an explicit unit field can qualify a longer description.
                 if not (is_measure_value(value) if k in declared else is_unit_text(value)):
@@ -75,6 +76,7 @@ class OneTimeField:
                 if c.role == "unit"
                 and label_col < c.col < min(self.periods)
                 and c.col != self.column
+                and c.col not in self.notes
             ]
         return replace(
             row,
@@ -104,11 +106,13 @@ def declared_field(group, columns, local):
     if len(marks) != 1:
         return None
     col, mark = marks[0]
-    units = tuple((k, v) for k, v in stub.items() if _caption_role(v) == "unit")
+    roles = {k: _caption_role(v) for k, v in stub.items()}
+    units = tuple((k, stub[k]) for k, role in roles.items() if role == "unit")
+    notes = frozenset(k for k, role in roles.items() if role == "note")
     # Every actual/forecast ruler attached to this owner has a claim.
     # A scalar-only projection may never remove a populated period on a
     # later ruler. Independent tables have already been partitioned.
-    return OneTimeField(h, col, mark, frozenset(columns), units)
+    return OneTimeField(h, col, mark, frozenset(columns), units, notes)
 
 
 def _physical_scope(row, rows, local, field, own):
@@ -140,11 +144,7 @@ def _physical_scope(row, rows, local, field, own):
         )
         measured = any(
             (int(c["col"]) in field.periods or int(c["col"]) == field.column)
-            and (
-                c.get("cached_value") not in (None, "")
-                or c.get("formula_raw")
-                or c.get("formula_template")
-            )
+            and _populated(c)
             for c in sources
         )
         if parent.row in own or (parent.kind == "abstract" and explicitly_grouped and not measured):
