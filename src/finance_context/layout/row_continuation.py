@@ -61,6 +61,10 @@ def _direct_columns(node, sheet, row):
             cols.add(n["col"])
         elif op == "bin" and n.get("kind") in {"+", "-", "*", "/", "^"}:
             stack.extend((n["left"], n["right"]))
+        elif op == "func" and n["name"].casefold() == "sum" and n["args"]:
+            # SUM of explicit operands is addition. Every term still has
+            # to pass the same row, sheet and dependency checks.
+            stack.extend(n["args"])
         elif op in {"percent", "unary"}:
             stack.append(n["expr"])
         elif op != "num":
@@ -146,13 +150,16 @@ def _header_band(left, right, band, rows):
     )
 
 
-def row_continuation(left, right, band, rows, date1904):
+def row_continuation(left, right, band, rows, date1904, *, previous=()):
     """Prove continuity only if no independent measurement schema contradicts it."""
     from finance_context.context.measure import parse_measure
 
     # A conversion or ratio is a dependency, not a continuation of the
     # source measure. A real measurement unit field belongs to this local
     # table; an auxiliary text/currency attribute does not define its units.
+    # The immediate neighbour establishes adjacency and calendar order.
+    # The first band retains the row name and unit across repeated stubs.
+    owner = previous[0] if previous else left
     if right.unit_cols:
         return False
     if not left.declared or not (right.declared or right.enclosed):
@@ -167,7 +174,11 @@ def row_continuation(left, right, band, rows, date1904):
             break
         for c in band[r]:
             start, end = int(c["col"]), c.get("merge_end_col") or int(c["col"])
-            if right.start <= start <= right.values[-1] and end >= right.values[0]:
+            # Above the local field, an unmerged unit caption can govern
+            # the whole panel. A common title starting to the left cannot.
+            if right.start <= start <= right.values[-1] and (
+                r < right.caption_row or end >= right.values[0]
+            ):
                 title = c.get("cached_value")
                 if isinstance(title, str) and not c.get("hidden"):
                     titles.append(title)
@@ -180,7 +191,7 @@ def row_continuation(left, right, band, rows, date1904):
     if not aligned and not any(
         not c.get("hidden")
         and isinstance(c.get("cached_value"), str)
-        and int(c["col"]) <= left.label
+        and int(c["col"]) <= owner.label
         and (c.get("merge_end_col") or 0) >= right.values[-1]
         for r in rows
         if r < min(left.caption_row, right.caption_row)
@@ -232,12 +243,13 @@ def row_continuation(left, right, band, rows, date1904):
                 if party_seen or not right.label <= col <= right.label_end:
                     return False
                 party_seen = True
-        name = body_name(left, band[r], date1904)
+        name = body_name(owner, band[r], date1904)
         if not name:
             return False  # A standalone body row is evidence for another table.
         rooted = {
             col
-            for col in left.values
+            for panel in (*previous, left)
+            for col in panel.values
             if (c := by_col.get(col))
             and (
                 c.get("formula_raw")
@@ -245,14 +257,14 @@ def row_continuation(left, right, band, rows, date1904):
                 or _is_number(_text(c, date1904) or "")
             )
         }
-        if not rooted:
+        if rooted.isdisjoint(owner.values):
             return False
         # Also honour units explicitly declared in the receiving cells'
         # numeric formats or in their own report title (even without Unit).
         # Never infer measure from an arbitrary supplier/contract attribute.
         left_units = [
             str(by_col[c]["cached_value"])
-            for c in left.unit_cols
+            for c in owner.unit_cols
             if c in by_col and by_col[c].get("cached_value")
         ]
         source_unit = parse_measure(

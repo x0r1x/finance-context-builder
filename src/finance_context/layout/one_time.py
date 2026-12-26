@@ -8,7 +8,7 @@ from dataclasses import dataclass, replace
 from finance_context.layout.cells import _is_number, _text
 from finance_context.layout.models import Axis, AxisHeader, Block, RowCell
 from finance_context.layout.rows import _caption_role, _outline_level
-from finance_context.layout.units import is_unit_text
+from finance_context.layout.units import is_measure_value, is_unit_text
 
 _SCALAR_HEADERS = frozenset(
     {"единожды", "единовременно", "однократно", "разово", "once", "one-off", "one-time"}
@@ -27,10 +27,11 @@ class OneTimeField:
         """The field is populated; the named row has no other input in its own lane."""
         if not 0 < label_col < self.column:
             return False
+        declared = dict(self.units)
         present = False
         for cell in cells:
             k = int(cell["col"])
-            if not label_col < k <= max(self.periods):
+            if k not in declared and not label_col < k <= max(self.periods):
                 continue
             if k in self.periods and (
                 cell.get("cached_value") not in (None, "")
@@ -45,23 +46,23 @@ class OneTimeField:
             value = _text(cell, date1904)
             if k == self.column:
                 present = _is_number(value or "")
-            elif (value or cell.get("formula_raw") or cell.get("formula_template")) and (
-                k in self.periods or not is_unit_text(value)
-            ):
-                return False
+            elif value or cell.get("formula_raw") or cell.get("formula_template"):
+                # Only an explicit unit field can qualify a longer description.
+                if not (is_measure_value(value) if k in declared else is_unit_text(value)):
+                    return False
         return present
 
     def value_row(self, row, cells, label_col, date1904):
         if not row.label or not self.single_value(cells, label_col, date1904):
             return None
-        declared = {k: title for k, title in self.units if k > label_col}
+        declared = dict(self.units)
         if declared:
             units = [
                 RowCell(col=k, role="unit", header=declared[k])
                 for c in cells
                 if (k := int(c["col"])) in declared
                 and not c.get("hidden")
-                and is_unit_text(_text(c, date1904))
+                and is_measure_value(_text(c, date1904))
             ]
         else:
             units = [

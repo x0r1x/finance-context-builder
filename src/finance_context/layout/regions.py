@@ -10,7 +10,7 @@ from __future__ import annotations
 from bisect import bisect_left, bisect_right
 from collections import defaultdict
 from functools import lru_cache
-from itertools import islice, pairwise
+from itertools import groupby, islice, pairwise
 from typing import NamedTuple
 
 from finance_context.layout.cells import _is_number, _text
@@ -22,7 +22,7 @@ from finance_context.layout.rows import (
     _is_name_header,
     _label_piece,
 )
-from finance_context.layout.units import contract_currency, is_unit_text
+from finance_context.layout.units import contract_currency, is_measure_value, is_unit_text
 
 
 class _Heading(NamedTuple):
@@ -279,20 +279,40 @@ def _body(header, by_row, rows, end, date1904, *, after=0):
     return next(_body_rows(header, by_row, rows, end, date1904, after=after), None) is not None
 
 
+def _calendar_stubs(head, captioned, by_row, rows, end, date1904):
+    """Find a single row field between two independently usable calendars."""
+    periods = {
+        col for col in head.values
+        if col in captioned
+        and (hit := classify_header(_text(captioned[col], date1904) or ""))
+        and hit.kind == "period"
+    }
+    runs = [list(group) for _, group in groupby(sorted(captioned), key=periods.__contains__)]
+    for left, gap, right in zip(runs, runs[1:], runs[2:], strict=False):
+        if left[0] not in periods or min(len(left), len(right)) < 2 or len(gap) != 1:
+            continue
+        # A business-specific caption needs aligned names and amounts.
+        # Multiple attributes (e.g. supplier and contract currency) do
+        # not establish an independent name field.
+        col = gap[0]
+        cell = captioned[col]
+        if not _caption_candidate(cell, date1904) or is_measure_value(_text(cell, date1904)):
+            continue
+        probe = head._replace(start=col, label=col, label_end=col, values=tuple(right))
+        if _body(probe, by_row, rows, end, date1904):
+            yield right[0], col
+
+
 def _implicit_stubs(head, by_row, rows, end, date1904):
-    """A repeated, aligned name–unit–amount tuple can identify a neighbouring
-    pane even when its name/units headings were left blank. A calendar gap,
-    note or unaccompanied unit does not establish another owner."""
-    gaps = {right: (left, right) for left, right in pairwise(head.values) if right - left >= 3}
+    """A local name field can be declared by structure or inferred from the body."""
+    gaps = {right: (left, right) for left, right in pairwise(head.values) if right - left >= 2}
     if not gaps:
         return [head]
-    # Local metadata may occupy any number of columns (code, note,
-    # unit, hierarchy). Only a unique non-metadata row name is evidence.
-    # Only a genuinely uncaptioned stub may be inferred from body text.
-    # A populated column caption can describe metadata (e.g. supplier,
-    # source, code); its body paired with a currency is not a second name.
-    captioned = {int(c["col"]) for c in by_row[head.row] if _populated(c)}
+    captioned = {int(c["col"]): c for c in by_row[head.row] if _populated(c)}
     owners = defaultdict(set)
+    for right, col in _calendar_stubs(head, captioned, by_row, rows, end, date1904):
+        owners[right].add(col)
+    # A genuinely uncaptioned field also needs a unit beside the name.
     for i in range(bisect_right(rows, head.row), bisect_left(rows, end)):
         cells = sorted(by_row[rows[i]], key=lambda c: int(c["col"]))
         by_col = {int(c["col"]): c for c in cells if _populated(c)}
@@ -521,19 +541,21 @@ def report_regions(by_row, date1904, name_headers=None, *, check_ownership=None)
         }
         cuts = []
         shared = {}
+        predecessors = {}
         for left, right in pairwise(starts):
             if left not in owners or right not in owners:
                 continue
             if any(h.start < right <= h.values[-1] for h in headers):
                 continue
-            continuations = {
-                (b.row, b.values[0]): (a.row, a.values[0])
-                for b in groups[right]
-                for a in groups[left]
-                if row_continuation(a, b, band, band_rows, date1904)
-            }
-            shared.update(continuations)
-            if not continuations:
+            joined = False
+            for b in groups[right]:
+                for a in groups[left]:
+                    previous = predecessors.get(a, ())
+                    if row_continuation(a, b, band, band_rows, date1904, previous=previous):
+                        predecessors[b] = (*previous, a)
+                        shared[b.row, b.values[0]] = (a.row, a.values[0])
+                        joined = True
+            if not joined:
                 cuts.append(right)
                 if check_ownership is not None:
                     check_ownership.update(
