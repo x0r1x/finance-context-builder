@@ -6,7 +6,6 @@ from pathlib import Path
 
 from finance_context.context.assemble import _display_scales, _non_monetary_row_label
 from finance_context.context.measure import (
-    _NEGATED_SCALE,
     _format_has_dimension_marker,
     _has_percent_operator,
     _number_format_currencies,
@@ -15,6 +14,7 @@ from finance_context.context.measure import (
     format_named_scales,
     has_currency_pair,
     is_physical_unit_caption,
+    negated_unit,
     parse_measure,
 )
 from finance_context.context.series import excludes_measure, normalize_value, scale_factor_for
@@ -119,7 +119,7 @@ def _compatible(
             continue
         measure = parse_measure(cell.cached_value)
         if (
-            _NEGATED_SCALE.fullmatch(cell.cached_value.strip())
+            negated_unit(cell.cached_value)
             or is_physical_unit_caption(
                 annotated_unit_caption(cell.cached_value) or cell.cached_value
             )
@@ -205,7 +205,11 @@ def inherit_copy_unit(
                 return
         elif any(
             not has_currency_pair(row.label)
-            and not any(c.role == "unit" and has_currency_pair(c.cached_value) for c in row.cells)
+            and not any(
+                c.role == "unit"
+                and has_currency_pair(annotated_unit_caption(c.cached_value) or c.cached_value)
+                for c in row.cells
+            )
             for _, row in viewed
         ):
             return

@@ -101,7 +101,7 @@ _FIELD_CURRENCY = (
 _FIELD_SCALE = rf"(?:{_LOCAL_MULTIPLIER}|{_SCALE_TOKEN}|(?:тысяч|миллион|миллиард)ах)\.?"
 _NEGATED_SCALE = re.compile(
     rf"\b(?:не\s+(?:в\s+)?|not\s+(?:in\s+)?)(?:{_FIELD_CURRENCY}\s+)?"
-    rf"{_FIELD_SCALE}(?:\s+{_FIELD_CURRENCY})?(?!\w)",
+    rf"{_FIELD_SCALE}(?:\s*{_FIELD_CURRENCY})?(?!\w)",
     re.I,
 )
 _MONEY_FIELD = re.compile(
@@ -314,7 +314,7 @@ def compound_measure(text: str) -> Measure | None:
 
 
 def _parse_text(text: str) -> Measure:
-    if not text.strip() or _NEGATED_SCALE.fullmatch(text.strip()):
+    if not text.strip() or negated_unit(text):
         return Measure()
     if compound := compound_measure(text.strip()):
         return compound
@@ -377,6 +377,8 @@ def unit_caption(text: str | None) -> str | None:
     if blob.casefold() == "index":
         return blob
     stripped = _PER_ANNUM_SUFFIX.sub("", blob).strip()
+    if stripped.endswith("/"):
+        return blob  # Keep the denominator in «USD/p.a.».
     if not stripped or stripped.casefold() in {"p.a.", "p.a", "pa", "per annum"}:
         return None
     return stripped
@@ -553,10 +555,19 @@ def is_iso_unit_caption(text: str | None) -> bool:
     )
 
 
+def negated_unit(text: str) -> bool:
+    """A denial may have a note, just like an affirmative unit field."""
+    prefix, marker, note = text.strip().partition("(")
+    return bool((not marker or note.endswith(")")) and _NEGATED_SCALE.fullmatch(prefix.strip()))
+
+
 def is_money_field(text: str) -> bool:
     # A denial in a dedicated unit field still belongs to that field.
     # Keep it available to block the banner without asserting a new unit.
-    return bool(_MONEY_FIELD.fullmatch(text.strip()) or _NEGATED_SCALE.fullmatch(text.strip()))
+    amount, comma, denial = text.partition(",")
+    if comma and negated_unit(denial):
+        text = amount
+    return bool(_MONEY_FIELD.fullmatch(text.strip()) or negated_unit(text))
 
 
 def _iso_scale(text: str) -> str | None:

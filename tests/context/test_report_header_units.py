@@ -2374,6 +2374,12 @@ def test_pair_publication(tmp_path: Path, stream: bool, monkeypatch: pytest.Monk
     add("Income", "money", "USD", 1, unit="USD/q")
     add("Fuel price", "price", "EUR", 1, unit="EUR/MWh")
     add("Other income", "money", "RUB", 1000, unit="RUB ths.")
+    add("Выручка за месяц", "money", "RUB", 1000, unit="тыс. руб. в месяц")
+    add("Annual expenses", "money", "USD", 1, unit="USD per annum")
+    add("Maintenance costs", "money", "USD", 1, unit="USD/p.a.")
+    add("Аванс", "money", "RUB", 1, unit="руб., не в тыс. руб.")
+    add("Other cost", "money", "USD", 1, unit="USD, not in thousands")
+    add("Close", "ratio", unit="RUB per USD (closing)")
     for label, kind in PAIR_CASES:
         add(label, kind)
     add("Соседняя сумма", "money", "RUB", 1000)
@@ -2394,6 +2400,8 @@ def test_pair_publication(tmp_path: Path, stream: bool, monkeypatch: pytest.Monk
         *[CellSpec(f"{col}12", "90", formula=f"Plan!{col}17") for col in "DEF"],
         _text("B13", "Other amount"),
         *[CellSpec(f"{col}13", "90", formula=f"Plan!{col}17", style=1) for col in "DEF"],
+        _text("B14", "Closing rate"),
+        *[CellSpec(f"{col}14", "90", formula=f"Plan!{col}24") for col in "DEF"],
     ])
     rate = SheetSpec("Rates", [
         *_ruler(8, "A", "EFG"), _text("A9", "Курс EUR/CHF"),
@@ -2455,6 +2463,7 @@ def test_pair_publication(tmp_path: Path, stream: bool, monkeypatch: pytest.Monk
             assert item["unit"]["currency"] is None
             assert item["scale_factor"] is None
         keys = [rows[name]["row_key"] for name in ("Перепродажа", "Purchase price", "Other amount")]
+        keys.append(rows["Closing rate"]["row_key"])
         response = client.get(uri, params={"row_key": keys})
         response.raise_for_status()
         points = {o["source"]["cell"]: o for o in response.json()["observations"]}
@@ -2466,6 +2475,7 @@ def test_pair_publication(tmp_path: Path, stream: bool, monkeypatch: pytest.Monk
         assert points["D12"]["unit"] == {"kind": "price", "currency": "EUR", "scale": "unit"}
         assert points["D13"]["unit"]["currency"] == "RUB"
         assert points["D13"]["unit"]["kind"] == "money"
+        assert points["D14"]["unit"]["kind"] == "ratio"
 
 
 @pytest.mark.parametrize("stream", [False, True])
@@ -2486,6 +2496,8 @@ def test_local_display_denomination_does_not_rescale_copy(
         (16, "Stale cache", caption, 1),
         (17, "Mixed display", caption, None),
         (18, "Исключение", "не в тыс. руб." if currency == "RUB" else "not in thousands", None),
+        (19, "Налог", "не в тысячах (без НДС)" if currency == "RUB"
+         else "not in thousands (ex. VAT)", None),
     ]:
         cells.append(_text(f"B{n}", name))
         if local:
@@ -2502,6 +2514,9 @@ def test_local_display_denomination_does_not_rescale_copy(
                 value = "123"
             if n == 16:
                 value = "7"
+            if n == 19:
+                formula = f"{col}14"
+                value = "123"
             if n == 17:
                 style = 1 if col == "D" else None
             cells.append(CellSpec(f"{col}{n}", value, formula=formula, style=style))
@@ -2530,7 +2545,7 @@ def test_local_display_denomination_does_not_rescale_copy(
     with TestClient(create_app(settings)) as client:
         response = client.get(
             f"/v1/context-jobs/{_JOB}/observations",
-            params={"row_key": [rows[n]["row_key"] for n in range(9, 19)], "limit": 48},
+            params={"row_key": [rows[n]["row_key"] for n in range(9, 20)], "limit": 48},
         )
         response.raise_for_status()
         points = {o["source"]["cell"]: o for o in response.json()["observations"]}
@@ -2547,3 +2562,5 @@ def test_local_display_denomination_does_not_rescale_copy(
         assert rows[18]["scale_factor"] is None
         assert points[f"{col}18"]["scale_factor"] is None
         assert points[f"{col}18"]["normalized_value"] == value
+        assert points[f"{col}19"]["scale_factor"] is None
+        assert points[f"{col}19"]["normalized_value"] == "123"

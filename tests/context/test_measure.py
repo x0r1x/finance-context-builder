@@ -151,7 +151,7 @@ def test_period_amount_keeps_scale(text, scale) -> None:
 
 @pytest.mark.parametrize("period", [
     "г", "г.", "кв", "кв.", "квартал", "полг.", "полугодие", "сут", "сут.",
-    "q", "Qtr", "qtr.", "quarter", "yr.", "month",
+    "q", "Qtr", "qtr.", "quarter", "yr.", "month", "год.", "quarter.", "p.a.",
 ])
 def test_period_is_not_a_price_denominator(period) -> None:
     from finance_context.layout.units import is_unit_text
@@ -316,7 +316,10 @@ def test_negated_denomination_does_not_multiply(label) -> None:
     assert not is_measure_value(label)
 
 
-@pytest.mark.parametrize("cell", ["не в тыс. руб.", "not in thousands"])
+@pytest.mark.parametrize("cell", [
+    "не в тыс. руб.", "not in thousands", "не в тыс.руб.", "не в тысячах (без НДС)",
+    "not in thousands (ex. VAT)",
+])
 def test_negated_scale_is_only_a_veto_in_a_unit_field(cell) -> None:
     from finance_context.layout.units import is_measure_value, is_unit_text
 
