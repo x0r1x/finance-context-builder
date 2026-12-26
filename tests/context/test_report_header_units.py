@@ -2441,7 +2441,7 @@ def test_pair_publication(tmp_path: Path, stream: bool, monkeypatch: pytest.Monk
         uri = f"/v1/context-jobs/{_JOB}/observations"
         params = {"row_key": key}
         with monkeypatch.context() as old:
-            old.setattr(slices, "_OBSERVATION_REPRESENTATION_VERSION", 14)
+            old.setattr(slices, "_OBSERVATION_REPRESENTATION_VERSION", 15)
             previous = client.get(uri, params=params).headers["etag"]
         response = client.get(uri, params=params, headers={"If-None-Match": previous})
         assert response.status_code == 200
@@ -2466,3 +2466,80 @@ def test_pair_publication(tmp_path: Path, stream: bool, monkeypatch: pytest.Monk
         assert points["D12"]["unit"] == {"kind": "price", "currency": "EUR", "scale": "unit"}
         assert points["D13"]["unit"]["currency"] == "RUB"
         assert points["D13"]["unit"]["kind"] == "money"
+
+
+@pytest.mark.parametrize("stream", [False, True])
+@pytest.mark.parametrize(("currency", "caption"), [("RUB", "тыс. руб."), ("USD", "USD thousand")])
+def test_local_display_denomination_does_not_rescale_copy(
+    tmp_path: Path, stream: bool, currency: str, caption: str,
+) -> None:
+    cells = [_text("E3", caption), *_ruler(8, "B", "DEF"), _text("C8", "Ед. изм.")]
+    raw = ["1234567", "-2345678", "3456789"]
+    for n, name, local, style in [
+        (9, "Поступления", currency, None),
+        (10, "Заголовок", None, 1),
+        (11, "Отчётная сумма", caption, 1),
+        (12, "Пересчёт", caption, None),
+        (13, "Полный номинал", currency, 1),
+        (14, "Stored thousands", caption, 2),
+        (15, "Copied thousands", caption, 3),
+        (16, "Stale cache", caption, 1),
+        (17, "Mixed display", caption, None),
+    ]:
+        cells.append(_text(f"B{n}", name))
+        if local:
+            cells.append(_text(f"C{n}", local))
+        for col, value in zip("DEF", raw, strict=True):
+            formula = f"{col}9"
+            if n == 9:
+                formula = None
+            if n == 12:
+                formula += "/1000"
+                value = str(int(value) / 1000)
+            if n in {14, 15}:
+                formula = None if n == 14 else f"{col}14"
+                value = "123"
+            if n == 16:
+                value = "7"
+            if n == 17:
+                style = 1 if col == "D" else None
+            cells.append(CellSpec(f"{col}{n}", value, formula=formula, style=style))
+    source = build_xlsx(
+        tmp_path / "display.xlsx", sheets=[SheetSpec("Test", cells)],
+        num_formats={164: "#,##0,;[Red](#,##0,)", 165: '0",";0,', 166: r"0\,"},
+        cell_xfs=[0, 164, 165, 166],
+    )
+    settings, dest = _publish_copy_chain(tmp_path, source, stream, columnar=stream)
+    doc = json.loads((dest / "context/context.json").read_text(encoding="utf-8"))
+    rows = {r["row"]: r for b in doc["blocks"] for r in b["rows"]}
+    for n in [9, 10, 11, 12, 13, 17]:
+        assert rows[n]["normalized_values"] == raw
+        assert rows[n]["series"][0]["normalized_values"] == raw
+    assert rows[11]["values"] == raw
+    assert rows[11]["scale_factor"] is None
+    assert rows[11]["hints"]["currency"] == currency
+    assert rows[12]["scale_factor"] == 1000
+    assert rows[13]["scale_factor"] == 1
+    for n in [14, 15]:
+        assert rows[n]["normalized_values"] == ["123000"] * 3
+        assert rows[n]["scale_factor"] == 1000
+    md = (dest / "context/context.md").read_text(encoding="utf-8")
+    line, = [line for line in md.splitlines() if "Отчётная сумма" in line]
+    assert "1234567" in line and "1234567000" not in line and "×1000" not in line
+    with TestClient(create_app(settings)) as client:
+        response = client.get(
+            f"/v1/context-jobs/{_JOB}/observations",
+            params={"row_key": [rows[n]["row_key"] for n in range(9, 18)], "limit": 48},
+        )
+        response.raise_for_status()
+        points = {o["source"]["cell"]: o for o in response.json()["observations"]}
+    for col, value in zip("DEF", raw, strict=True):
+        for n in [9, 10, 11, 12, 13, 17]:
+            assert points[f"{col}{n}"]["normalized_value"] == value
+        item = points[f"{col}11"]
+        assert item["formula"]["text"] == f"{col}9"
+        assert item["value"] == value
+        assert item["unit"] == {"kind": "money", "currency": currency, "scale": "unit"}
+        assert item["scale_factor"] == 1
+        assert points[f"{col}15"]["normalized_value"] == "123000"
+        assert points[f"{col}16"]["scale_factor"] is None

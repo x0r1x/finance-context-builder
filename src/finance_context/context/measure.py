@@ -99,6 +99,10 @@ _FIELD_CURRENCY = (
     r"pounds?|dollars?|euros?)"
 )
 _FIELD_SCALE = rf"(?:{_LOCAL_MULTIPLIER}|{_SCALE_TOKEN}|(?:тысяч|миллион|миллиард)ах)\.?"
+_NEGATED_SCALE = re.compile(
+    rf"\b(?:не\s+(?:в\s+)?|not\s+(?:in\s+)?)(?:{_FIELD_CURRENCY}\s+)?{_FIELD_SCALE}(?!\w)",
+    re.I,
+)
 _MONEY_FIELD = re.compile(
     rf"(?:(?:в|in)\s+)?(?:{_FIELD_SCALE}\s*{_FIELD_CURRENCY}"
     rf"|{_FIELD_CURRENCY}(?:(?:,\s*|\s+)(?:in\s+|в\s+)?{_FIELD_SCALE})?)"
@@ -571,6 +575,7 @@ def _iso_scale(text: str) -> str | None:
 def _named_scales(
     text: str, currency: str | None, *, is_amount_format: bool = False,
 ) -> tuple[str, ...]:
+    text = _NEGATED_SCALE.sub(" ", text)
     blob = text.casefold().strip()
     # The row *is* the multiplier (`Thousand` = 1000), not a scaled amount.
     if not is_amount_format and _MULTIPLIER_WORD.fullmatch(blob):

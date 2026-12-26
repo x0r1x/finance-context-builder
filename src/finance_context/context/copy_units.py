@@ -66,7 +66,9 @@ def copy_caches(path: Path, links: Sequence[FormulaLink]) -> tuple[dict, dict[st
     return by_cell, confirmed
 
 
-def _format_conflicts(fmt: str, cached: str, currency: str, scale: str | None) -> bool:
+def _format_conflicts(
+    fmt: str, cached: str, currency: str, scale: str | None, *, display_only: bool = False,
+) -> bool:
     for section in _observed_numeric_formats(fmt, cached):
         if _parse_format(section).unit in {"ratio", "price"}:
             _LOGGER.info(
@@ -80,7 +82,7 @@ def _format_conflicts(fmt: str, cached: str, currency: str, scale: str | None) -
             or (scales and scales != {scale})
             or _has_percent_operator(section)
             or _format_has_dimension_marker(section)
-            or _display_scales(section)
+            or (_display_scales(section) and not display_only)
         ):
             return True
     return False
@@ -88,6 +90,7 @@ def _format_conflicts(fmt: str, cached: str, currency: str, scale: str | None) -
 
 def _compatible(
     row: BlockRow, cache: dict, currency: str, scale: str | None, factor: int | None,
+    *, copy_target: bool = False,
 ) -> bool:
     hints = row.hints
     if (
@@ -97,6 +100,19 @@ def _compatible(
         or _non_monetary_row_label(row.label)
     ):
         return False
+    number_format = cache.get("number_format") or "General"
+    raw = str(cache.get("cached_value") or "")
+    # An explicit local denomination can describe a scaled *display* of
+    # the source amount. Only a proved copy can supply its storage scale.
+    displayed = (
+        copy_target and factor is not None and row.scale_factor is None
+        and hints.currency == currency and hints.unit == "money"
+        and any(_display_scales(fmt) for fmt in _observed_numeric_formats(number_format, raw))
+        and any(
+            parse_measure(text).scale not in (None, "unit")
+            for text in [row.label, *(c.cached_value for c in row.cells if c.role == "unit")]
+        )
+    )
     for cell in row.cells:
         if cell.role != "unit" or not cell.cached_value:
             continue
@@ -105,12 +121,14 @@ def _compatible(
             is_physical_unit_caption(annotated_unit_caption(cell.cached_value) or cell.cached_value)
             or measure.unit not in (None, "money")
             or measure.currency not in (None, currency)
-            or scale_factor_for(measure.scale) not in (None, factor)
+            or (
+                scale_factor_for(measure.scale) not in (None, factor)
+                and not (displayed and factor == 1)
+            )
         ):
             return False
-    number_format = cache.get("number_format") or "General"
     return not _format_conflicts(
-        number_format, str(cache.get("cached_value") or ""), currency, scale,
+        number_format, raw, currency, scale, display_only=displayed,
     )
 
 
@@ -221,7 +239,7 @@ def inherit_copy_unit(
         return
     if not (
         all(_compatible(row, source_cache, currency, scale, factor) for _, row in viewed)
-        and _compatible(target_row, target_cache, currency, scale, factor)
+        and _compatible(target_row, target_cache, currency, scale, factor, copy_target=True)
     ):
         return
     if target.scale_factor is not None and target.unit.currency is not None:

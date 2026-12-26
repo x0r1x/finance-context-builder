@@ -305,6 +305,14 @@ def test_word_built_on_a_multiplier_is_not_a_scale(label: str) -> None:
     assert parse_measure(label=label).scale is None
 
 
+@pytest.mark.parametrize("label", [
+    "Выручка, не в тыс. руб.", "В рублях (не в тысячах)", "Revenue, USD not in thousands",
+    "Income, not in RUB ths.", "В долларах, не в млн долл.",
+])
+def test_negated_denomination_does_not_multiply(label) -> None:
+    assert parse_measure(label=label).scale in {None, "unit"}
+
+
 def test_rub_label_in_thousands_phrase_is_scaled() -> None:
     measure = parse_measure(label="Выручка, в тысячах рублей")
     assert (measure.unit, measure.currency, measure.scale) == ("money", "RUB", "k")
