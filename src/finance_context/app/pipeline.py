@@ -10,6 +10,7 @@ from contextlib import contextmanager
 from pathlib import Path
 
 from finance_context.adapters.soffice import SofficeConverter
+from finance_context.app.artifacts import clear_downstream_artifacts
 from finance_context.app.job_clock import process_mono_start
 from finance_context.app.publisher import build_commit, publisher_stamp, stamped_stages
 from finance_context.app.shared_cache import (
@@ -303,6 +304,10 @@ class Pipeline:
             _stage_reused("parse", root=book, saved=_PARSE_SAVED)
         set_stage("compile")
         if not ir_is_current(book):
+            # Drop dependent files before the new IR stamp can survive an interrupted run.
+            clear_downstream_artifacts(
+                dest_dir, stale_from="layout", shared=shared_dir, drop_meta=False
+            )
             profile: dict[str, int] = {}
             with _stage(
                 "compile",

@@ -3,6 +3,7 @@ from __future__ import annotations
 import json
 from pathlib import Path
 
+import pytest
 from tests.helpers.xlsx import CellSpec, SheetSpec, build_xlsx
 
 from finance_context.app.pipeline import Pipeline
@@ -326,7 +327,8 @@ def test_graph_does_not_rewrite_cell_edges(tmp_path: Path, monkeypatch) -> None:
     assert seen["before"]
 
 
-def test_bad_schema_id_recompiles(tmp_path: Path) -> None:
+@pytest.mark.parametrize("interrupted", [False, True])
+def test_bad_schema_id_recompiles(tmp_path: Path, interrupted: bool) -> None:
     source = _finance_book(tmp_path / "model.xlsx")
     dest = tmp_path / "job"
     dest.mkdir()
@@ -336,6 +338,9 @@ def test_bad_schema_id_recompiles(tmp_path: Path) -> None:
     pipeline.run(dest, job_id="stamp-job", source_filename="model.xlsx")
     (dest / "ir" / "cells.parquet").parent.mkdir(parents=True, exist_ok=True)
     (dest / "ir" / "cells.parquet").write_bytes(b"broken")
+    # The old layout and graph may both lack references from omitted arguments.
+    for path in ("layout/layout.json", "graph/graph.json"):
+        (dest / path).write_text("stale", encoding="utf-8")
     write_json(
         dest / "ir" / "compile.json",
         {
@@ -345,8 +350,20 @@ def test_bad_schema_id_recompiles(tmp_path: Path) -> None:
     )
     (dest / "context" / "context.json").unlink()
     (dest / "context" / "context.md").unlink()
+    if interrupted:
+
+        class InterruptAfterCompile:
+            def progress(self, stage: str) -> None:
+                if stage == "layout":
+                    raise RuntimeError("interrupted after compile")
+
+        with pytest.raises(RuntimeError, match="interrupted after compile"):
+            pipeline.run(dest, job_id="stamp-job", progress=InterruptAfterCompile())
+
     pipeline.run(dest, job_id="stamp-job", source_filename="model.xlsx")
     assert (dest / "ir" / "cells.parquet").read_bytes() != b"broken"
+    for path in ("layout/layout.json", "graph/graph.json"):
+        assert json.loads((dest / path).read_text(encoding="utf-8"))
     stamp = json.loads((dest / "ir" / "compile.json").read_text(encoding="utf-8"))
     assert stamp["schema_id"] == compile_schema_id()
 
