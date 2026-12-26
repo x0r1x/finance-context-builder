@@ -15,10 +15,11 @@ from typing import NamedTuple
 
 from finance_context.layout.cells import _is_number, _text
 from finance_context.layout.periods import classify_header
-from finance_context.layout.row_continuation import body_name, row_continuation
+from finance_context.layout.row_continuation import _forward_calendar, body_name, row_continuation
 from finance_context.layout.rows import (
     _DEFAULT_NAME_HEADERS,
     _caption_role,
+    _is_category_field,
     _is_name_header,
     _label_piece,
 )
@@ -257,12 +258,10 @@ def _populated(c):
     )
 
 
-def _body_rows(header, by_row, rows, end, date1904, *, after=0):
+def _measure_rows(header, by_row, rows, end, date1904, *, after=0):
     for i in range(bisect_right(rows, max(header.row, after)), bisect_left(rows, end)):
         r = rows[i]
         cells = by_row[r]
-        if not body_name(header, cells, date1904):
-            continue
         if any(
             int(c["col"]) in header.values
             and (
@@ -272,6 +271,12 @@ def _body_rows(header, by_row, rows, end, date1904, *, after=0):
             )
             for c in cells
         ):
+            yield r
+
+
+def _body_rows(header, by_row, rows, end, date1904, *, after=0):
+    for r in _measure_rows(header, by_row, rows, end, date1904, after=after):
+        if body_name(header, by_row[r], date1904):
             yield r
 
 
@@ -289,17 +294,34 @@ def _calendar_stubs(head, captioned, by_row, rows, end, date1904):
     }
     runs = [list(group) for _, group in groupby(sorted(captioned), key=periods.__contains__)]
     for left, gap, right in zip(runs, runs[1:], runs[2:], strict=False):
-        if left[0] not in periods or min(len(left), len(right)) < 2 or len(gap) != 1:
+        if left[0] not in periods or min(len(left), len(right)) < 2:
             continue
-        # A business-specific caption needs aligned names and amounts.
-        # Multiple attributes (e.g. supplier and contract currency) do
-        # not establish an independent name field.
-        col = gap[0]
+        # Notes do not take part in the choice of a name. Multiple other
+        # attributes (e.g. supplier and contract currency) are ambiguous.
+        fields = [
+            col for col in gap if _role(_text(captioned[col], date1904) or "") != "note"
+        ]
+        if len(fields) != 1:
+            continue
+        col = fields[0]
         cell = captioned[col]
         if not _caption_candidate(cell, date1904) or is_measure_value(_text(cell, date1904)):
             continue
         probe = head._replace(start=col, label=col, label_end=col, values=tuple(right))
-        if _body(probe, by_row, rows, end, date1904):
+        # A sporadic annotation in a continuing calendar does not define
+        # its rows. If periods restart, missing names must not cause a
+        # second amount to be silently attached to the original period.
+        prior = head._replace(values=tuple(left))
+        category = _is_category_field(_text(cell, date1904) or "")
+        if category or not _forward_calendar(prior, probe, by_row, date1904):
+            if _body(probe, by_row, rows, end, date1904):
+                yield right[0], col
+            continue
+        names = (
+            body_name(probe, by_row[row], date1904)
+            for row in _measure_rows(probe, by_row, rows, end, date1904)
+        )
+        if next(names, None) and all(names):
             yield right[0], col
 
 
@@ -442,7 +464,7 @@ def _continuous_lane(a, b, by_row, rows, end, date1904):
 def _unnamed_amounts(headers, band, rows, date1904):
     """Candidate losses at a cut. A later layout pass may still claim them."""
     for i, h in enumerate(headers):
-        if not h.declared or len(h.values) < 2:
+        if len(h.values) < 2:
             continue
         stop = headers[i + 1].caption_row if i + 1 < len(headers) else float("inf")
         values = set(h.values)

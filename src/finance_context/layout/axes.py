@@ -106,6 +106,7 @@ def _axis_candidates(
     by_row: dict[int, list[dict]],
     date1904: bool,
     hidden_cols: set[int] | None = None,
+    shared_rulers: dict[tuple[int, int], tuple[int, int]] | None = None,
 ) -> tuple[list[tuple[list[int], TimeAxis]], list[str]]:
     known = set(hidden_cols or ()) | _inferred_hidden_columns(by_row)
     formula_cols = _formula_timeline_cols(by_row)
@@ -174,7 +175,7 @@ def _axis_candidates(
         candidates.append(([row_n], axis))
         taken.add(row_n)
     horizontal = _drop_repeated_over_finer(
-        _keep_dominant(_fold_year_banners(candidates)), by_row, date1904
+        _keep_dominant(_fold_year_banners(candidates), shared_rulers), by_row, date1904
     )
     vertical, notes = _vertical_axes(sheet, by_row, date1904, horizontal)
     return [*horizontal, *vertical], notes
@@ -434,6 +435,7 @@ def _comparable_width(left: int, right: int) -> bool:
 
 def _keep_dominant(
     candidates: list[tuple[list[int], TimeAxis]],
+    shared_rulers: dict[tuple[int, int], tuple[int, int]] | None = None,
 ) -> list[tuple[list[int], TimeAxis]]:
     if not candidates:
         return []
@@ -441,6 +443,9 @@ def _keep_dominant(
     pcols = _axis_cols(primary[1])
     pmin = min(pcols) if pcols else 0
     pwidth = _period_count(primary[1])
+    # Proven parts of a single calendar complement one another. Their
+    # relative width cannot make one a competing stub of the other.
+    linked = set(shared_rulers) | set(shared_rulers.values()) if shared_rulers else set()
     kept: list[tuple[list[int], TimeAxis]] = []
     for item in candidates:
         if item is primary:
@@ -448,6 +453,9 @@ def _keep_dominant(
             continue
         cols = _axis_cols(item[1])
         if not cols:
+            continue
+        if (item[1].header_row, min(cols)) in linked:
+            kept.append(item)
             continue
         width = _period_count(item[1])
         if max(cols) < pmin:

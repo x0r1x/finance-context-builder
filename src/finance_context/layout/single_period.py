@@ -24,7 +24,12 @@ from finance_context.layout.format_words import (
 )
 from finance_context.layout.models import AxisPeriod, TimeAxis
 from finance_context.layout.periods import classify_atom, normalize_header
-from finance_context.layout.rows import _caption_role, _is_bare_year_text, _label_piece
+from finance_context.layout.rows import (
+    _caption_role,
+    _is_bare_year_text,
+    _is_category_field,
+    _label_piece,
+)
 from finance_context.layout.units import is_unit_text
 
 _ACTUAL = {"actual", "факт"}
@@ -56,13 +61,6 @@ _NOTE_START = re.compile(
 _NOTES_SECTION = re.compile(r"^(?:примечания (?:к|по|за)|notes (?:to|on|for))\b")
 _REFERENCE = re.compile(r"^справочно\b")
 _TIME_QUALIFIER = re.compile(r"\b(?:за|на|с|по|for|as of|through)\s+")
-# A field describing a category of items can qualify a literal year. A
-# specific item on its own cannot distinguish that year from an amount.
-_CATEGORY_FIELD = re.compile(
-    r"^(?:виды?|типы?|наименовани[ея]|категори[ия]|групп[аы])\s+\w"
-    r"|\b(?:types?|categor(?:y|ies)|names?|descriptions?) of \w"
-    r"|\w\s+(?:types?|categor(?:y|ies)|names?|descriptions?)$"
-)
 # Check the time qualifier independently of the subject of the report.
 _ANNUAL_FRAME = re.compile(
     r"(?P<title>.+?)\s*"
@@ -285,7 +283,7 @@ def _repeated_ruler(value, text, label, unit, header, date1904):
         return True
     category = (
         value.get("number_format") or ""
-    ).casefold() in _YEAR_FORMATS and _CATEGORY_FIELD.search(label.strip().casefold()) is not None
+    ).casefold() in _YEAR_FORMATS and _is_category_field(label)
     if not value.get("formula_raw"):
         return category and _is_bare_year_text(text)
     # Custom stubs need no vocabulary when the formula derives the new

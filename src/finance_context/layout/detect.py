@@ -271,7 +271,7 @@ def _blocks_indexed(
     if reserved:
         by_row = _without_taken(by_row, reserved)
         bind_row_index(by_row)
-    found, axis_notes = _axis_candidates(sheet, by_row, date1904, hidden_cols)
+    found, axis_notes = _axis_candidates(sheet, by_row, date1904, hidden_cols, shared_rulers)
     single_body = None
     single_ruler = None
     if not found and not (grids or snapshots):

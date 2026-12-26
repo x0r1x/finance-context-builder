@@ -190,3 +190,79 @@ def test_typed_forecast_and_sum_are_owned_without_inventing_a_formula(tmp_path, 
         for o in items
     } == expected
     assert len({item["row_key"] for item, _ in rows}) == 1
+
+
+@pytest.mark.parametrize("en", [False, True])
+@pytest.mark.parametrize("widths", [(2, 3), (3, 2), (2, 2, 3), (4, 2, 3), (2, 4, 2, 3)])
+def test_shared_calendars_do_not_compete_on_width(en, widths):
+    source = _table(en, swap=en)
+    periods, formulas = {}, {}
+    for i, width in enumerate(widths):
+        start = 3 + 6 * i
+        if i:
+            source[index_to_col(start - 2) + "2"] = "Item" if en else "Показатель"
+        for col in range(start, start + width):
+            letter = index_to_col(col)
+            source[letter + "2"] = str(2024 + len(periods))
+            source[letter + "4"] = str(36 + 6 * len(periods))
+            if i and col == start:
+                formulas[letter + "4"] = f"=SUM({next(reversed(periods))},6)"
+            periods[letter + "4"] = source[letter + "2"]
+    facts, warnings = _observed(
+        [_c("Model", a, v, formula=formulas.get(a)) for a, v in source.items()]
+    )
+    assert {addr: o.period_id for addr, (_, o) in facts.items()} == periods
+    assert len({o.row_key for _, o in facts.values()}) == 1
+    assert not warnings
+
+
+@pytest.mark.parametrize("en", [False, True])
+@pytest.mark.parametrize("note", ["before", "after", "filled", "none"])
+@pytest.mark.parametrize("role", ["category", "partial", "partial_forward", "attribute"])
+def test_notes_do_not_decide_ownership(en, role, note):
+    src = _table(en, swap=en)
+    attribute = role == "attribute"
+    forward = attribute or role == "partial_forward"
+    field = ("Forecast method" if en else "Методика прогноза") if attribute else (
+        "Provision type" if en else "Вид резерва"
+    )
+    name = ("Indexation" if en else "Индексация") if attribute else (
+        "Mortgage provision" if en else "Резерв по ипотеке"
+    )
+    src.update({
+        "A5": "USD" if en else "Аренда",
+        "B5": "Rent" if en else "тыс. руб.",
+        "C5": "12",
+        "D5": "20",
+        "E2" if note == "before" else "G2": "Comment" if en else "Примечание",
+        "F2": field,
+        "F4": name,
+        "H2": "2026" if forward else "2024",
+        "I2": "2027" if forward else "2025",
+        "H4": "45",
+        "I4": "49",
+        "H5": "23",
+        "I5": "27",
+    })
+    if note == "none":
+        del src["G2"]
+    if role == "category":
+        src["F5"] = "Tax provision" if en else "Резерв по налогам"
+    if note == "filled":
+        src["G4"] = "Approved" if en else "Согласовано"
+    formulas = {"H4": "=D4+3", "H5": "=D5+3", "I4": "=H4+4", "I5": "=H5+4"}
+    facts, warnings = _observed(
+        [_c("Model", a, v, formula=formulas.get(a)) for a, v in src.items()]
+    )
+    for r in ("4", "5"):
+        if role.startswith("partial") and r == "5":
+            assert "H5" not in facts and "I5" not in facts
+            assert any("Model!H5" in w for w in warnings)
+            continue
+        left, first = facts["C" + r]
+        for col in "HI":
+            label, obs = facts[col + r]
+            assert label == (left if attribute else src["F" + r])
+            assert (obs.row_key == first.row_key) == attribute
+            assert obs.period_id == src[col + "2"]
+            assert obs.unit.currency == (first.unit.currency if attribute else None)

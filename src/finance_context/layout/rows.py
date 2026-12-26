@@ -1626,6 +1626,18 @@ def _column_headers(
     return headers, roles
 
 
+_CATEGORY_FIELD = re.compile(
+    r"^(?:виды?|типы?|наименовани[ея]|категори[ия]|групп[аы])\s+\w"
+    r"|\b(?:types?|categor(?:y|ies)|names?|descriptions?) of \w"
+    r"|\w\s+(?:types?|categor(?:y|ies)|names?|descriptions?)$"
+)
+
+
+def _is_category_field(label: str) -> bool:
+    """A field naming types of items, as distinct from a particular item."""
+    return _CATEGORY_FIELD.search(label.strip().casefold()) is not None
+
+
 def _caption_role(text: str) -> str | None:
     if _OKOF_CODE_QUALIFIER.search(text):
         return "note"
