@@ -125,6 +125,8 @@ def test_scale_token_label_is_not_a_scaled_amount() -> None:
     ("USD/pound", ("price", "USD", "unit", "pound")),
     ("USD/£", ("ratio", None, None, None)),
     ("тыс. USD", ("money", "USD", "k", None)),
+    ("RUB ths.", ("money", "RUB", "k", None)),
+    ("THS EUR", ("money", "EUR", "k", None)),
     ("млн долл.", ("money", "USD", "m", None)),
     ("USD m", ("money", "USD", "m", None)),
     ("руб.", ("money", "RUB", "unit", None)),
@@ -170,6 +172,14 @@ def test_incomplete_or_non_unit_cell(text) -> None:
 
     assert not is_unit_text(text)
     assert parse_measure(text).unit not in {"ratio", "price"}
+
+
+@pytest.mark.parametrize("text", ["RUB months", "USD thsX", "ths."])
+def test_thousands_abbreviation_needs_currency_and_whole_word(text) -> None:
+    from finance_context.layout.units import is_unit_text
+
+    assert not is_unit_text(text)
+    assert parse_measure(text).scale != "k"
 
 
 def test_currency_per_energy_is_a_price() -> None:

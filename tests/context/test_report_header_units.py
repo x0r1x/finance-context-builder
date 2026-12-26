@@ -2373,6 +2373,7 @@ def test_pair_publication(tmp_path: Path, stream: bool, monkeypatch: pytest.Monk
     add("Выручка", "money", "RUB", 1000, unit="тыс. руб./кв.")
     add("Income", "money", "USD", 1, unit="USD/q")
     add("Fuel price", "price", "EUR", 1, unit="EUR/MWh")
+    add("Other income", "money", "RUB", 1000, unit="RUB ths.")
     for label, kind in PAIR_CASES:
         add(label, kind)
     add("Соседняя сумма", "money", "RUB", 1000)

@@ -55,7 +55,7 @@ _COUNT_TEXT = re.compile(r"\b(months?|days?|hours?|veh|mw|mwh|count)\b", re.I)
 _PER_YEAR = re.compile(r"per year|/year", re.I)
 _COUNT_PER = re.compile(r"^\s*(months?|days?|hours?|weeks?)\s+(per|in a|/)\s+", re.I)
 _PER_UNIT = re.compile(r"/\s*(mwh|mw|mwp|kwh|kw|gwh|unit|veh|tonne|t|т|bbl|m3)\b", re.I)
-_THOUSANDS = re.compile(r"'000(?!')|\b000s\b|\(000\)", re.I)
+_THOUSANDS = re.compile(r"'000(?!')|\b000s\b|\(000\)|\bths\b", re.I)
 _MILLIONS = re.compile(r"'000'000|\b(?:mln|mn|mm)\b", re.I)
 # ISO codes that are not ordinary English words. RUR is the old rouble code.
 # TRY/ALL/PEN and the other word-like codes are recognized only next to a scale.
@@ -83,7 +83,7 @@ _ISO_SCALED = re.compile(
 _MULTIPLIER_WORD = re.compile(
     r"thousands?|millions?|billions?|тысяч[аи]?|милли(?:он|ард)(?:а|ов|ы)?"
 )
-_LOCAL_MULTIPLIER = rf"(?:(?:тыс|млн|млрд)\.?|{_MULTIPLIER_WORD.pattern})"
+_LOCAL_MULTIPLIER = rf"(?:(?:тыс|млн|млрд|ths)\.?|{_MULTIPLIER_WORD.pattern})"
 _LOCAL_CURRENCY = (
     rf"(?:{_SAFE_ISO}|US\$|(?:российских\s+)?руб(?:лей|\.)?|долл(?:ар(?:ов|а|ы)?)?\.?\s+США)"
 )
