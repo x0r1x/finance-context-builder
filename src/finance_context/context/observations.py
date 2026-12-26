@@ -7,6 +7,7 @@ from collections.abc import Callable, Collection, Sequence
 from pathlib import Path
 
 from finance_context.context.copy_units import (
+    _proven_sources,
     apply_local_scale,
     cached_cells,
     copy_caches,
@@ -135,7 +136,7 @@ def _inherit_copy_units(
 ) -> None:
     targets = {
         _cell_id(item) for item, _row in selected
-        if item.value is not None and item.unit.kind in (None, "money")
+        if item.value is not None and item.unit.kind in (None, "money", "price")
         and (item.scale_factor is None or item.unit.currency is None)
     }
     if not targets:
@@ -189,20 +190,6 @@ def _inherit_copy_units(
             inherit_copy_unit(
                 item, row, cells[target_id], source_views.get(origin, ()), cells[origin]
             )
-
-
-def _proven_sources(start: str, proven: dict[str, str]) -> list[str] | None:
-    """Return the full confirmed path, or None if it enters a cycle."""
-    seen = {start}
-    chain: list[str] = []
-    current = proven.get(start)
-    while current is not None:
-        if current in seen:
-            return None
-        seen.add(current)
-        chain.append(current)
-        current = proven.get(current)
-    return chain
 
 
 def _published_unit(

@@ -3,7 +3,6 @@ from __future__ import annotations
 import json
 import logging
 import os
-import re
 from collections import Counter
 from collections.abc import Callable, Iterator
 from pathlib import Path
@@ -17,7 +16,7 @@ from finance_context.context.assemble import (
     _resolved_hints,
     _row_for_layout,
 )
-from finance_context.context.copy_units import _format_conflicts
+from finance_context.context.copy_units import _format_conflicts, _proven_sources, matches_display
 from finance_context.context.measure import (
     Measure,
     _observed_numeric_formats,
@@ -37,8 +36,8 @@ from finance_context.context.timeline import (
     _period_warning_value,
     build_axes,
 )
-from finance_context.excel.a1 import format_addr, index_to_col, value_coord
-from finance_context.formulas.csr import SheetUsage, canonical_sheets
+from finance_context.excel.a1 import format_addr, index_to_col, parse_addr, value_coord
+from finance_context.formulas.csr import SheetUsage
 from finance_context.formulas.edge_file import iterate_edges
 from finance_context.graph.value_sources import matching_numeric_caches
 from finance_context.layout.adjacency import RangeReads, row_adjacency
@@ -110,6 +109,7 @@ def build_context(
     status: str = "succeeded",
     stage: str = "done",
     graph: GraphPointer | None = None,
+    copy_sources: dict[str, str] | None = None,
     edges: list[dict] | None = None,
     usage: SheetUsage | None = None,
     book_dir: Path | None = None,
@@ -133,7 +133,7 @@ def build_context(
         cell_total = len(cells)
         memory_by_addr = {(c["sheet"], int(c["row"]), int(c["col"])): c for c in cells}
     source = _CellSource(cell_path, memory_by_addr)
-    declarations = _DeclaredMeasures(layout, source)
+    declarations = _DeclaredMeasures(layout, source, copy_sources or {})
     if switch_rows is None:
         by_sheet_row: dict[str, dict[int, list[dict]]] = {}
         assert cells is not None
@@ -658,17 +658,12 @@ class _CellSource:
         }
 
 
-# The compiler renders a reference with absolute coordinates or signed
-# offsets. No arithmetic, ranges, external references or branch selection.
-_DIRECT = re.compile(r"=\+?(?:([^\[\]]+)!)?R(\[-?\d+\]|\d+)C(\[-?\d+\]|\d+)")
-
-
 class _DeclaredMeasures:
     """Find the explicit unit at a direct reference, in either row order."""
 
-    def __init__(self, layout: Layout, source: _CellSource):
+    def __init__(self, layout: Layout, source: _CellSource, copy_sources: dict[str, str]):
         self.source = source
-        self.names = canonical_sheets(sheet.name for sheet in layout.sheets)
+        self.copy_sources = copy_sources
         self.sheets = {s.name: s for s in layout.sheets}
         self.rows: dict[str, dict] = {}
         self.extra: dict[str, dict] = {}
@@ -684,18 +679,16 @@ class _DeclaredMeasures:
         return index
 
     def lookup(self, cell: dict, cells: dict) -> Measure | None:
-        template = cell.get("formula_template") or ""
-        ref = _DIRECT.fullmatch(template)
-        if not ref:
+        # Only the graph knows the selected IF branch and whether a leading
+        # sign belongs to the formula or a quoted sheet name.
+        target = f"{cell['sheet']}!{format_addr(cell['col'], cell['row'])}"
+        chain = _proven_sources(target, self.copy_sources)
+        if not chain:
             return None
-        sheet = self.names.get((ref[1] or cell["sheet"]).casefold())
-        if sheet is None:
+        sheet, _, addr = chain[0].rpartition("!")
+        if sheet not in self.sheets:
             return None
-
-        def coord(token: str, start: int) -> int:
-            return start + int(token[1:-1]) if token.startswith("[") else int(token)
-
-        r, c = coord(ref[2], cell["row"]), coord(ref[3], cell["col"])
+        c, r = parse_addr(addr)
         if sheet not in self.rows:
             self.rows[sheet] = self._index(sheet)
         owners = [
@@ -721,7 +714,6 @@ class _DeclaredMeasures:
         unit = cells.get((sheet, r, units[0]))
         if (
             not original or not unit or excludes_measure(original)
-            or _DIRECT.fullmatch(original.get("formula_template") or "")
             or not matching_numeric_caches(
                 str(cell.get("cached_value") or ""), str(original.get("cached_value") or ""),
             )
@@ -769,12 +761,20 @@ def _physical_measures(
         point = _value_coord(row, header, row.row)
         source = declarations.lookup(cell, cells)
         if mixed:
+            displayed = any(_display_scales(f) for f in _observed_numeric_formats(fmt, raw))
             if (
                 source and source.unit == nominal.unit and source.currency == nominal.currency
-                and source.per == nominal.per and source.scale in ("unit", nominal.scale)
+                and source.per == nominal.per
+                and (
+                    (not displayed and source.scale in ("unit", nominal.scale))
+                    or matches_display(fmt, raw, nominal.scale, scale_factor_for(source.scale))
+                )
+                and not _format_conflicts(
+                    fmt, raw, nominal.currency or "", nominal.scale, display_only=displayed,
+                )
             ):
                 selected[point] = source
-            elif not any(_display_scales(f) for f in _observed_numeric_formats(fmt, raw)):
+            elif not displayed:
                 selected[point] = nominal
         elif (
             source and source.unit in {"ratio", "price"}

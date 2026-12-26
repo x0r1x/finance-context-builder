@@ -4,7 +4,11 @@ import logging
 from collections.abc import Sequence
 from pathlib import Path
 
-from finance_context.context.assemble import _display_scales, _non_monetary_row_label
+from finance_context.context.assemble import (
+    _display_divisor,
+    _display_scales,
+    _non_monetary_row_label,
+)
 from finance_context.context.measure import (
     _format_has_dimension_marker,
     _has_percent_operator,
@@ -26,6 +30,20 @@ from finance_context.models.observation import Observation, ObservationUnit
 from finance_context.store.fs import cache_columns, read_parquet_dicts
 
 _LOGGER = logging.getLogger("finance_context.pipeline")
+
+
+def _proven_sources(start: str, proven: dict[str, str]) -> list[str] | None:
+    """Return the full confirmed path, or None if it enters a cycle."""
+    seen = {start}
+    chain: list[str] = []
+    current = proven.get(start)
+    while current is not None:
+        if current in seen:
+            return None
+        seen.add(current)
+        chain.append(current)
+        current = proven.get(current)
+    return chain
 
 
 def cached_cells(path: Path, refs: Sequence[str]) -> list[dict]:
@@ -89,9 +107,19 @@ def _format_conflicts(
     return False
 
 
+def matches_display(fmt: str, raw: str, scale: str | None, factor: int | None) -> bool:
+    """A scaled display can name either the stored or the displayed denomination."""
+    nominal = scale_factor_for(scale)
+    if not factor or nominal in (None, 1):
+        return False
+    divisors = {_display_divisor(f) for f in _observed_numeric_formats(fmt, raw)}
+    return len(divisors) == 1 and 1 not in divisors and nominal in (
+        factor, factor * divisors.pop(),
+    )
+
+
 def _compatible(
     row: BlockRow, cache: dict, currency: str, scale: str | None, factor: int | None,
-    *, copy_target: bool = False,
 ) -> bool:
     hints = row.hints
     if (
@@ -103,17 +131,6 @@ def _compatible(
         return False
     number_format = cache.get("number_format") or "General"
     raw = str(cache.get("cached_value") or "")
-    # An explicit local denomination can describe a scaled *display* of
-    # the source amount. Only a proved copy can supply its storage scale.
-    displayed = (
-        copy_target and factor is not None and row.scale_factor is None
-        and hints.currency == currency and hints.unit == "money"
-        and any(_display_scales(fmt) for fmt in _observed_numeric_formats(number_format, raw))
-        and any(
-            parse_measure(text).scale not in (None, "unit")
-            for text in [row.label, *(c.cached_value for c in row.cells if c.role == "unit")]
-        )
-    )
     for cell in row.cells:
         if cell.role != "unit" or not cell.cached_value:
             continue
@@ -125,15 +142,10 @@ def _compatible(
             )
             or measure.unit not in (None, "money")
             or measure.currency not in (None, currency)
-            or (
-                scale_factor_for(measure.scale) not in (None, factor)
-                and not (displayed and factor == 1)
-            )
+            or scale_factor_for(measure.scale) not in (None, factor)
         ):
             return False
-    return not _format_conflicts(
-        number_format, raw, currency, scale, display_only=displayed,
-    )
+    return not _format_conflicts(number_format, raw, currency, scale)
 
 
 def copy_cell_accepts(
@@ -214,6 +226,29 @@ def inherit_copy_unit(
     if len(units) != 1:
         return
     kind, currency, scale, factor = next(iter(units))
+    if (
+        kind in {"money", "price"} and kind == target.unit.kind
+        and currency and currency == target.unit.currency
+        and factor and factor == scale_factor_for(scale) and target.scale_factor is None
+        and not _non_monetary_row_label(target_row.label)
+    ):
+        captions = [c.cached_value for c in target_row.cells if c.role == "unit" and c.cached_value]
+        fmt = target_cache.get("number_format") or "General"
+        if len(captions) <= 1 and not any(negated_unit(text) for text in captions):
+            nominal = parse_measure(captions[0] if captions else None, target_row.label)
+            if (
+                nominal.unit == kind and nominal.currency == currency
+                and (kind != "price" or (
+                    nominal.per and all(row.hints.unit_per == nominal.per for _, row in viewed)
+                ))
+                and matches_display(fmt, raw, nominal.scale, factor)
+                and not _format_conflicts(fmt, raw, currency, nominal.scale, display_only=True)
+                and target.normalized_value == normalize_value(raw, factor)
+                and all(o.normalized_value == target.normalized_value for o, _ in viewed)
+            ):
+                target.unit.scale = scale
+                target.scale_factor = factor
+                return
     if kind in {"ratio", "price"}:
         # A price needs one denominator across all layout views. A bare
         # ratio (e.g. an index) is not evidence of an exchange rate.
@@ -268,7 +303,7 @@ def inherit_copy_unit(
         return
     if not (
         all(_compatible(row, source_cache, currency, scale, factor) for _, row in viewed)
-        and _compatible(target_row, target_cache, currency, scale, factor, copy_target=True)
+        and _compatible(target_row, target_cache, currency, scale, factor)
     ):
         return
     if target.scale_factor is not None and target.unit.currency is not None:

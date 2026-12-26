@@ -2629,3 +2629,81 @@ def test_copied_quotes_and_prices_under_a_money_banner(tmp_path: Path, stream: b
             assert point["normalized_value"] == "87"
             assert point["unit"]["kind"] == kind
             assert point["unit"]["currency"] == currency
+
+
+@pytest.mark.parametrize("stream", [False, True])
+def test_graph_confirmed_measurement(tmp_path: Path, stream: bool) -> None:
+    def header() -> list[CellSpec]:
+        return [*_ruler(2, "A", "CDE"), _text("B2", "Ед. изм.")]
+
+    raw = ["1234", "-4321", "0"]
+    fx, negative, ledger = header(), header(), header()
+    for cells, row, label, unit, formula, style in [
+        (fx, 3, "Margin", None, None, None),
+        (fx, 4, "Closing price", "USD thousands/barrel", None, None),
+        (negative, 3, "Тариф", "тыс. руб./т", None, None),
+        (negative, 4, "Справочно", "руб./USD", None, None),
+        (ledger, 3, "Поправка", None, "-FX!@3", None),
+        (ledger, 4, "Цена", None, "'-FX'!@3", None),
+        (ledger, 5, "Котировка", "тыс. руб./т", "IF($A$3=$A$3,@6,@4)", None),
+        (ledger, 6, "Цикл", None, "@5", None),
+        (ledger, 7, "Итого", None, "@5", None),
+        (ledger, 8, "Oil tariff", "USD thousands/barrel", "IF($A$3=$A$3,FX!@4,@9)", None),
+        (ledger, 9, "Quoted tariff", None, "@8", None),
+        (ledger, 10, "Ставка", "руб./USD", "IF($A$3=$A$3,@10,@4)", None),
+        (ledger, 11, "Итоговая ставка", None, "@10", None),
+        (ledger, 12, "Выручка", "тыс. руб.", None, None),
+        (ledger, 13, "Выручка за год", "млн руб.", "@12", 1),
+        (ledger, 14, "Reported price", "USD millions/barrel", "FX!@4", 1),
+        (ledger, 15, "Capital", "USD millions", None, None),
+        (ledger, 16, "Invested capital", "USD billions", "@15", 1),
+        (ledger, 17, "Несовместимый масштаб", "млрд руб.", "@12", 1),
+        (ledger, 18, "Сопоставимый масштаб", "млрд руб.", "@12", 2),
+    ]:
+        cells.append(_text(f"A{row}", label))
+        if unit:
+            cells.append(_text(f"B{row}", unit))
+        for col, value in zip("CDE", raw, strict=True):
+            cells.append(CellSpec(
+                f"{col}{row}", str(-int(value)) if cells is fx and row == 3 else value,
+                formula=formula.replace("@", col) if formula else None, style=style,
+            ))
+    source = build_xlsx(
+        tmp_path / "units.xlsx",
+        sheets=[SheetSpec("Ledger", ledger), SheetSpec("FX", fx), SheetSpec("-FX", negative)],
+        num_formats={164: "#,##0.000,;[Red](#,##0.000,)", 165: "0.00,,"},
+        cell_xfs=[0, 164, 165],
+    )
+    settings, dest = _publish_copy_chain(tmp_path, source, stream)
+    path = dest / "context/context.json"
+    graph = dest / "graph/graph.json"
+    stamp = graph.stat().st_mtime_ns
+    first = json.loads(path.read_bytes())["blocks"]
+    path.unlink()
+    Pipeline(settings).run(
+        dest, job_id=_JOB, source_filename=source.name, shared_dir=shared_book_dir(tmp_path, _JOB),
+    )
+    assert graph.stat().st_mtime_ns == stamp
+    assert first == json.loads(path.read_bytes())["blocks"]
+    rows = {r["row"]: r for b in first for r in b["rows"] if r["sheet"] == "Ledger"}
+    cases = {
+        3: (None, None), 4: ("price", 1000), 6: (None, None), 7: (None, None),
+        9: ("price", 1000), 11: (None, None), 13: ("money", 1000), 14: ("price", 1000),
+        16: ("money", 1000000), 17: ("money", None), 18: ("money", 1000),
+    }
+    with TestClient(create_app(settings)) as client:
+        response = client.get(
+            f"/v1/context-jobs/{_JOB}/observations",
+            params={"row_key": [rows[n]["row_key"] for n in cases], "limit": 48},
+        )
+        response.raise_for_status()
+    points = {o["source"]["cell"]: o for o in response.json()["observations"]}
+    for n, (kind, factor) in cases.items():
+        expected = [str(int(v) * (factor or 1)) for v in raw]
+        assert rows[n]["normalized_values"] == expected, n
+        assert rows[n]["series"][0]["normalized_values"] == expected, n
+        for col, value in zip("CDE", expected, strict=True):
+            item = points[f"{col}{n}"]
+            assert item["normalized_value"] == value, (col, n)
+            assert item["unit"]["kind"] == kind, (col, n)
+            assert item["scale_factor"] == factor, (col, n)

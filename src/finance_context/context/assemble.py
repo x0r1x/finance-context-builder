@@ -244,6 +244,12 @@ def _display_scales(fmt: str) -> bool:
     return bool(_DISPLAY_SCALE.search(_FORMAT_LITERAL.sub("", fmt)))
 
 
+def _display_divisor(fmt: str) -> int:
+    """Each trailing comma divides by 1000. Supported storage scales end at bn."""
+    match = _DISPLAY_SCALE.search(_FORMAT_LITERAL.sub("", fmt))
+    return 1000 ** min(len(match[0]) - 1, 4) if match else 1
+
+
 def _storage_hints(hints: RowHints, formats: list[str]) -> RowHints:
     # A caption can describe the displayed thousands. It cannot by itself
     # prove that the stored numbers need another multiplier.
