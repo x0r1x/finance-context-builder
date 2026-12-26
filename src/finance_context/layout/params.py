@@ -25,7 +25,7 @@ _INDEX_HEADER = re.compile(
     r"|no\.?"
     r"|код(?:\s+(?:показателя|строки|статьи))?"
     r"|code"
-    r"|(?:indicator|line\s+item)\s+code"
+    r"|(?:indicator|line(?:\s+item)?)\s+code"
     r")$",
     re.IGNORECASE,
 )
@@ -947,6 +947,19 @@ def _named_column_role(text: str) -> str | None:
 def _is_index_header(text: str) -> bool:
     compact = re.sub(r"\s+", " ", text.replace("\xa0", " ")).strip()
     return bool(_INDEX_HEADER.fullmatch(compact))
+
+
+def _index_value(cell: dict, date1904: bool) -> bool:
+    """An index caption only exempts literal, unscaled whole numbers."""
+    fmt = (cell.get("number_format") or "").casefold()
+    return (
+        not cell.get("formula_raw")
+        and not cell.get("formula_template")
+        and not cell.get("merge_end_col")
+        and cell.get("cache_type") not in {"b", "e"}
+        and (fmt in {"", "general", "@"} or re.fullmatch("0+", fmt))
+        and re.fullmatch(r"\d+(?:\.0+)?", (_text(cell, date1904) or "").strip()) is not None
+    )
 
 
 def _column_caption(

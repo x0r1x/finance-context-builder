@@ -23,8 +23,10 @@ from finance_context.layout.format_words import (
     month_numbers,
 )
 from finance_context.layout.models import AxisPeriod, TimeAxis
+from finance_context.layout.params import _index_value
 from finance_context.layout.periods import classify_atom, normalize_header
 from finance_context.layout.rows import (
+    _calendar_caption,
     _caption_role,
     _is_bare_year_text,
     _is_category_field,
@@ -98,7 +100,7 @@ def _content(cells):
 
 def _columns(cells, date1904):
     # Only metadata may accompany the three required fields. Resolve roles
-    # before comparing positions so notes may be on either side of the year.
+    # before comparing positions so indexes and notes may move with the stub.
     if len(cells) < 3:
         return None
     columns = {}
@@ -107,7 +109,7 @@ def _columns(cells, date1904):
             return None
         text = _text(cell, date1904) or ""
         role = _caption_role(text)
-        if role == "note":
+        if role in {"note", "index"}:
             continue
         if len(text) == 4 and _is_bare_year_text(text):
             if (cell.get("number_format") or "").casefold() not in _YEAR_FORMATS:
@@ -305,9 +307,7 @@ def _repeated_ruler(value, text, label, unit, header, date1904):
 def _body_rows(by_row, rows, header, columns, evidence, date1904):
     """Collect local rows, leaving textual value slots out of the calendar."""
     name, unit, period, year = columns
-    notes = {
-        c["col"] for c in by_row[header] if _caption_role(_text(c, date1904) or "") == "note"
-    }
+    roles = {c["col"]: _caption_role(_text(c, date1904) or "") for c in by_row[header]}
     flags = {}
     saw_value = False
     local = set()
@@ -322,18 +322,24 @@ def _body_rows(by_row, rows, header, columns, evidence, date1904):
         if row - previous - 1 > 4:
             break
         value = cells.get(period)
+        text = (_text(value, date1904) or "") if value else ""
+        measure = bool(value and (_formula(value) or _is_number(text)))
         # Textual section titles and footnotes are not extra measures.
         # A numeric neighbour or even an uncached formula is a rival source.
-        if any(
-            _formula(c) or _is_number(_text(c, date1904) or "")
-            for col, c in cells.items()
-            if col != period
-        ):
-            return None
+        for col, cell in cells.items():
+            if col == period:
+                continue
+            if roles.get(col) == "index":
+                if name not in cells or not _index_value(cell, date1904):
+                    return None
+                continue
+            other = _text(cell, date1904) or ""
+            if _formula(cell) or _is_number(other):
+                return None
+            if measure and not roles.get(col) and _calendar_caption(other):
+                return None
         label_text = _text(cells.get(name, {}), date1904) or ""
-        text = _text(value, date1904) if value else None
-        text = text or ""
-        if not value or (not _formula(value) and not _is_number(text)):
+        if not measure:
             # Section headings can be indented independently of the row
             # label, with a unit or note beside them. Numbered inline text
             # in the value slot can instead be a footnote.
@@ -344,7 +350,7 @@ def _body_rows(by_row, rows, header, columns, evidence, date1904):
                     inline=col == period,
                 )
                 for col, c in cells.items()
-                if col not in notes and not c.get("hidden")
+                if roles.get(col) not in {"note", "index"} and not c.get("hidden")
             ):
                 break
             if not value or text in {"-", "–", "—"}:

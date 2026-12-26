@@ -26,6 +26,7 @@ from finance_context.layout.models import (
     TimeAxis,
     is_series_column,
 )
+from finance_context.layout.params import _index_value, _is_index_header
 from finance_context.layout.periods import (
     _HALF_KEY,
     LAYER_BOUNDS,
@@ -53,6 +54,7 @@ from finance_context.layout.periods import (
 )
 from finance_context.layout.rows import (
     _RELATIVE_LABEL,
+    _caption_role,
     _distinct_year_ruler,
     _is_bare_year_text,
     _is_counter_row,
@@ -61,6 +63,7 @@ from finance_context.layout.rows import (
     _is_quarter_token_row,
     _is_starter_row,
     _is_year_banner_row,
+    _label_piece,
     _repeated_year_line,
     _row_can_supply_year,
     _row_label,
@@ -2416,6 +2419,27 @@ def _entity_list(
     ``База`` down a column beside ``Год`` stays a ruler. ``A`` / ``B`` / ``C``
     beside ``Founded`` is a list.
     """
+    # Line codes can be consecutive years even when names are on the right.
+    # Require an explicit index beside a name field and plain integer values.
+    first = run[0][0]
+    for r in range(first - 1, max(0, first - 1 - _SERIES_NEAR), -1):
+        cells = by_row.get(r, [])
+        cell = _cell_at(cells, col)
+        if not cells or (cell and _index_value(cell, date1904)):
+            continue
+        if not cell or cell.get("hidden") or not _is_index_header(_text(cell, date1904) or ""):
+            break
+        labels = {
+            c["col"] for c in cells
+            if not c.get("hidden") and _caption_role(_text(c, date1904) or "") == "label"
+        }
+        if labels and all(
+            _index_value(_cell_at(by_row[row], col), date1904)
+            and any(c["col"] in labels and _label_piece(c, date1904) for c in by_row[row])
+            for row, _, _ in run
+        ):
+            return True
+        break
     names: list[str] = []
     for row_n, _key, _shown in run:
         for cell in by_row.get(row_n, []):
