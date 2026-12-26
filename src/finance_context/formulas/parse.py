@@ -2,15 +2,34 @@ from __future__ import annotations
 
 from typing import Any
 
+from xlrd.formula import func_defs
+
 from finance_context.formulas.scan import FormulaSyntaxError, Token
 
 _XL_FUNC_PREFIXES = ("_xlfn.", "_xlws.")
+# xlrd's BIFF signatures use the old 30-argument ceiling for variadic functions.
+# A modern worksheet allows up to 255 positions, including omitted ones.
+_ARG_COUNTS = {
+    name: (minimum, 255 if maximum == 30 else maximum)
+    for name, minimum, maximum, *_ in func_defs.values()
+}
+_ARG_COUNTS.update({
+    "IFERROR": (2, 2), "IFNA": (2, 2), "XLOOKUP": (3, 6), "XMATCH": (2, 4),
+    "XIRR": (2, 3), "XNPV": (3, 3), "AVERAGEIF": (2, 3),
+})
+_ALIASES = {
+    "ЕСЛИ": "IF", "ЕСЛИОШИБКА": "IFERROR", "ЕСНД": "IFNA",
+    "ВПР": "VLOOKUP", "ГПР": "HLOOKUP", "ИНДЕКС": "INDEX", "ПОИСКПОЗ": "MATCH",
+    "ОКРУГЛ": "ROUND", "СУММ": "SUM", "СРЗНАЧ": "AVERAGE", "СМЕЩ": "OFFSET",
+    "ПЛТ": "PMT", "БС": "FV", "ПС": "PV", "СТАВКА": "RATE",
+}
 
 
 class _Parser:
     def __init__(self, tokens: list[Token]) -> None:
         self.tokens = tokens
         self.i = 0
+        self._omissions = 0
 
     def peek(self) -> Token | None:
         if self.i >= len(self.tokens):
@@ -153,11 +172,15 @@ class _Parser:
     def _parse_call(self, name: str) -> dict[str, Any]:
         self.eat("LPAREN")
         args: list[dict[str, Any]] = []
+        before = self._omissions
+        omitted = False
         if self.peek() is not None and self.peek().kind != "RPAREN":
             while True:
                 token = self.peek()
                 if token is not None and token.kind in {"SEP", "RPAREN"}:
                     # A missing slot has a function-specific meaning in Excel.
+                    omitted = True
+                    self._omissions += 1
                     args.append({"op": "missing"})
                 else:
                     args.append(self.parse_expr())
@@ -165,7 +188,17 @@ class _Parser:
                     break
                 self.eat("SEP")
         self.eat("RPAREN")
-        return {"op": "func", "name": _canonical_func_name(name), "args": args}
+        name = _canonical_func_name(name)
+        if self._omissions != before:
+            # An omission anywhere in an argument makes this call newly parseable.
+            # Unknown functions may wrap such expressions but cannot omit their own slots.
+            key = name.upper()
+            bounds = _ARG_COUNTS.get(_ALIASES.get(key, key))
+            if bounds is None and omitted:
+                raise FormulaSyntaxError(f"invalid omitted argument for {name}")
+            if bounds is not None and not bounds[0] <= len(args) <= bounds[1]:
+                raise FormulaSyntaxError(f"invalid argument count for {name}")
+        return {"op": "func", "name": name, "args": args}
 
     def _parse_named_range(self, start: str) -> dict[str, Any]:
         self.eat("COLON")

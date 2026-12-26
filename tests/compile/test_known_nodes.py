@@ -19,11 +19,13 @@ from finance_context.models.context import SCHEMA_VERSION
 from finance_context.settings import Settings
 from finance_context.store.fs import read_parquet
 
-_SCHEMA_ID = "02f3862b3da69303f4b2fb47e665b2bab2213724cead27aeaccadcc0090c8ffc"
+_SCHEMA_ID = "174c9d86ad534805b6ebb260264add97a5d98afe8768e7a9d8dc0deea801f287"
 
 
-def test_compile_schema_id_includes_canonical_edges_cache_type_and_omitted_args() -> None:
+def test_compile_schema_id_includes_range_policy_and_omitted_args() -> None:
     assert compile_schema_id() == _SCHEMA_ID
+    assert compile_schema_id(Settings(_env_file=None, range_expand_cap=2)) != _SCHEMA_ID
+    assert compile_schema_id(Settings(_env_file=None, range_node_min_cells=2)) != _SCHEMA_ID
     assert SCHEMA_VERSION == "1.15.0"
     assert GRAPH_SCHEMA_VERSION == "1.7.0"
 

@@ -9,7 +9,7 @@ from finance_context.layout.cells import LayoutCell, parse_number
 from finance_context.layout.format_words import header_role_map, is_entry_instruction
 from finance_context.layout.models import Axis, AxisHeader, Block, LayoutRow, RowCell
 from finance_context.layout.periods import display_cell_text, period_like_header
-from finance_context.layout.units import annotated_unit_caption, is_unit_text
+from finance_context.layout.units import annotated_unit_caption, is_measure_value, is_unit_text
 from finance_context.layout.units import unit_kind_from_text as unit_kind_from_text
 
 # "Parameter / Value / Units / Notes" and "Параметр / Значение / Ед. изм. / Примечание".
@@ -91,6 +91,7 @@ def attach_stub_cells(
     name_cols: set[int] | None = None,
     note_cols: set[int] | None = None,
     index_cols: set[int] | None = None,
+    unit_cols: set[int] | None = None,
 ) -> LayoutRow:
     if not period_cols:
         return row
@@ -112,6 +113,11 @@ def attach_stub_cells(
         if col in hierarchy:
             continue
         role = _stub_role(cell, row.row, date1904)
+        if (
+            role is None and unit_cols and col in unit_cols
+            and is_measure_value(_text(cell, date1904))
+        ):
+            role = "unit"
         header = None
         if by_row is not None and floor_row is not None:
             header = column_header_text(

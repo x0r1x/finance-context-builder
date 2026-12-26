@@ -24,7 +24,7 @@ from finance_context.api.http import (
 from finance_context.api.schemas import HealthBody, JobBody, JobListItem, ReadyBody
 from finance_context.api.state import AppContext
 from finance_context.api.threads import run_blocking
-from finance_context.app.artifacts import clear_downstream_artifacts
+from finance_context.app.artifacts import clear_downstream_artifacts, graph_is_current
 from finance_context.app.ids import job_id_for, sha256_bytes
 from finance_context.app.jobs import list_session_jobs
 from finance_context.app.pipeline import mark_job_failed
@@ -605,7 +605,7 @@ def _enqueue_or_reuse(
             raise _JobStillRunning
         return _dedup(ctx, job_id, dest)
     ready = _ready_meta(dest)
-    if ready is not None and not rebuild:
+    if ready is not None and not rebuild and graph_is_current(dest, shared, job_id, settings):
         log_event(
             _LOGGER,
             logging.INFO,
