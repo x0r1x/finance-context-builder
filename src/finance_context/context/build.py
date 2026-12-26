@@ -17,7 +17,11 @@ from finance_context.context.assemble import (
     _resolved_hints,
     _row_for_layout,
 )
-from finance_context.context.copy_units import _format_conflicts, _proven_sources, matches_display
+from finance_context.context.copy_units import (
+    _format_conflicts,
+    matches_display,
+    source_path_contains,
+)
 from finance_context.context.measure import (
     Measure,
     _observed_numeric_formats,
@@ -737,6 +741,7 @@ class _DeclaredMeasures:
     def __init__(self, layout: Layout, source: _CellSource, copy_sources: dict[str, str]):
         self.source = source
         self.copy_sources = copy_sources
+        self._terminates: dict[str, bool] = {}
         self.sheets = {s.name: s for s in layout.sheets}
         self.rows: dict[str, dict] = {}
         self.extra: dict[str, dict] = {}
@@ -755,10 +760,12 @@ class _DeclaredMeasures:
         # Only the graph knows the selected IF branch and whether a leading
         # sign belongs to the formula or a quoted sheet name.
         target = f"{cell['sheet']}!{format_addr(cell['col'], cell['row'])}"
-        chain = _proven_sources(target, self.copy_sources)
-        if not chain:
+        source = self.copy_sources.get(target)
+        if source is None or not source_path_contains(
+            source, self.copy_sources, lambda ref: ref not in self.copy_sources, self._terminates,
+        ):
             return None
-        sheet, _, addr = chain[0].rpartition("!")
+        sheet, _, addr = source.rpartition("!")
         if sheet not in self.sheets:
             return None
         c, r = parse_addr(addr)

@@ -14,6 +14,7 @@ from finance_context.context.copy_units import (
     copy_caches,
     copy_cell_accepts,
     inherit_copy_unit,
+    source_path_contains,
 )
 from finance_context.context.measure import has_currency_pair
 from finance_context.context.series import excludes_measure, scale_factor_for
@@ -214,6 +215,7 @@ class CopyResolver:
             self.cols.add((sheet, col))
         self.views: dict[str, list[tuple[CopyPoint, BlockRow]]] = {}
         self._verified: dict[str, str] = {}
+        self._has_candidate: dict[str, bool] = {}
 
     def record(self, block: FinancialBlock, row: BlockRow, axes: dict) -> None:
         if row.value_col:
@@ -237,10 +239,23 @@ class CopyResolver:
                 )
                 self.views.setdefault(ref, []).append((point, view))
 
+    def _candidate(self, ref: str) -> bool:
+        return any(
+            point.value is not None and point.unit.kind in {"money", "ratio", "price"}
+            for point, _ in self.views.get(ref, ())
+        )
+
     def apply(self, cell: str, item: Observation | CopyPoint, row: BlockRow) -> None:
         if not (
             item.value is not None and item.unit.kind in (None, "money", "price")
             and (item.scale_factor is None or item.unit.currency is None)
+        ):
+            return
+        # Views are complete before the first lookup. Cache only whether a
+        # candidate exists, never a refusal specific to this target or format.
+        source = self.proven.get(cell)
+        if source is None or not source_path_contains(
+            source, self.proven, self._candidate, self._has_candidate,
         ):
             return
         chain = _proven_sources(cell, self.proven, verified=self._verified)

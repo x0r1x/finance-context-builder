@@ -305,3 +305,57 @@ def test_empty_block_before_published_copies(tmp_path: Path, stream: bool):
     assert empty.sheet == "Отчёт" and empty.axis_ids and not empty.rows
     assert following.sheet == "Fees" and following.rows[0].normalized_values[0] == "11000"
     assert (dest / "context/context.md").read_text() == render_markdown(doc)
+
+
+@pytest.mark.parametrize("reverse", [False, True])
+def test_unitless_suffix_is_visited_once_and_does_not_hide_a_new_unit(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, reverse: bool,
+):
+    class Links(dict):
+        reads = 0
+
+        def get(self, *args):
+            self.reads += 1
+            return super().get(*args)
+
+    # A row can have a local amount while itself pointing to a long path
+    # with no units. A display conflict on the first copy must not prevent
+    # a compatible sibling from using that same immediate source.
+    anchor = 130
+    rows = [
+        LayoutRow(row=n, label="Sales (USD thousand)" if n == anchor else f"Line {n}")
+        for n in range(3, anchor + 4)
+    ]
+    links = Links({f"Plan!C{n}": f"Plan!C{n - 1}" for n in range(4, anchor + 4)})
+    links[f"Plan!C{anchor + 2}"] = f"Plan!C{anchor}"
+    cells = [
+        {
+            "sheet": "Plan", "row": row.row, "col": 3, "cached_value": "9",
+            "number_format": "0.0," if row.row == anchor + 1 else "General",
+        } for row in rows
+    ]
+    axis = TimeAxis(
+        id="fy", header_row=2, periods=[AxisPeriod(col=3, text="2031", period_key="2031")],
+    )
+    block = Block(
+        block_id="cash", label_col=1, axis_ids=[axis.id], rows=rows[::-1] if reverse else rows,
+    )
+    checked = Links()
+    original = observations.CopyResolver.__init__
+
+    def count(self, sources, cells):
+        original(self, sources, cells)
+        checked.update(self.proven)
+        self.proven = checked
+
+    monkeypatch.setattr(observations.CopyResolver, "__init__", count)
+    doc = build_context(
+        job_id=_JOB, workbook_meta={"sheets": [{"name": "Plan"}]},
+        layout=Layout(sheets=[SheetLayout(name="Plan", axes=[axis], blocks=[block])]),
+        cells=cells, copy_sources=links, context_dir=tmp_path,
+    )
+    amounts = {r.row: r.normalized_values[0] for r in read_streamed_context(doc).blocks[0].rows}
+    assert all(amounts[n] == "9" for n in range(3, anchor))
+    assert [amounts[n] for n in range(anchor, anchor + 4)] == ["9000", "9", "9000", "9000"]
+    assert 0 < links.reads < 4 * len(links)
+    assert 0 < checked.reads < 8 * len(links)

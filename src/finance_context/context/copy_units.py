@@ -1,7 +1,7 @@
 """Evidence for one observation that copies an amount, FX quote or price."""
 
 import logging
-from collections.abc import Sequence
+from collections.abc import Callable, Sequence
 from dataclasses import dataclass
 from pathlib import Path
 
@@ -44,13 +44,42 @@ class CopyPoint:
     scale_factor: int | None
 
 
+def source_path_contains(
+    source: str,
+    links: dict[str, str],
+    matches: Callable[[str], bool],
+    known: dict[str, bool],
+) -> bool:
+    """Test a fixed property of a path, including the first source itself.
+
+    Each caller owns one cache per immutable set of links and predicate.
+    A loop can contain a match, so this is not a proof of inheritance.
+    """
+    pending: set[str] = set()
+    current: str | None = source
+    while current is not None and current not in pending:
+        if current in known:
+            found = known[current]
+            break
+        pending.add(current)
+        if matches(current):
+            found = True
+            break
+        current = links.get(current)
+    else:
+        found = False
+    for cell in pending:
+        known[cell] = found
+    return found
+
+
 def _proven_sources(
     start: str, proven: dict[str, str], *, verified: dict[str, str] | None = None,
 ) -> list[str] | None:
     """Walk selected links, keeping the immediate source and rejecting cycles.
 
     A resolver can skip a previously checked stretch to its money origin.
-    Structural callers always inspect the full path.
+    Without that evidence the entire path must be checked.
     """
     seen = {start}
     chain: list[str] = []
