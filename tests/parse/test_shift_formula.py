@@ -20,7 +20,7 @@ from finance_context.excel.a1 import shift_formula
         ("Table1[Q1]+A1", "Table1[Q1]+B2"),
         ("Table1[[#This Row],[FY2025]]*A1", "Table1[[#This Row],[FY2025]]*B2"),
         ("'A1 Plan'!Rate1+A1", "'A1 Plan'!Rate1+B2"),
-        ("SUM('Q1 2025'!A:A)+A1", "SUM('Q1 2025'!A:A)+B2"),
+        ("SUM('Q1 2025'!A:A)+A1", "SUM('Q1 2025'!B:B)+B2"),
     ],
 )
 def test_shift_moves_cells_and_keeps_names_that_look_like_cells(
@@ -45,3 +45,26 @@ def test_shift_moves_cells_and_keeps_names_that_look_like_cells(
 )
 def test_shift_keeps_moving_real_references(formula: str, shifted: str) -> None:
     assert shift_formula(formula, 2, 2, 3, 3) == shifted
+
+
+@pytest.mark.parametrize(
+    ("formula", "shifted"),
+    [
+        ("SUM($Z:AA,B:$D,$C:$C)", "SUM($Z:AC,D:$D,$C:$C)"),
+        ("SUM(3:$5,$2:7,$1:$1)", "SUM(6:$5,$2:10,$1:$1)"),
+        ("SUM(Q1!C:C,План!4:5,C3:D$4)", "SUM(Q1!E:E,План!7:8,E6:F$4)"),
+        ("SUM([1]Q1!$A:B,'[2]O''Brien'!1:2)", "SUM([1]Q1!$A:D,'[2]O''Brien'!4:5)"),
+        ('IF(A1,"C:C ""3:3""",SUM(C:C))', 'IF(C4,"C:C ""3:3""",SUM(E:E))'),
+        ("SUM(Table1[[C:C]:[3:3]],C:C)", "SUM(Table1[[C:C]:[3:3]],E:E)"),
+        ("SUM(Table1[Cost'] C:C],D:D)", "SUM(Table1[Cost'] C:C],F:F)"),
+        ("SUM(XFE:A,A:XFE,0:2,2:1048577)", "SUM(XFE:A,A:XFE,0:2,2:1048577)"),
+        ("SUM(Rate_A:B,A:B.Налог,A:C!A:A)", "SUM(Rate_A:B,A:B.Налог,A:C!C:C)"),
+        ("SUM(A : B,1 : $4,LOG10(A1))", "SUM(C : D,4 : $4,LOG10(C4))"),
+    ],
+)
+def test_shared_formula_moves_only_whole_axis_references(formula: str, shifted: str) -> None:
+    assert shift_formula(formula, 2, 2, 4, 5) == shifted
+
+
+def test_shared_formula_moves_backwards_with_independent_anchors() -> None:
+    assert shift_formula("SUM(AA:$AB,$2:5,D7)", 4, 5, 2, 2) == "SUM(Y:$AB,$2:2,B4)"

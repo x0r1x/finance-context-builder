@@ -7,13 +7,22 @@ _MAX_ROW = 1_048_576
 
 _ADDR = re.compile(r"\$?([A-Za-z]+)\$?(\d+)")
 # A cell in formula text is not part of a longer token: not after a word character or
-# a dot (`Rate_A1`, `1E5`, `_xlfn.LOG10`), not before one or `(` / `[` (`LOG10(`,
-# `DEC2HEX`, `Table1[`).
+# a dot (`Rate_A1`, `1E5`, `_xlfn.LOG10`), not before one or `(` / `[` / `!`
+# (`LOG10(`, `DEC2HEX`, `Table1[`, `Q1!C:C`).
 _REF = re.compile(
     r"(?<![\w.])(?P<sheet>[\w.]+!)?"
-    r"(?P<abscol>\$)?(?P<col>[A-Z]{1,3})(?P<absrow>\$)?(?P<row>\d+)(?![\w.(\[])",
+    r"(?P<abscol>\$)?(?P<col>[A-Z]{1,3})(?P<absrow>\$)?(?P<row>\d+)(?![\w.!(\[])",
     re.IGNORECASE,
 )
+
+
+def _axis_pair(token: str) -> re.Pattern[str]:
+    # Require two endpoints of the same kind. A trailing ! marks a sheet span (A:C!C:C).
+    return re.compile(rf"(?<![\w.$\\])(\$?{token})(\s*:\s*)(\$?{token})(?![\w.!(\[])")
+
+
+_COLUMNS = _axis_pair("[A-Za-z]{1,3}")
+_ROWS = _axis_pair("[0-9]{1,7}")
 
 
 def col_to_index(col: str) -> int:
@@ -92,6 +101,7 @@ def shift_formula(formula: str, from_col: int, from_row: int, to_col: int, to_ro
     if dc == 0 and dr == 0:
         return formula
     out: list[str] = []
+    has_ranges = ":" in formula
     i = 0
     in_quote = False
     while i < len(formula):
@@ -111,6 +121,10 @@ def shift_formula(formula: str, from_col: int, from_row: int, to_col: int, to_ro
             end = _segment_end(formula, i)
             out.append(formula[i:end])
             i = end
+            continue
+        if has_ranges and (axis := _COLUMNS.match(formula, i) or _ROWS.match(formula, i)):
+            out.append(_shift_axis(axis, dc, dr))
+            i = axis.end()
             continue
         match = _REF.match(formula, i)
         if match is None:
@@ -135,11 +149,41 @@ def shift_formula(formula: str, from_col: int, from_row: int, to_col: int, to_ro
     return "".join(out)
 
 
+def _shift_axis(match: re.Match[str], dc: int, dr: int) -> str:
+    first, separator, last = match.groups()
+    if match.re is _COLUMNS:
+        parse, render, delta, limit = col_to_index, index_to_col, dc, _MAX_COL
+    else:
+        parse, render, delta, limit = int, str, dr, _MAX_ROW
+    start = parse(first.removeprefix("$"))
+    end = parse(last.removeprefix("$"))
+    if not delta or not (1 <= start <= limit and 1 <= end <= limit):
+        return match[0]
+    if not first.startswith("$"):
+        first = render(max(start + delta, 1))
+    if not last.startswith("$"):
+        last = render(max(end + delta, 1))
+    return first + separator + last
+
+
 def _segment_end(formula: str, i: int) -> int:
     """End of the `[...]` or `'...'` segment at `i`. `''` inside quotes is one quote."""
     if formula[i] == "[":
-        close = formula.find("]", i + 1)
-        return len(formula) if close < 0 else close + 1
+        # Structured references can nest brackets and escape a literal ] with '.
+        depth = 1
+        j = i + 1
+        while j < len(formula):
+            if formula[j] == "'":
+                j += 2
+                continue
+            if formula[j] == "[":
+                depth += 1
+            elif formula[j] == "]":
+                depth -= 1
+                if depth == 0:
+                    return j + 1
+            j += 1
+        return len(formula)
     j = i + 1
     while j < len(formula):
         if formula[j] == "'":
