@@ -163,10 +163,56 @@ def test_crash_before_ir_stamp_cannot_reuse_partial_replacement(tmp_path, ranges
         patch.setattr(stage, "write_json", stop)
         with pytest.raises(RuntimeError, match="before compile stamp"):
             _run(ranges, settings.model_copy(update={"range_expand_cap": 64}), generation=2)
-    assert not (book / "ir/compile.json").exists()
+    assert not stage.ir_is_current(book, settings)
+    assert not stage.ir_is_current(book, settings.model_copy(update={"range_expand_cap": 64}))
     # Reverting to the old policy must not bless the replacement parquet.
     _run(ranges, settings, generation=3)
     _check_edges(book, dest, _MEMBERS[:2])
+
+
+def test_legacy_fallback_refuses_uncommitted_shared_replacement(tmp_path, ranges, monkeypatch):
+    _, job, book = ranges
+    alpha = Settings(
+        data_dir=tmp_path,
+        session_id="alpha",
+        range_expand_cap=64,
+        embedded_worker=False,
+        _env_file=None,
+    )
+    beta = alpha.model_copy(update={"session_id": "beta", "range_expand_cap": 2})
+    dest = _run(ranges, alpha)
+    (dest / "graph/inputs.json").unlink()
+    stamp = book / "ir/compile.json"
+    legacy = json.loads(stamp.read_bytes())
+    del legacy["graph_inputs_required"]
+    stamp.write_text(json.dumps(legacy), encoding="utf-8")
+    edges = dest / "graph/edges.parquet"
+    parked = edges.rename(tmp_path / "alpha.parquet")
+    url = f"/v1/context-jobs/{job}/"
+    params = {"q": "Total", "period_id": "2023", "precedent_depth": 1}
+
+    def stop(*args, **kwargs):
+        raise RuntimeError("before compile stamp")
+
+    with TestClient(create_app(alpha)) as client:
+        before = client.get(url + "observations", params=params)
+        assert len(before.json()["observations"][0]["formula"]["precedents"]) == 6
+        with monkeypatch.context() as patch:
+            patch.setattr(stage, "write_json", stop)
+            with pytest.raises(RuntimeError, match="before compile stamp"):
+                _run(ranges, beta)
+        rows = read_parquet(book / "ir/cell_edges.parquet")
+        assert len([r for r in rows if r["source"] == "Budget!C5"]) == 2
+        for retry in (False, True):
+            if retry:
+                _run(ranges, beta, generation=2)
+            assert client.get(url + "graph/trace", params={"from": "Budget!C5"}).status_code == 409
+            for method in (client.get, client.head):
+                headers = {"If-None-Match": before.headers["etag"]}
+                response = method(url + "observations", params=params, headers=headers)
+                assert response.status_code == 409 and "etag" not in response.headers
+        parked.replace(edges)
+        assert client.get(url + "observations", params=params).json() == before.json()
 
 
 @pytest.mark.parametrize("first,last", [(2, 64), (64, 2)])

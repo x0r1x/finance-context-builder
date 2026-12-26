@@ -29,6 +29,7 @@ class _Parser:
     def __init__(self, tokens: list[Token]) -> None:
         self.tokens = tokens
         self.i = 0
+        self._omissions = 0
 
     def peek(self) -> Token | None:
         if self.i >= len(self.tokens):
@@ -171,6 +172,7 @@ class _Parser:
     def _parse_call(self, name: str) -> dict[str, Any]:
         self.eat("LPAREN")
         args: list[dict[str, Any]] = []
+        before = self._omissions
         omitted = False
         if self.peek() is not None and self.peek().kind != "RPAREN":
             while True:
@@ -178,6 +180,7 @@ class _Parser:
                 if token is not None and token.kind in {"SEP", "RPAREN"}:
                     # A missing slot has a function-specific meaning in Excel.
                     omitted = True
+                    self._omissions += 1
                     args.append({"op": "missing"})
                 else:
                     args.append(self.parse_expr())
@@ -186,12 +189,15 @@ class _Parser:
                 self.eat("SEP")
         self.eat("RPAREN")
         name = _canonical_func_name(name)
-        if omitted:
-            # Don't infer an argument position for a macro or unknown function.
+        if self._omissions != before:
+            # An omission anywhere in an argument makes this call newly parseable.
+            # Unknown functions may wrap such expressions but cannot omit their own slots.
             key = name.upper()
             bounds = _ARG_COUNTS.get(_ALIASES.get(key, key))
-            if bounds is None or not bounds[0] <= len(args) <= bounds[1]:
+            if bounds is None and omitted:
                 raise FormulaSyntaxError(f"invalid omitted argument for {name}")
+            if bounds is not None and not bounds[0] <= len(args) <= bounds[1]:
+                raise FormulaSyntaxError(f"invalid argument count for {name}")
         return {"op": "func", "name": name, "args": args}
 
     def _parse_named_range(self, start: str) -> dict[str, Any]:

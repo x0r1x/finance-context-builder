@@ -70,6 +70,12 @@ def test_omissions_do_not_repair_invalid_expressions(text):
         ("en", "=_xlfn.IFNA(A1,B1,)"),
         ("en", "=HLOOKUP(A1,B1:C5,1,FALSE,)"),
         ("en", "=IF(A1,ROUND(B1,0,),C1)"),
+        ("en", "=IF(A1,B1,C1,IF(A1,,B1))"),
+        ("en", "=IFERROR(IF(B1,C1,),A1,C1)"),
+        ("en", "=ABS(IF(B1,C1,),A1)"),
+        ("en", "=ROUND(A1,SUM(C1,,B1),0)"),
+        ("en", "=IF(A1,B1,C1,1+Custom(IFERROR(C1,)))"),
+        ("ru", "=ЕСЛИ(A1;B1;C1;1+ЕСЛИОШИБКА(C1;))"),
         ("en", "=Custom(A1,)"),
         ("en", "=PMT(A1,)"),
         ("ru", "=ОКРУГЛ(A1;0;)"),
@@ -79,6 +85,21 @@ def test_omissions_do_not_repair_invalid_expressions(text):
 def test_extra_argument_is_not_an_omission(locale, text):
     result = FormulaEngine(locale).parse(text, sheet="План", addr="E1")
     assert result.unparsed and not result.edges
+
+
+@pytest.mark.parametrize(
+    "text",
+    [
+        "=IF(A1,B1,IF(A1,,B1))",
+        "=IFERROR(IF(B1,C1,),A1)",
+        "=ABS(IF(B1,C1,))",
+        "=SUM(IF(A1,B1,),IFERROR(C1,))",
+        "=Custom(1+IFERROR(A1,),B1)",
+    ],
+)
+def test_nested_omissions_do_not_create_missing_slots_in_outer_calls(text):
+    result = FormulaEngine().parse(text, sheet="Plan", addr="D1")
+    assert not result.unparsed and result.edges
 
 
 def test_omitted_position_counts_against_modern_variadic_limit():

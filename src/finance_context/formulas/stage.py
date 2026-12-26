@@ -29,6 +29,7 @@ from finance_context.memory import load_presence, trim_process_heap, usage_from_
 from finance_context.settings import Settings
 from finance_context.store.fs import (
     RowGroupWriter,
+    atomic_write_bytes,
     read_parquet,
     write_json,
     write_parquet,
@@ -100,8 +101,10 @@ def compile_workbook(
     chosen = settings if isinstance(settings, Settings) else Settings()
     meta = json.loads((dest_dir / "raw" / "workbook.json").read_text(encoding="utf-8"))
     engine = FormulaEngine(locale_hint=meta.get("locale_hint"))
-    # A crash while replacing parquet files must not leave a valid old stamp.
-    (dest_dir / "ir" / "compile.json").unlink(missing_ok=True)
+    # An absent stamp is a valid legacy fallback. Publish an incomplete stamp
+    # before replacing any parquet so even a legacy reader path fails closed.
+    stamp = dest_dir / "ir" / "compile.json"
+    atomic_write_bytes(stamp, b'{"graph_inputs_required":true}\n')
     raw_path = dest_dir / "raw" / "cells.parquet"
     spill: Path | None = None
     if chosen.parse_streaming:
@@ -180,7 +183,7 @@ def compile_workbook(
         if spill is not None:
             spill.unlink(missing_ok=True)
     write_json(
-        dest_dir / "ir" / "compile.json",
+        stamp,
         {
             "schema_id": compile_schema_id(),
             "files": list(COMPILE_FILES),
@@ -489,7 +492,7 @@ def compile_schema_id(settings: Settings | None = None) -> str:
     node_min = settings.range_node_min_cells if settings else active_range_node_min_cells()
     cap = settings.range_expand_cap if settings else active_range_cap()
     payload = "\n".join([
-        *names, "name-edges-3", "range-nodes-2", "omitted-args-3",
+        *names, "name-edges-3", "range-nodes-2", "omitted-args-4",
         f"range-node-min={node_min}", f"range-expand-cap={cap}",
     ])
     return hashlib.sha256(payload.encode()).hexdigest()
