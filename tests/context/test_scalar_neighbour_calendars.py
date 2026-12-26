@@ -92,9 +92,11 @@ def test_parallel_calendars_match_isolated_tables(
         cell["addr"]: expected[cell["addr"]] for cell in suppliers if cell["addr"] in expected
     }
     assert _facts(border + budget + suppliers) == expected
-    if history and not reverse:
-        put(budget, left + 2, 13, tr("Примечание", "Note"))
-        assert _facts(border + budget + suppliers) == expected
+    put(budget, left + 2, 13, tr("Примечание", "Note"))
+    if repeat:
+        put(budget, left + 2, 16, tr("Договор аренды", "Lease signed"))
+    isolated = _facts(border + budget) | _facts(suppliers)
+    assert _facts(border + budget + suppliers) == isolated == expected
 
 
 @pytest.mark.parametrize("english,shift", [(False, 0), (True, 6)])

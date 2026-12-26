@@ -77,13 +77,16 @@ def _caption_candidate(c, date1904):
 
 def _captions(cells, name_headers, date1904, enclosed):
     labels = {int(c["col"]) for c in cells if _named(c, name_headers)} | set(enclosed)
-    units, scalars = set(), set()
+    units, scalars, notes = set(), set(), set()
     for cell in cells:
         text = cell.get("cached_value")
         if not isinstance(text, str) or cell.get("hidden"):
             continue
-        if text[:1].isalpha() and _role(text) == "unit":
+        role = _role(text) if text[:1].isalpha() else None
+        if role == "unit":
             units.add(int(cell["col"]))
+        elif role == "note":
+            notes.add(int(cell["col"]))
         elif is_one_time_header(text):
             scalars.add(int(cell["col"]))
     fields = units | scalars
@@ -94,7 +97,10 @@ def _captions(cells, name_headers, date1904, enclosed):
     # first value. Do not promote an arbitrary code/project field before
     # Unit to another name. Past a value, a new name–unit stub may begin.
     active_name = False
-    for left, right in pairwise(ordered):
+    # Notes can intervene between the row name and its fields. Skip them
+    # only for adjacency; keep the physical cells when bounding the name.
+    notes.difference_update(labels)
+    for left, right in pairwise(c for c in ordered if int(c["col"]) not in notes):
         col = int(left["col"])
         if col in labels:
             active_name = True
