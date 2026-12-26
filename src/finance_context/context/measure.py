@@ -7,7 +7,12 @@ from dataclasses import dataclass
 from functools import lru_cache
 
 from finance_context.layout.cells import parse_number
-from finance_context.layout.units import annotated_unit_caption, is_unit_text, unit_parts
+from finance_context.layout.units import (
+    annotated_unit_caption,
+    is_period_unit,
+    is_unit_text,
+    unit_parts,
+)
 
 _LOGGER = logging.getLogger("finance_context.pipeline")
 
@@ -289,6 +294,8 @@ def compound_measure(text: str) -> Measure | None:
     currency = _normalize_iso(numerator) if code else currency_code_from_text(numerator)
     if not currency:
         return None
+    if is_period_unit(denominator):
+        return Measure(unit="money", currency=currency, scale=_scale_from(numerator, currency))
     if _PAIR_CODE.fullmatch(denominator) or (
         not _WEIGHT_OR_CURRENCY.fullmatch(denominator) and currency_code_from_text(denominator)
     ):

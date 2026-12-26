@@ -147,6 +147,23 @@ def test_period_amount_keeps_scale(text, scale) -> None:
     assert (measure.unit, measure.currency, measure.scale) == ("money", "RUB", scale)
 
 
+@pytest.mark.parametrize("period", [
+    "г", "г.", "кв", "кв.", "квартал", "полг.", "полугодие", "сут", "сут.",
+    "q", "Qtr", "qtr.", "quarter", "yr.", "month",
+])
+def test_period_is_not_a_price_denominator(period) -> None:
+    from finance_context.layout.units import is_unit_text
+
+    for numerator, currency, scale in [("тыс. руб.", "RUB", "k"), ("USD", "USD", "unit")]:
+        text = f"{numerator}/{period}"
+        assert is_unit_text(text)
+        assert unit_kind_from_text(text) == "money"
+        measure = parse_measure(text)
+        assert (measure.unit, measure.currency, measure.scale, measure.per) == (
+            "money", currency, scale, None,
+        )
+
+
 @pytest.mark.parametrize("text", ["руб./", "н/д", "Доход USD / расходы", "Продажи за год"])
 def test_incomplete_or_non_unit_cell(text) -> None:
     from finance_context.layout.units import is_unit_text

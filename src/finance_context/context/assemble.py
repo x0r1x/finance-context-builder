@@ -267,7 +267,8 @@ def _resolved_hints(
         return _measure_hints(parse_measure(unit_from_cell))
     label = layout_row.label or ""
     label_measure = _parse_text(label)
-    if caption and (compound := compound_measure(caption.strip())):
+    compound = compound_measure(caption.strip()) if caption else None
+    if compound and compound.unit in {"ratio", "price"}:
         return _measure_hints(compound)
     # Валюта котировки в отдельной колонке не превращает курс в сумму.
     if has_currency_pair(label):

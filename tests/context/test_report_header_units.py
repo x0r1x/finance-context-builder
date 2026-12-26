@@ -2346,8 +2346,10 @@ def test_boolean_caches_never_become_amounts(tmp_path: Path, stream: bool, date1
 
 
 @pytest.mark.parametrize("stream", [False, True])
-def test_pair_publication(tmp_path: Path, stream: bool):
+def test_pair_publication(tmp_path: Path, stream: bool, monkeypatch: pytest.MonkeyPatch):
     from tests.context.test_hints import PAIR_CASES
+
+    from finance_context.api.routes import slices
 
     cells = [_text("E3", "тыс. руб."), *_ruler(8, "B", "DEF"), _text("C8", "Ед. изм.")]
     expected = {}
@@ -2367,6 +2369,10 @@ def test_pair_publication(tmp_path: Path, stream: bool):
     add("Сумма, млн EUR", "ratio", unit="USD/руб.")
     add("Тариф", "price", "RUB", 1, unit="руб./кВт·ч")
     add("Цена", "price", "USD", 1000, unit="тыс. долл./барр.")
+    add("Аренда", "price", "RUB", 1, unit="руб./кв. м")
+    add("Выручка", "money", "RUB", 1000, unit="тыс. руб./кв.")
+    add("Income", "money", "USD", 1, unit="USD/q")
+    add("Fuel price", "price", "EUR", 1, unit="EUR/MWh")
     for label, kind in PAIR_CASES:
         add(label, kind)
     add("Соседняя сумма", "money", "RUB", 1000)
@@ -2379,6 +2385,14 @@ def test_pair_publication(tmp_path: Path, stream: bool):
         *[CellSpec(f"{col}9", "90", formula=f"Plan!{col}{middle}") for col in "DEF"],
         _text("B10", "Копия котировки"),
         *[CellSpec(f"{col}10", "90", formula=f"Plan!{col}10") for col in "DEF"],
+        _text("B11", "Перепродажа"),
+        CellSpec("D11", "90", formula="Plan!D13"),
+        CellSpec("E11", "91", formula="Plan!E13"),
+        CellSpec("F11", "90", formula="Plan!F13+0"),
+        _text("B12", "Purchase price"),
+        *[CellSpec(f"{col}12", "90", formula=f"Plan!{col}17") for col in "DEF"],
+        _text("B13", "Other amount"),
+        *[CellSpec(f"{col}13", "90", formula=f"Plan!{col}17", style=1) for col in "DEF"],
     ])
     rate = SheetSpec("Rates", [
         *_ruler(8, "A", "EFG"), _text("A9", "Курс EUR/CHF"),
@@ -2423,11 +2437,31 @@ def test_pair_publication(tmp_path: Path, stream: bool):
         assert len(copies) == 3
         assert all(item["scale_factor"] is None for item in copies)
         key = rows["Копия котировки"]["row_key"]
-        response = client.get(f"/v1/context-jobs/{_JOB}/observations", params={"row_key": key})
-        response.raise_for_status()
+        uri = f"/v1/context-jobs/{_JOB}/observations"
+        params = {"row_key": key}
+        with monkeypatch.context() as old:
+            old.setattr(slices, "_OBSERVATION_REPRESENTATION_VERSION", 14)
+            previous = client.get(uri, params=params).headers["etag"]
+        response = client.get(uri, params=params, headers={"If-None-Match": previous})
+        assert response.status_code == 200
+        current = response.headers["etag"]
+        assert current != previous
+        assert client.get(uri, params=params, headers={"If-None-Match": current}).status_code == 304
         copies = response.json()["observations"]
         assert len(copies) == 3
         for item in copies:
-            assert item["unit"]["kind"] is None
+            assert item["unit"]["kind"] == "ratio"
             assert item["unit"]["currency"] is None
             assert item["scale_factor"] is None
+        keys = [rows[name]["row_key"] for name in ("Перепродажа", "Purchase price", "Other amount")]
+        response = client.get(uri, params={"row_key": keys})
+        response.raise_for_status()
+        points = {o["source"]["cell"]: o for o in response.json()["observations"]}
+        assert points["D11"]["unit"] == {"kind": "price", "currency": "USD", "scale": "k"}
+        assert points["D11"]["normalized_value"] == "90000"
+        assert points["D11"]["scale_factor"] == 1000
+        assert points["E11"]["unit"]["kind"] is None
+        assert points["F11"]["unit"]["kind"] is None
+        assert points["D12"]["unit"] == {"kind": "price", "currency": "EUR", "scale": "unit"}
+        assert points["D13"]["unit"]["currency"] == "RUB"
+        assert points["D13"]["unit"]["kind"] == "money"

@@ -1,4 +1,4 @@
-"""Evidence for one observation that copies a monetary cell."""
+"""Evidence for one observation that copies an amount, FX quote or price."""
 
 import logging
 from collections.abc import Sequence
@@ -171,6 +171,35 @@ def inherit_copy_unit(
     if len(units) != 1:
         return
     kind, currency, scale, factor = next(iter(units))
+    if kind in {"ratio", "price"}:
+        # A price needs one denominator across all layout views. A bare
+        # ratio (e.g. an index) is not evidence of an exchange rate.
+        if kind == "price":
+            denominators = {row.hints.unit_per for _, row in viewed}
+            if (
+                len(denominators) != 1 or not all(denominators)
+                or not currency or factor is None or scale_factor_for(scale) != factor
+            ):
+                return
+        elif any(
+            not has_currency_pair(row.label)
+            and not any(c.role == "unit" and has_currency_pair(c.cached_value) for c in row.cells)
+            for _, row in viewed
+        ):
+            return
+        if (
+            target.unit.kind or target.unit.currency or target.scale_factor is not None
+            or any(c.role == "unit" and c.cached_value for c in target_row.cells)
+            or _non_monetary_row_label(target_row.label)
+            or _format_conflicts(target_cache.get("number_format") or "General", raw, "", None)
+        ):
+            return
+        normalized = normalize_value(raw, factor)
+        if normalized is not None and all(o.normalized_value == normalized for o, _ in viewed):
+            target.unit = ObservationUnit(kind=kind, currency=currency, scale=scale)
+            target.scale_factor = factor
+            target.normalized_value = normalized
+        return
     if kind != "money" or currency is None:
         return
     # Currency without a scale. Keep it and leave the multiplier unset.

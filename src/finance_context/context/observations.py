@@ -235,6 +235,10 @@ def _money_context_origin(
         if unit == ():
             continue
         kind, currency, scale, factor = unit
+        # A direct copy can use its source's own quote or price. Never
+        # infer a denominator through an intervening monetary amount.
+        if cell == chain[0] and kind in {"ratio", "price"}:
+            return cell
         complete = (
             kind == "money" and currency is not None and scale is not None
             and factor is not None and scale_factor_for(scale) == factor
