@@ -16,9 +16,14 @@ def _facts(cells):
 
 
 @pytest.mark.parametrize("english,shift", [(False, 0), (True, 3)])
-@pytest.mark.parametrize("reverse,history", [(False, True), (False, False), (True, True)])
+@pytest.mark.parametrize(
+    "reverse,history,repeat",
+    [(False, True, False), (False, False, False), (True, True, False), (False, False, True)],
+)
 @pytest.mark.parametrize("year,currency", [(2033, "EUR"), (2030, "GBP")])
-def test_parallel_calendars_match_isolated_tables(english, shift, reverse, history, year, currency):
+def test_parallel_calendars_match_isolated_tables(
+    english, shift, reverse, history, repeat, year, currency
+):
     def tr(ru, en):
         return en if english else ru
 
@@ -72,7 +77,10 @@ def test_parallel_calendars_match_isolated_tables(english, shift, reverse, histo
     amounts(budget, left + 5, 16, rent, 2027, rub, 99, 103, 112)
     assert _facts(border + budget) == expected
 
-    put(suppliers, right, 13, tr("Контрагент / показатель", "Supplier / metric"), units)
+    # A panel can use the same word over its row names as the other
+    # panel uses over its one-time amounts.
+    supplier_title = field if repeat else tr("Контрагент / показатель", "Supplier / metric")
+    put(suppliers, right, 13, supplier_title, units)
     put(suppliers, right + 5, 13, year, year + 1)
     for row, label, value in [
         (15, tr("Субсидии на хранение", "Storage subsidies"), 38),
@@ -84,6 +92,40 @@ def test_parallel_calendars_match_isolated_tables(english, shift, reverse, histo
         cell["addr"]: expected[cell["addr"]] for cell in suppliers if cell["addr"] in expected
     }
     assert _facts(border + budget + suppliers) == expected
+
+
+@pytest.mark.parametrize("english,shift", [(False, 0), (True, 6)])
+def test_one_time_caption_over_business_names_can_own_a_calendar(english, shift):
+    def tr(ru, en):
+        return en if english else ru
+
+    def addr(col, row):
+        return index_to_col(col + shift) + str(row + (11 if english else 0))
+
+    unit, rub = tr("Ед. изм.", "Units"), tr("тыс. руб.", "RUB thousands")
+    cells, expected = [], {}
+    once = tr("Подключение", "Connection fee"), tr("Пусконаладка", "Commissioning")
+    vendor = tr("Монтаж", "Installation"), tr("Обслуживание", "Support")
+    for start, first, year, code, names, amounts in [
+        (2, 4, 2022, rub, once, ((17, 28, 45), (33, 34, 35))),
+        (11, 16, 2035, "EUR", vendor, ((27, 28), (49, 50))),
+    ]:
+        cells.append(_c("Model", addr(start + 1, 13), unit))
+        for i in range(len(amounts[0])):
+            cells.append(_c("Model", addr(first + i, 13), str(year + i)))
+        for row, (label, values) in enumerate(zip(names, amounts, strict=True), 15):
+            cells.append(_c("Model", addr(start, row), label))
+            cells.append(_c("Model", addr(start + 1, row), code))
+            currency, factor = ("RUB", 1000) if code == rub else ("EUR", 1)
+            for i, value in enumerate(values):
+                a = addr(first + i, row)
+                cells.append(_c("Model", a, str(value)))
+                expected[a] = (
+                    label, str(year + i), str(value), str(value * factor), currency, factor,
+                )
+    cells.append(_c("Model", addr(11, 13), tr("Субподрядчики", "Subcontractors")))
+    for title in (tr("Ежегодно", "Recurring"), tr("Разово", "One-off")):
+        assert _facts([_c("Model", addr(2, 13), title), *cells]) == expected
 
 
 @pytest.mark.parametrize(

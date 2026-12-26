@@ -103,9 +103,10 @@ def _captions(cells, name_headers, date1904, enclosed):
             hit = classify_header(text)
             if (hit and hit.kind == "period") or _role(text) == "value":
                 active_name = False
-        # A one-time field, like Unit, follows the name. Keep it in the
-        # stub for value extraction, never infer it as the name before Unit.
-        if not active_name and col not in fields and int(right["col"]) in fields:
+        # With a prior name, One-off is a value field. Without one it
+        # can head a category of expenses before Unit. Like other inferred
+        # names it must still have named rows with amounts to prove a cut.
+        if not active_name and int(right["col"]) in fields:
             if _caption_candidate(left, date1904):
                 labels.add(col)
                 active_name = True
