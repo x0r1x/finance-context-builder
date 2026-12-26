@@ -5,6 +5,7 @@ from collections import Counter, defaultdict
 from dataclasses import replace
 from pathlib import Path
 
+from finance_context.excel.a1 import format_addr
 from finance_context.formulas.models import as_edge
 from finance_context.layout.axes import (
     _axis_candidates,
@@ -49,7 +50,7 @@ from finance_context.layout.params import (
 from finance_context.layout.periods import classify_header
 from finance_context.layout.regions import report_regions
 from finance_context.layout.report_units import report_units
-from finance_context.layout.resolve import project_axis
+from finance_context.layout.resolve import period_headers, project_axis
 from finance_context.layout.rows import (
     _NAME_COLUMN_SKIP,
     _SERVICE_MARK,
@@ -179,14 +180,15 @@ def _blocks_for_sheet(
     by_row: dict[int, list[dict]] = defaultdict(list)
     for cell in cells:
         by_row[int(cell["row"])].append(cell)
-    regions = report_regions(by_row, date1904, name_headers)
+    check_ownership: set[tuple[int, int]] = set()
+    regions = report_regions(by_row, date1904, name_headers, check_ownership=check_ownership)
     publications = []
     try:
         for region, inherited, shared_rulers in regions:
             bind_row_index(region)
             publications.append(_blocks_indexed(
                 sheet, region, date1904, edges, hidden_cols, hidden_row_ids, summary_below,
-                defined_names, name_headers, fallbacks, inherited, shared_rulers,
+                defined_names, name_headers, fallbacks, inherited, shared_rulers, check_ownership,
             ))
     finally:
         clear_row_index()
@@ -213,7 +215,36 @@ def _blocks_for_sheet(
         all_axes.extend(axes)
         all_notes.extend(notes)
     _disambiguate_ids(all_blocks)
+    if check_ownership:
+        layout = SheetLayout(name=sheet, blocks=all_blocks, axes=all_axes)
+        if warning := _unowned_amount_warning(layout, check_ownership):
+            all_notes.append(warning)
     return all_blocks, all_axes, list(dict.fromkeys(all_notes))
+
+
+def _unowned_amount_warning(sheet: SheetLayout, candidates: set[tuple[int, int]]) -> str | None:
+    """Check the actual rows, including later scalar and transposed owners."""
+    pending = defaultdict(set)
+    for r, c in candidates:
+        pending[r].add(c)
+    for block in sheet.blocks:
+        headers = period_headers(sheet, block)
+        cols = {h.col for h in headers if not h.row}
+        for row in block.rows:
+            if row.value_col:
+                for h in headers:
+                    if h.row in pending:
+                        pending[h.row].discard(row.value_col)
+            elif row.row in pending:
+                pending[row.row].difference_update(cols.difference(row.excluded_cols))
+    count = sum(map(len, pending.values()))
+    if not count:
+        return None
+    r, c = min((r, min(cols)) for r, cols in pending.items() if cols)
+    return (
+        f"{count} value cell(s) without a row owner under a separate calendar "
+        f"(e.g. {sheet.name}!{format_addr(c, r)})"
+    )
 
 
 def _blocks_indexed(
@@ -229,6 +260,7 @@ def _blocks_indexed(
     fallbacks: DateFallbacks | None = None,
     ancestors: dict[int, list[dict]] | None = None,
     shared_rulers: dict[tuple[int, int], tuple[int, int]] | None = None,
+    calendar_cells: set[tuple[int, int]] | None = None,
 ) -> tuple[list[Block], list[TimeAxis], list[str]]:
     grids, grid_cells = sensitivity_blocks(sheet, by_row, date1904)
     if grid_cells:
@@ -471,7 +503,9 @@ def _blocks_indexed(
         [*blocks, *scalar_blocks] if scalar_blocks else blocks,
         header_rows,
         hidden_cols,
-        taken=_vertical_period_cells(axes) | side_taken,
+        # Even without a row name these amounts have a calendar. Do not
+        # let fallback coverage invent a generic matrix named e.g. "USD".
+        taken=_vertical_period_cells(axes) | side_taken | (calendar_cells or set()),
         axes=axes,
     )
     if covered or grids or panels or sparse_params or snapshots:

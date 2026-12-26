@@ -1,8 +1,8 @@
-"""Positive structural evidence for a shared row across scenario bands.
+"""Identify the owner of amounts under a second calendar.
 
-A single reference is not ownership. The first value in every affected row
-must be derived from that same row of the other ruler; every subsequent value
-must be rooted there too. Do not reinterpret an explicit second measure stub.
+An empty repeated name field can continue aligned rows with typed amounts.
+A populated scenario annotation needs stronger proof: a common parent and
+a formula chain back to the same source row.
 """
 
 import re
@@ -146,7 +146,7 @@ def _header_band(left, right, band, rows):
     )
 
 
-def formula_continuation(left, right, band, rows, date1904):
+def row_continuation(left, right, band, rows, date1904):
     """Prove continuity only if no independent measurement schema contradicts it."""
     from finance_context.context.measure import parse_measure
 
@@ -161,18 +161,6 @@ def formula_continuation(left, right, band, rows, date1904):
         left, right, band, date1904
     ):
         return False
-    # A parent report above both local headings is supporting evidence;
-    # arbitrary cross-table dependencies in unrelated tables are not enough.
-    if not any(
-        not c.get("hidden")
-        and isinstance(c.get("cached_value"), str)
-        and int(c["col"]) <= left.label
-        and (c.get("merge_end_col") or 0) >= right.values[-1]
-        for r in rows
-        if r < min(left.caption_row, right.caption_row)
-        for c in band[r]
-    ):
-        return False
     titles = []
     for r in rows:
         if r >= right.row:
@@ -184,6 +172,21 @@ def formula_continuation(left, right, band, rows, date1904):
                 if isinstance(title, str) and not c.get("hidden"):
                     titles.append(title)
     attributes = _contract_attributes(right, band, date1904, titles)
+    # For an ordinary repeated stub the evidence is in the body. A
+    # separate local title or a bespoke field needs the stronger proof.
+    aligned = right.declared and not attributes and (
+        not right.enclosed or any(_SCENARIO.search(t) for t in titles)
+    )
+    if not aligned and not any(
+        not c.get("hidden")
+        and isinstance(c.get("cached_value"), str)
+        and int(c["col"]) <= left.label
+        and (c.get("merge_end_col") or 0) >= right.values[-1]
+        for r in rows
+        if r < min(left.caption_row, right.caption_row)
+        for c in band[r]
+    ):
+        return False
     measures = [parse_measure(label=t) for t in titles]
     if not attributes and any(m.unit for m in measures):
         return False
@@ -242,6 +245,8 @@ def formula_continuation(left, right, band, rows, date1904):
                 or _is_number(_text(c, date1904) or "")
             )
         }
+        if not rooted:
+            return False
         # Also honour units explicitly declared in the receiving cells'
         # numeric formats or in their own report title (even without Unit).
         # Never infer measure from an arbitrary supplier/contract attribute.
@@ -269,12 +274,15 @@ def formula_continuation(left, right, band, rows, date1904):
                 for k in ("unit", "currency", "per", "scale")
             ):
                 return False
-            if not c.get("formula_raw") and not c.get("ast_json"):
-                return False
-            sheet = c["sheet"]
-            refs = _direct_columns(_ast_for(c, sheet), sheet, r)
-            if not refs or not refs <= rooted:
+            # A typed forecast can itself feed later periods. A cached
+            # formula still has to belong to this row, even in a mixed run.
+            if c.get("formula_raw") or c.get("formula_template") or c.get("ast_json"):
+                sheet = c["sheet"]
+                refs = _direct_columns(_ast_for(c, sheet), sheet, r)
+                if not refs or not refs <= rooted:
+                    return False
+            elif not aligned:
                 return False
             rooted.add(int(c["col"]))
         seen_names.add(name)
-    return len(seen_names) > 1
+    return bool(seen_names) if aligned else len(seen_names) > 1

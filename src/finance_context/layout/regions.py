@@ -15,7 +15,7 @@ from typing import NamedTuple
 
 from finance_context.layout.cells import _is_number, _text
 from finance_context.layout.periods import classify_header
-from finance_context.layout.row_continuation import body_name, formula_continuation
+from finance_context.layout.row_continuation import body_name, row_continuation
 from finance_context.layout.rows import (
     _DEFAULT_NAME_HEADERS,
     _caption_role,
@@ -419,7 +419,37 @@ def _continuous_lane(a, b, by_row, rows, end, date1904):
     return next(islice(body, 1, 2), None) is None
 
 
-def report_regions(by_row, date1904, name_headers=None):
+def _unnamed_amounts(headers, band, rows, date1904):
+    """Candidate losses at a cut. A later layout pass may still claim them."""
+    for i, h in enumerate(headers):
+        if not h.declared or len(h.values) < 2:
+            continue
+        stop = headers[i + 1].caption_row if i + 1 < len(headers) else float("inf")
+        values = set(h.values)
+        columns = {
+            int(c["col"])
+            for c in band[h.row]
+            if int(c["col"]) in values
+            and (hit := classify_header(_text(c, date1904) or ""))
+            and hit.kind == "period"
+        }
+        if len(columns) < 2:
+            continue
+        for idx in range(bisect_right(rows, h.row), bisect_left(rows, stop)):
+            row = rows[idx]
+            if body_name(h, band[row], date1904):
+                continue
+            for cell in band[row]:
+                col = int(cell["col"])
+                if col in columns and not cell.get("hidden") and (
+                    cell.get("formula_raw")
+                    or cell.get("formula_template")
+                    or _is_number(_text(cell, date1904) or "")
+                ):
+                    yield row, col
+
+
+def report_regions(by_row, date1904, name_headers=None, *, check_ownership=None):
     """Sparse coordinate views, preserving source addresses and heading ancestry."""
     heads = _headings(
         by_row, date1904, _DEFAULT_NAME_HEADERS if name_headers is None else name_headers
@@ -500,11 +530,15 @@ def report_regions(by_row, date1904, name_headers=None):
                 (b.row, b.values[0]): (a.row, a.values[0])
                 for b in groups[right]
                 for a in groups[left]
-                if formula_continuation(a, b, band, band_rows, date1904)
+                if row_continuation(a, b, band, band_rows, date1904)
             }
             shared.update(continuations)
             if not continuations:
                 cuts.append(right)
+                if check_ownership is not None:
+                    check_ownership.update(
+                        _unnamed_amounts(groups[right], band, band_rows, date1904)
+                    )
         if cuts:
             regions.extend(
                 (local, inherited, shared)

@@ -214,3 +214,59 @@ def test_measure_and_name_evidence_are_independent(tmp_path, en, swap, variant):
                 )
             elif not en:
                 assert o["scale_factor"] != 1000
+
+
+@pytest.mark.parametrize("title", [False, True])
+@pytest.mark.parametrize("mode", ["values", "formulas", "mixed"])
+@pytest.mark.parametrize("en,swap", list(product([False, True], repeat=2)))
+def test_empty_repeated_caption_keeps_the_whole_series(tmp_path, title, mode, en, swap):
+    item, unit = ("Item", "Unit") if en else ("Показатель", "Ед. изм.")
+    name, measure = ("C", "B") if swap else ("B", "C")
+    labels = ("Revenue", "Costs") if en else ("Выручка", "Расходы")
+    cols = "DEFIJK"
+    cells = [
+        _text(name + "3", item),
+        _text(measure + "3", unit),
+        _text("H3", item),
+        *(CellSpec(col + "3", str(year)) for year, col in enumerate(cols, 2023)),
+    ]
+    heading = "Operating plan" if en else "План продаж"
+    if title:
+        cells.append(_text("B1", heading))
+    expected = []
+    for r, label in enumerate(labels, 4):
+        cells.extend(
+            [_text(f"{name}{r}", label), _text(f"{measure}{r}", "USD" if en else "тыс. руб.")]
+        )
+        for i, value in enumerate((100, 110, 120, 130, 131, 132)):
+            addr = cols[i] + str(r)
+            formula = None
+            if i >= 3 and (mode == "formulas" or mode == "mixed" and i != 4):
+                formula = f"$F{r}+10" if i == 3 else f"{cols[i - 1]}{r}+1"
+            amount = str(value + (r - 4) * 20)
+            cells.append(CellSpec(addr, amount, formula=formula))
+            expected.append((addr, label, str(2023 + i), amount, formula))
+    cells.sort(key=lambda cell: parse_addr(cell.addr)[::-1])
+    book = SheetSpec("Plan", cells, merges=["B1:K1"] if title else [])
+    rows = published_rows(tmp_path, book)
+    # An optional title can also have empty observations on its own row.
+    if title:
+        assert all(
+            o["value"] is None for item, obs in rows if item["label"] == heading for o in obs
+        )
+        rows = [(item, obs) for item, obs in rows if item["label"] != heading]
+    assert sorted(
+        (
+            o["source"]["cell"],
+            item["label"],
+            o["period_id"],
+            o["value"],
+            (o.get("formula") or {}).get("text"),
+        )
+        for item, obs in rows
+        for o in obs
+    ) == sorted(expected)
+    assert len({item["row_key"] for item, _ in rows}) == 2
+    assert {(o["unit"]["currency"], o["scale_factor"]) for _, obs in rows for o in obs} == {
+        ("USD", 1) if en else ("RUB", 1000)
+    }
