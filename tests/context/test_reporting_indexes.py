@@ -1,0 +1,268 @@
+"""An explicit reporting year can share its stub with row numbers and line codes."""
+
+import pytest
+from tests.helpers.pipeline_api import published_rows
+from tests.helpers.xlsx import CellSpec, SheetSpec, col_row
+
+from finance_context.layout.detect import detect_layout
+
+
+def _text(addr, value):
+    return CellSpec(addr, value, type="inlineStr")
+
+
+def _report(en, col=None, *, numbers=False, year_codes=False):
+    item, unit = ("Item", "Unit") if en else ("Статья", "Ед. изм.")
+    labels = ["Sales", "Expenses"] if en else ["Выручка", "Расходы"]
+    amounts = ["137", "59"]
+    codes = ["1", "2"] if numbers else ["2110", "2120"]
+    if year_codes:
+        codes = ["2022", "2023", "2024"]
+        labels.append("Rent" if en else "Аренда")
+        amounts.append("73")
+    cells = [
+        _text("G4", "Reporting year" if en else "Отчётный год"),
+        _text("C5", item),
+        _text("D5", unit),
+        CellSpec("H5", "2025"),
+    ]
+    if col:
+        caption = ("No." if en else "№ п/п") if numbers else ("Line code" if en else "Код строки")
+        cells.append(_text(col + "5", caption))
+    for r, (label, amount, code) in enumerate(zip(labels, amounts, codes, strict=True), 6):
+        cells += [
+            _text(f"C{r}", label),
+            _text(f"D{r}", "USD" if en else "тыс. руб."),
+            CellSpec(f"H{r}", amount),
+        ]
+        if col:
+            cells.append(CellSpec(f"{col}{r}", code))
+    return SheetSpec("Report", cells, merges=["G4:H4"])
+
+
+@pytest.mark.parametrize("en", [False, True])
+@pytest.mark.parametrize(
+    "col,numbers", [(None, False), ("B", True), ("E", True), ("B", False), ("E", False)]
+)
+def test_index_keeps_only_reported_amounts(tmp_path, en, col, numbers):
+    rows = published_rows(tmp_path, _report(en, col, numbers=numbers))
+    currency, scale = ("USD", 1) if en else ("RUB", 1000)
+    assert len(rows) == 2
+    facts = []
+    for row, observations in rows:
+        [obs] = observations
+        assert row["label"] == obs["label"]
+        assert obs["source"]["sheet"] == "Report"
+        assert obs["period_id"] == "2025"
+        assert (obs["unit"]["currency"], obs["scale_factor"]) == (currency, scale)
+        facts.append((obs["source"]["cell"], row["label"], obs["value"], obs["normalized_value"]))
+    assert sorted(facts) == [
+        ("H6", "Sales" if en else "Выручка", "137", str(137 * scale)),
+        ("H7", "Expenses" if en else "Расходы", "59", str(59 * scale)),
+    ]
+
+
+@pytest.mark.parametrize("en,col", [(True, "B"), (False, "E")])
+def test_year_like_codes_are_not_a_vertical_ruler(tmp_path, en, col):
+    book = _report(en, col, year_codes=True)
+    rows = published_rows(tmp_path, book)
+    assert sorted(
+        (o["source"]["cell"], o["period_id"], o["value"]) for _, obs in rows for o in obs
+    ) == [("H6", "2025", "137"), ("H7", "2025", "59"), ("H8", "2025", "73")]
+
+
+@pytest.mark.parametrize("en", [False, True])
+@pytest.mark.parametrize("prefix", ["section", "flags"])
+def test_index_header_reaches_past_unnumbered_rows(tmp_path, en, prefix):
+    book = _report(en, "B", year_codes=True)
+    start = 7 if prefix == "section" else 8
+    for cell in book.cells:
+        _, row = col_row(cell.addr)
+        if row >= 6:
+            cell.addr = cell.addr[0] + str(row + start - 6)
+    if prefix == "section":
+        book.cells.append(_text("C6", "Operations" if en else "Операционная деятельность"))
+    else:
+        book.cells += [
+            _text("C6", "Actual" if en else "Факт"),
+            CellSpec("H6", "1"),
+            _text("C7", "Forecast" if en else "План"),
+            CellSpec("H7", "0"),
+        ]
+    rows = published_rows(tmp_path, book)
+    expected = [(f"H{r}", "2025", v) for r, v in enumerate(["137", "59", "73"], start)]
+    if prefix == "flags":
+        expected += [("H6", "2025", "1"), ("H7", "2025", "0")]
+    else:
+        expected.append(("H6", "2025", None))
+    assert sorted(
+        (o["source"]["cell"], o["period_id"], o["value"]) for _, obs in rows for o in obs
+    ) == sorted(expected)
+
+
+@pytest.mark.parametrize("en", [False, True])
+@pytest.mark.parametrize("index", [True, False])
+def test_title_over_the_code_field_does_not_make_codes_amounts(tmp_path, en, index):
+    book = _report(en, "B")
+    book.cells += [
+        _text("B2", "For Q2 2025" if en else "Итоги за 9 месяцев"),
+        CellSpec("B8", "2130"),
+        _text("C8", "Rent" if en else "Аренда"),
+        _text("D8", "USD" if en else "тыс. руб."),
+        CellSpec("H8", "73"),
+    ]
+    if not index:
+        next(c for c in book.cells if c.addr == "B5").value = "Amount" if en else "Сумма"
+    rows = published_rows(tmp_path, book)
+    facts = [o for _, obs in rows for o in obs if o["source"]["cell"][1:] in {"6", "7", "8"}]
+    assert all(o["period_id"] != "2025" for o in facts)
+    scale = 1 if en else 1000
+    expected = [(f"H{r}", v) for r, v in enumerate((137, 59, 73), 6)]
+    if not index:
+        expected.extend((f"B{r}", v) for r, v in enumerate((2110, 2120, 2130), 6))
+    assert sorted((o["source"]["cell"], o["normalized_value"]) for o in facts) == sorted(
+        (addr, str(v * scale)) for addr, v in expected
+    )
+
+
+@pytest.mark.parametrize("en", [False, True])
+@pytest.mark.parametrize("section", ["note", "title", "quarter"])
+def test_service_field_under_a_section_title(tmp_path, en, section):
+    book = _report(en, "B", year_codes=True)
+    for c in book.cells:
+        col, row = col_row(c.addr)
+        if row >= 6:
+            c.addr = c.addr[0] + str(row + 1)
+            if col == 2 and section == "quarter":
+                c.value = str(2100 + 10 * (row - 6))
+    title = "Service fees" if en else "Сервисные платежи"
+    if section == "note":
+        book.cells += [
+            _text("C6", title),
+            _text("F5", "Note" if en else "Примечание"),
+            _text("F6", "See appendix" if en else "См. приложение"),
+        ]
+    else:
+        book.cells.append(_text("B6", title))
+        if en:
+            book.merges.append("B6:H6")
+    if section == "quarter":
+        quarter = "Statement for Q2 2025" if en else "Отчёт за II квартал 2025 года"
+        book.cells.append(CellSpec("B2", quarter, formula=f'"{quarter}"', type="str"))
+    rows = published_rows(tmp_path, book)
+    amounts = sorted(
+        (o["source"]["cell"], o["period_id"], o["normalized_value"])
+        for _, obs in rows for o in obs if o["normalized_value"] is not None
+    )
+    period = "value" if section == "quarter" else "2025"
+    assert amounts == [
+        (f"H{r}", period, str(v if en else v * 1000)) for r, v in enumerate((137, 59, 73), 7)
+    ]
+
+
+def _axes(book, formats=None):
+    cells = []
+    for cell in book.cells:
+        col, row = col_row(cell.addr)
+        cells.append(
+            dict(
+                sheet=book.name,
+                col=col,
+                row=row,
+                addr=cell.addr,
+                cached_value=cell.value,
+                number_format=(formats or {}).get(cell.addr),
+                formula_raw=cell.formula,
+                merge_end_col=8 if cell.addr == "G4" else None,
+            )
+        )
+    return detect_layout(cells).sheets[0].axes
+
+
+@pytest.mark.parametrize("en", [False, True])
+@pytest.mark.parametrize(
+    "conflict",
+    ["date", "money", "formula", "fraction", "amount", "short", "other_code", "year", "serial"],
+)
+def test_index_is_not_permission_to_ignore_competing_evidence(en, conflict):
+    book = _report(en, "E")
+    spec = {c.addr: c for c in book.cells}
+    formats = {}
+    if conflict == "date":
+        spec["E5"].value = "Date" if en else "Дата"
+        spec["E6"].value, spec["E7"].value = "2023", "2024"
+    if conflict == "money":
+        formats["E6"] = '#,##0 "USD"'
+    if conflict == "formula":
+        spec["E7"].formula = "H7*2"
+    if conflict == "fraction":
+        spec["E6"].value = "127.50"
+    if conflict == "amount":
+        book.cells += [CellSpec("J6", "120"), CellSpec("J7", "52")]
+    if conflict == "short":
+        book.cells.append(_text("A2", "Q3 results" if en else "Итоги за 9 месяцев"))
+    if conflict == "other_code":
+        spec["E5"].value = "Currency code" if en else "Код валюты"
+    if conflict == "year":
+        spec["G4"].value = "Year" if en else "Год"
+    if conflict == "serial":
+        book.cells.append(CellSpec("F6", "45300"))
+        formats["F6"] = "dd.mm.yyyy"
+    assert not any(p.period_key == "2025" for a in _axes(book, formats) for p in a.periods)
+
+
+def test_partial_report_does_not_promote_the_codes_to_a_calendar():
+    book = _report(False, "B", year_codes=True)
+    book.cells.append(_text("B3", "Итоги за 9 месяцев"))
+    assert not _axes(book)
+
+
+def test_vertical_dates_survive_an_index_caption_without_matching_body():
+    book = _report(True, "B", year_codes=True)
+    formats = {c.addr: "dd.mm.yyyy" for c in book.cells if c.addr in {"B6", "B7", "B8"}}
+    for c in book.cells:
+        if c.addr in formats:
+            c.value = {"B6": "44562", "B7": "44927", "B8": "45292"}[c.addr]
+    [axis] = _axes(book, formats)
+    assert axis.transposed
+    assert [p.period_key for p in axis.periods] == ["2022", "2023", "2024"]
+
+
+def test_real_vertical_calendar_outside_report_keeps_its_periods():
+    book = _report(True, "B", year_codes=True)
+    book.cells += [_text("B21", "Date"), _text("C21", "Revenue")]
+    for r in range(22, 25):
+        book.cells += [CellSpec(f"B{r}", str(2000 + r)), CellSpec(f"C{r}", "140")]
+    [axis] = _axes(book)
+    assert axis.transposed
+    assert [(p.row, p.period_key) for p in axis.periods] == [
+        (22, "2022"), (23, "2023"), (24, "2024")
+    ]
+
+
+def test_new_series_names_end_the_index_field():
+    book = _report(True, "B", year_codes=True)
+    book.cells += [_text("B3", "Line code"), _text("C3", "Item")]
+    for cell in book.cells:
+        if cell.addr == "B5":
+            cell.value = ""
+        if cell.addr == "C5":
+            cell.value = "Revenue"
+        if cell.addr == "D5":
+            cell.value = "Expenses"
+    [axis] = _axes(book)
+    assert axis.transposed
+    assert [p.period_key for p in axis.periods] == ["2022", "2023", "2024"]
+
+
+def test_text_only_prior_table_cannot_supply_a_year():
+    book = _report(False, "B")
+    book.cells += [
+        _text("C1", "Статья"),
+        _text("D1", "Ед. изм."),
+        CellSpec("H1", "2019"),
+        _text("C2", "Прочие"),
+        _text("D2", "руб."),
+        _text("H2", "Нет данных"),
+    ]
+    assert not any(p.period_key == "2019" for a in _axes(book) for p in a.periods)

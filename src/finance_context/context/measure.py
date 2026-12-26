@@ -7,7 +7,12 @@ from dataclasses import dataclass
 from functools import lru_cache
 
 from finance_context.layout.cells import parse_number
-from finance_context.layout.units import annotated_unit_caption, is_unit_text
+from finance_context.layout.units import (
+    annotated_unit_caption,
+    is_period_unit,
+    is_unit_text,
+    unit_parts,
+)
 
 _LOGGER = logging.getLogger("finance_context.pipeline")
 
@@ -50,7 +55,7 @@ _COUNT_TEXT = re.compile(r"\b(months?|days?|hours?|veh|mw|mwh|count)\b", re.I)
 _PER_YEAR = re.compile(r"per year|/year", re.I)
 _COUNT_PER = re.compile(r"^\s*(months?|days?|hours?|weeks?)\s+(per|in a|/)\s+", re.I)
 _PER_UNIT = re.compile(r"/\s*(mwh|mw|mwp|kwh|kw|gwh|unit|veh|tonne|t|т|bbl|m3)\b", re.I)
-_THOUSANDS = re.compile(r"'000(?!')|\b000s\b|\(000\)", re.I)
+_THOUSANDS = re.compile(r"'000(?!')|\b000s\b|\(000\)|\bths\b", re.I)
 _MILLIONS = re.compile(r"'000'000|\b(?:mln|mn|mm)\b", re.I)
 # ISO codes that are not ordinary English words. RUR is the old rouble code.
 # TRY/ALL/PEN and the other word-like codes are recognized only next to a scale.
@@ -62,6 +67,9 @@ _SAFE_ISO = (
 _SCALED_ISO = _SAFE_ISO + "|TRY|ALL|PEN|COP|GEL|MAD|TOP|SOS|CUP"
 # В паре код ограничен разделителем. В старых отчётах встречается также BYR.
 _PAIR_ISO = _SCALED_ISO + "|BYR"
+_PAIR_CODE = re.compile(_PAIR_ISO, re.I)
+# Без «стерлингов» слово может быть весом: цена за фунт верна в обоих чтениях.
+_WEIGHT_OR_CURRENCY = re.compile(r"фунт(?:ов|а|ы)?|pounds?", re.I)
 _FX_PAIR = re.compile(rf"(?<!\w)(?:{_PAIR_ISO})\s*/\s*(?:{_PAIR_ISO})(?!\w)", re.I)
 # Bare `000` is a number (`1000 USD`), not a scale. The quoted form is `RUB'000`.
 _SCALE_TOKEN = r"mln|mn|mm|bn|k|m|'000"
@@ -75,7 +83,7 @@ _ISO_SCALED = re.compile(
 _MULTIPLIER_WORD = re.compile(
     r"thousands?|millions?|billions?|тысяч[аи]?|милли(?:он|ард)(?:а|ов|ы)?"
 )
-_LOCAL_MULTIPLIER = rf"(?:(?:тыс|млн|млрд)\.?|{_MULTIPLIER_WORD.pattern})"
+_LOCAL_MULTIPLIER = rf"(?:(?:тыс|млн|млрд|ths)\.?|{_MULTIPLIER_WORD.pattern})"
 _LOCAL_CURRENCY = (
     rf"(?:{_SAFE_ISO}|US\$|(?:российских\s+)?руб(?:лей|\.)?|долл(?:ар(?:ов|а|ы)?)?\.?\s+США)"
 )
@@ -91,6 +99,11 @@ _FIELD_CURRENCY = (
     r"pounds?|dollars?|euros?)"
 )
 _FIELD_SCALE = rf"(?:{_LOCAL_MULTIPLIER}|{_SCALE_TOKEN}|(?:тысяч|миллион|миллиард)ах)\.?"
+_NEGATED_SCALE = re.compile(
+    rf"\b(?:не\s+(?:в\s+)?|not\s+(?:in\s+)?)(?:{_FIELD_CURRENCY}\s+)?"
+    rf"{_FIELD_SCALE}(?:\s*{_FIELD_CURRENCY})?(?!\w)",
+    re.I,
+)
 _MONEY_FIELD = re.compile(
     rf"(?:(?:в|in)\s+)?(?:{_FIELD_SCALE}\s*{_FIELD_CURRENCY}"
     rf"|{_FIELD_CURRENCY}(?:(?:,\s*|\s+)(?:in\s+|в\s+)?{_FIELD_SCALE})?)"
@@ -238,14 +251,19 @@ def _fill(base: Measure, extra: Measure) -> Measure:
 
 def has_currency_pair(text: str | None) -> bool:
     """Само упоминание пары исключает заимствование единицы."""
-    return bool(text and "/" in text and _FX_PAIR.search(text))
+    return bool(text and (("/" in text and _FX_PAIR.search(text)) or _pair_caption(text)))
+
+
+def _pair_caption(text: str) -> bool:
+    measure = compound_measure(text.strip())
+    return measure is not None and measure.unit == "ratio"
 
 
 def is_currency_pair(text: str) -> bool:
     """Самостоятельная котировка или название курса с пояснением."""
     pair = _FX_PAIR.search(text)
     if not pair:
-        return False
+        return _pair_caption(text)
     before = text[:pair.start()].casefold().strip(" ()[]:.,").split()
     after = text[pair.end():].casefold().strip(" ()[]:.,").split()
     # Метки котировок могут стоять по обе стороны пары.
@@ -268,9 +286,38 @@ def is_currency_pair(text: str) -> bool:
     return bool(opening and note.strip().casefold() in modifiers)
 
 
+@lru_cache(maxsize=1024)
+def compound_measure(text: str) -> Measure | None:
+    """В отдельной единице валюта и масштаб относятся только к числителю."""
+    parts = unit_parts(text)
+    if not parts:
+        return None
+    numerator, denominator = parts
+    code = _PAIR_CODE.fullmatch(numerator)
+    if not code and not is_unit_text(numerator):
+        return None
+    currency = _normalize_iso(numerator) if code else currency_code_from_text(numerator)
+    if not currency:
+        return None
+    if is_period_unit(denominator):
+        return Measure(unit="money", currency=currency, scale=_scale_from(numerator, currency))
+    if _PAIR_CODE.fullmatch(denominator) or (
+        not _WEIGHT_OR_CURRENCY.fullmatch(denominator) and currency_code_from_text(denominator)
+    ):
+        _LOGGER.info("measure reason=currency_pair")
+        return Measure(unit="ratio")
+    _LOGGER.info("measure reason=price")
+    return Measure(
+        unit="price", currency=currency, scale=_scale_from(numerator, currency) or "unit",
+        per=_per_label(denominator),
+    )
+
+
 def _parse_text(text: str) -> Measure:
-    if not text.strip():
+    if not text.strip() or negated_unit(text):
         return Measure()
+    if compound := compound_measure(text.strip()):
+        return compound
     if has_currency_pair(text):
         if is_currency_pair(text):
             _LOGGER.info("measure reason=currency_pair")
@@ -330,6 +377,8 @@ def unit_caption(text: str | None) -> str | None:
     if blob.casefold() == "index":
         return blob
     stripped = _PER_ANNUM_SUFFIX.sub("", blob).strip()
+    if stripped.endswith("/"):
+        return blob  # Keep the denominator in «USD/p.a.».
     if not stripped or stripped.casefold() in {"p.a.", "p.a", "pa", "per annum"}:
         return None
     return stripped
@@ -506,8 +555,19 @@ def is_iso_unit_caption(text: str | None) -> bool:
     )
 
 
+def negated_unit(text: str) -> bool:
+    """A denial may have a note, just like an affirmative unit field."""
+    prefix, marker, note = text.strip().partition("(")
+    return bool((not marker or note.endswith(")")) and _NEGATED_SCALE.fullmatch(prefix.strip()))
+
+
 def is_money_field(text: str) -> bool:
-    return _MONEY_FIELD.fullmatch(text.strip()) is not None
+    # A denial in a dedicated unit field still belongs to that field.
+    # Keep it available to block the banner without asserting a new unit.
+    amount, comma, denial = text.partition(",")
+    if comma and negated_unit(denial):
+        text = amount
+    return bool(_MONEY_FIELD.fullmatch(text.strip()) or negated_unit(text))
 
 
 def _iso_scale(text: str) -> str | None:
@@ -529,6 +589,7 @@ def _iso_scale(text: str) -> str | None:
 def _named_scales(
     text: str, currency: str | None, *, is_amount_format: bool = False,
 ) -> tuple[str, ...]:
+    text = _NEGATED_SCALE.sub(" ", text)
     blob = text.casefold().strip()
     # The row *is* the multiplier (`Thousand` = 1000), not a scaled amount.
     if not is_amount_format and _MULTIPLIER_WORD.fullmatch(blob):

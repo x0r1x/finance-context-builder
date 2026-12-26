@@ -23,7 +23,7 @@ from tests.helpers.xlsx import CellSpec, SheetSpec, build_xlsx
 
 from finance_context.api.app import create_app
 from finance_context.app.ids import job_id_for, sha256_bytes
-from finance_context.app.publisher import publisher_fingerprint
+from finance_context.app.pipeline import Pipeline
 from finance_context.jobqueue.queue import INFLIGHT_STATUSES
 from finance_context.jobqueue.spawn import run_lock_busy
 from finance_context.settings import Settings
@@ -195,26 +195,11 @@ def test_ready_post_logs_job_reuse_and_does_not_launch(tmp_path: Path, caplog) -
     data = source.read_bytes()
     job_id = job_id_for(sha256_bytes(data))
     dest = _job_dir(tmp_path, job_id)
-    dest.mkdir(parents=True)
-    for name in (
-        "context/context.json",
-        "context/context.md",
-        "graph/graph.json",
-        "graph/graph.md",
-    ):
-        path = dest / name
-        path.parent.mkdir(parents=True, exist_ok=True)
-        path.write_text("{}\n", encoding="utf-8")
-    (dest / "meta" / "meta.json").parent.mkdir(parents=True, exist_ok=True)
-    (dest / "meta" / "meta.json").write_text(
-        json.dumps(
-            {
-                "status": "succeeded",
-                "stage": "done",
-                "publisher": publisher_fingerprint(),
-            }
-        ),
-        encoding="utf-8",
+    book = _book_dir(tmp_path, job_id)
+    (book / "source").mkdir(parents=True)
+    (book / "source" / "source.xlsx").write_bytes(data)
+    Pipeline(Settings(data_dir=tmp_path / "data", _env_file=None)).run(
+        dest, job_id=job_id, shared_dir=book, source_filename=source.name
     )
     caplog.set_level(logging.INFO, logger="finance_context")
     with _app(tmp_path) as client:

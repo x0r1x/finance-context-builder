@@ -40,7 +40,7 @@ router = APIRouter()
 _NOT_MODIFIED = {304: {"description": "Not modified"}}
 _OWN_LABEL = "Case-insensitive substring of the row's own label."
 # Bump when the observation body can change for unchanged input artifacts.
-_OBSERVATION_REPRESENTATION_VERSION = 13
+_OBSERVATION_REPRESENTATION_VERSION = 16
 
 
 def _stat_head(etag: str) -> Response:
@@ -266,8 +266,8 @@ def _observations(
         return cached_json(read(inputs), etag)
 
     for _ in range(TRACE_READ_ATTEMPTS):
-        inputs = ObservationInputs.capture(dest, book, with_trace=bool(precedent_depth))
         try:
+            inputs = ObservationInputs.capture(dest, book, with_trace=bool(precedent_depth))
             return inputs.read_consistently(
                 dest, book, lambda inputs=inputs: respond(inputs)
             )

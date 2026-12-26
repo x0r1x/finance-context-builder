@@ -25,7 +25,7 @@ _INDEX_HEADER = re.compile(
     r"|no\.?"
     r"|код(?:\s+(?:показателя|строки|статьи))?"
     r"|code"
-    r"|(?:indicator|line\s+item)\s+code"
+    r"|(?:indicator|line(?:\s+item)?)\s+code"
     r")$",
     re.IGNORECASE,
 )
@@ -810,6 +810,7 @@ def _column_roles(
         caption = _column_caption(by_row, col, date1904)
         if caption and _is_index_header(caption):
             roles[col] = "index"
+    roles.update(dict.fromkeys(_local_indexes(by_row, date1904), "index"))
     for col, texts in _column_bodies(by_row, date1904).items():
         if roles.get(col) == "index":
             continue
@@ -947,6 +948,69 @@ def _named_column_role(text: str) -> str | None:
 def _is_index_header(text: str) -> bool:
     compact = re.sub(r"\s+", " ", text.replace("\xa0", " ")).strip()
     return bool(_INDEX_HEADER.fullmatch(compact))
+
+
+def _index_value(cell: dict, date1904: bool) -> bool:
+    """An index caption only exempts literal, unscaled whole numbers."""
+    fmt = (cell.get("number_format") or "").casefold()
+    return (
+        not cell.get("formula_raw")
+        and not cell.get("formula_template")
+        and not cell.get("merge_end_col")
+        and cell.get("cache_type") not in {"b", "e"}
+        and (fmt in {"", "general", "@"} or re.fullmatch("0+", fmt))
+        and re.fullmatch(r"\d+(?:\.0+)?", (_text(cell, date1904) or "").strip()) is not None
+    )
+
+
+def _index_section(cell, cells, date1904: bool) -> bool:
+    """A standalone title can start in the index column, merged or not."""
+    text = _text(cell, date1904) or ""
+    return (
+        cell.get("cache_type") not in {"b", "e", "d"}
+        and not _is_number(text)
+        and any(ch.isalpha() for ch in text)
+        and not _header_role(text)
+        and not any(
+            c["col"] != cell["col"]
+            and (_text(c, date1904) or c.get("formula_raw") or c.get("formula_template"))
+            for c in cells
+        )
+    )
+
+
+def _local_indexes(by_row: dict[int, list[dict]], date1904: bool) -> set[int]:
+    """An explicit field beside the item header can sit below a report title."""
+    indexes: set[int] = set()
+    conflicts: set[int] = set()
+    for row in sorted(by_row):
+        cells = by_row[row]
+        for cell in cells:
+            col = int(cell["col"])
+            if cell.get("hidden") or col in conflicts:
+                continue
+            formula = cell.get("formula_raw") or cell.get("formula_template")
+            if (formula or col in indexes) and _index_section(cell, cells, date1904):
+                continue
+            if formula:
+                conflicts.add(col)
+                continue
+            text = _text(cell, date1904) or ""
+            if not text:
+                continue
+            if _is_index_header(text) and any(
+                not c.get("hidden") and _header_role(_text(c, date1904) or "") == "label"
+                for c in cells
+            ):
+                indexes.add(col)
+            elif col in indexes:
+                if not _index_value(cell, date1904):
+                    conflicts.add(col)
+            elif _is_number(text):
+                conflicts.add(col)
+    # Parameter roles cover the whole block. Do not hide unrelated values
+    # above this header or in a subsequent table using the same column.
+    return indexes - conflicts
 
 
 def _column_caption(

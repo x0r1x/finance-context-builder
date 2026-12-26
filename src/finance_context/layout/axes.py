@@ -26,6 +26,7 @@ from finance_context.layout.models import (
     TimeAxis,
     is_series_column,
 )
+from finance_context.layout.params import _index_section, _index_value, _is_index_header
 from finance_context.layout.periods import (
     _HALF_KEY,
     LAYER_BOUNDS,
@@ -53,6 +54,7 @@ from finance_context.layout.periods import (
 )
 from finance_context.layout.rows import (
     _RELATIVE_LABEL,
+    _caption_role,
     _distinct_year_ruler,
     _is_bare_year_text,
     _is_counter_row,
@@ -61,6 +63,7 @@ from finance_context.layout.rows import (
     _is_quarter_token_row,
     _is_starter_row,
     _is_year_banner_row,
+    _label_piece,
     _repeated_year_line,
     _row_can_supply_year,
     _row_label,
@@ -2405,6 +2408,48 @@ def _regular_period_run(keys: list[str]) -> bool:
     return len(keys) >= 3
 
 
+def _line_index_run(
+    by_row: dict[int, list[dict]],
+    col: int,
+    run: list[tuple[int, str, str]],
+    date1904: bool,
+) -> bool:
+    """Line codes can be consecutive years even when names are on the right."""
+    first = run[0][0]
+    unnumbered = []
+    for r in range(first - 1, max(0, first - 1 - _SERIES_NEAR), -1):
+        cells = by_row.get(r, [])
+        cell = _cell_at(cells, col)
+        if not cells or (cell and _index_value(cell, date1904)):
+            continue
+        # Section names and scenario flags can precede the first numbered
+        # line. A new series header or a date field stops the lookup.
+        if not cell or not _text(cell, date1904) or _index_section(cell, cells, date1904):
+            unnumbered.append(cells)
+            continue
+        if cell.get("hidden") or not _is_index_header(_text(cell, date1904) or ""):
+            break
+        roles = {
+            c["col"]: _caption_role(_text(c, date1904) or "")
+            for c in cells if not c.get("hidden")
+        }
+        # Count candidate series only after the stub has identified its
+        # note fields. A note beside a section title is not a second series.
+        for gap in unnumbered:
+            fields = [c for c in gap if roles.get(c["col"]) != "note"]
+            if len(_names_right(fields, col, date1904)) > 1 or any(
+                _caption_role(_text(c, date1904) or "") == "label" for c in fields
+            ):
+                return False
+        labels = {c for c, role in roles.items() if role == "label"}
+        return bool(labels) and all(
+            _index_value(_cell_at(by_row[row], col), date1904)
+            and any(c["col"] in labels and _label_piece(c, date1904) for c in by_row[row])
+            for row, _, _ in run
+        )
+    return False
+
+
 def _entity_list(
     by_row: dict[int, list[dict]],
     col: int,
@@ -2416,6 +2461,8 @@ def _entity_list(
     ``База`` down a column beside ``Год`` stays a ruler. ``A`` / ``B`` / ``C``
     beside ``Founded`` is a list.
     """
+    if _line_index_run(by_row, col, run, date1904):
+        return True
     names: list[str] = []
     for row_n, _key, _shown in run:
         for cell in by_row.get(row_n, []):

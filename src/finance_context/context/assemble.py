@@ -3,6 +3,7 @@ from __future__ import annotations
 import re
 
 from finance_context.context.measure import (
+    _NEGATED_SCALE,
     Measure,
     _combine_measure,
     _format_has_dimension_marker,
@@ -11,6 +12,7 @@ from finance_context.context.measure import (
     _number_format_currencies,
     _observed_numeric_formats,
     _parse_text,
+    compound_measure,
     format_named_scales,
     has_currency_pair,
     is_physical_unit_caption,
@@ -230,6 +232,7 @@ def _non_monetary_row_label(label: str) -> bool:
     maturity = _MATURITY_LABEL.match(label)
     return bool(
         _label_has_dimension_marker(label) or _QUANTITY_LABEL.match(label)
+        or _NEGATED_SCALE.search(label)
         or (maturity and not _MATURITY_BUCKET.fullmatch(label[maturity.end():]))
         or _RATIO_LABEL.match(label) or _RATIO_SUFFIX.search(label)
         or _PROFITABILITY_LABEL.fullmatch(label)
@@ -239,6 +242,23 @@ def _non_monetary_row_label(label: str) -> bool:
 
 def _display_scales(fmt: str) -> bool:
     return bool(_DISPLAY_SCALE.search(_FORMAT_LITERAL.sub("", fmt)))
+
+
+def _display_divisor(fmt: str) -> int:
+    """Each trailing comma divides by 1000. Supported storage scales end at bn."""
+    match = _DISPLAY_SCALE.search(_FORMAT_LITERAL.sub("", fmt))
+    return 1000 ** min(len(match[0]) - 1, 4) if match else 1
+
+
+def _storage_hints(hints: RowHints, formats: list[str]) -> RowHints:
+    # A caption can describe the displayed thousands. It cannot by itself
+    # prove that the stored numbers need another multiplier.
+    if (
+        hints.unit in {"money", "price"} and hints.scale not in (None, "unit")
+        and any(_display_scales(fmt) for fmt in formats)
+    ):
+        hints.scale = None
+    return hints
 
 
 def _resolved_hints(
@@ -261,14 +281,16 @@ def _resolved_hints(
     # A dedicated dimension marker is stronger evidence than a currency
     # mentioned in the caption or inherited from styles. Do not use the
     # report's monetary multiplier or invent a new published unit.
-    if unit_from_cell and is_physical_unit_caption(
-        annotated_unit_caption(unit_from_cell) or unit_from_cell
-    ):
+    caption = annotated_unit_caption(unit_from_cell) or unit_from_cell
+    if caption and is_physical_unit_caption(caption):
         return _measure_hints(parse_measure(unit_from_cell))
     label = layout_row.label or ""
     label_measure = _parse_text(label)
+    compound = compound_measure(caption.strip()) if caption else None
+    if compound and compound.unit == "ratio":
+        return _measure_hints(compound)
     # Валюта котировки в отдельной колонке не превращает курс в сумму.
-    if has_currency_pair(label):
+    if has_currency_pair(label) and (not compound or compound.unit == "money"):
         if label_measure.unit == "ratio":
             return _measure_hints(label_measure)
         unit_text = unit_from_cell
@@ -294,6 +316,8 @@ def _resolved_hints(
         ]
     else:
         formats = [fmt for fmt, _value in samples if fmt]
+    if compound and compound.unit == "price":
+        return _storage_hints(_measure_hints(compound), formats)
     currencies = {
         code for fmt in formats if not _has_percent_operator(fmt)
         for code in _number_format_currencies(fmt)
@@ -310,7 +334,7 @@ def _resolved_hints(
         if explicit.unit is None:
             explicit = _combine_measure(unit_from_cell, label_measure)
         if explicit.unit is not None:
-            return _measure_hints(explicit)
+            return _storage_hints(_measure_hints(explicit), formats)
         if mixed_dimensions:
             return RowHints()
 
@@ -350,12 +374,12 @@ def _resolved_hints(
         Measure(unit="rate") if hinted.unit == "rate"
         else _combine_measure(unit_from_cell, label_measure)
     )
-    return RowHints(
+    return _storage_hints(RowHints(
         unit=row_measure.unit or hinted.unit,
         unit_per=hinted.per or row_measure.per,
         currency=hinted.currency or row_measure.currency,
         scale=hinted.scale or row_measure.scale,
-    )
+    ), formats)
 
 
 def _measure_hints(measure: Measure) -> RowHints:
