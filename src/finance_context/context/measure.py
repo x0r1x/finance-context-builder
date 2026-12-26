@@ -7,7 +7,12 @@ from dataclasses import dataclass
 from functools import lru_cache
 
 from finance_context.layout.cells import parse_number
-from finance_context.layout.units import annotated_unit_caption, is_unit_text, unit_parts
+from finance_context.layout.units import (
+    annotated_unit_caption,
+    is_period_unit,
+    is_unit_text,
+    unit_parts,
+)
 
 _LOGGER = logging.getLogger("finance_context.pipeline")
 
@@ -50,8 +55,8 @@ _COUNT_TEXT = re.compile(r"\b(months?|days?|hours?|veh|mw|mwh|count)\b", re.I)
 _PER_YEAR = re.compile(r"per year|/year", re.I)
 _COUNT_PER = re.compile(r"^\s*(months?|days?|hours?|weeks?)\s+(per|in a|/)\s+", re.I)
 _PER_UNIT = re.compile(r"/\s*(mwh|mw|mwp|kwh|kw|gwh|unit|veh|tonne|t|т|bbl|m3)\b", re.I)
-_THOUSANDS = re.compile(r"'000(?!')|\b000s\b|\(000\)", re.I)
-_MILLIONS = re.compile(r"'000'000|\bmn\b|\bmm\b", re.I)
+_THOUSANDS = re.compile(r"'000(?!')|\b000s\b|\(000\)|\bths\b", re.I)
+_MILLIONS = re.compile(r"'000'000|\b(?:mln|mn|mm)\b", re.I)
 # ISO codes that are not ordinary English words. RUR is the old rouble code.
 # TRY/ALL/PEN and the other word-like codes are recognized only next to a scale.
 _SAFE_ISO = (
@@ -67,16 +72,42 @@ _PAIR_CODE = re.compile(_PAIR_ISO, re.I)
 _WEIGHT_OR_CURRENCY = re.compile(r"фунт(?:ов|а|ы)?|pounds?", re.I)
 _FX_PAIR = re.compile(rf"(?<!\w)(?:{_PAIR_ISO})\s*/\s*(?:{_PAIR_ISO})(?!\w)", re.I)
 # Bare `000` is a number (`1000 USD`), not a scale. The quoted form is `RUB'000`.
-_SCALE_TOKEN = r"mn|mm|bn|k|m|'000"
+_SCALE_TOKEN = r"mln|mn|mm|bn|k|m|'000"
 _ISO_SCALED = re.compile(
     rf"(?<![A-Za-z])(?:(?P<pre>{_SCALE_TOKEN})\s*)?(?P<code>{_SCALED_ISO})"
     rf"(?:\s*(?P<post>{_SCALE_TOKEN}))(?![A-Za-z0-9])"
     rf"|(?<![A-Za-z])(?P<pre2>{_SCALE_TOKEN})\s*(?P<code2>{_SCALED_ISO})(?![A-Za-z0-9])",
     re.IGNORECASE,
 )
+# A bare multiplier word names the multiplier row, not a scaled amount.
+_MULTIPLIER_WORD = re.compile(
+    r"thousands?|millions?|billions?|тысяч[аи]?|милли(?:он|ард)(?:а|ов|ы)?"
+)
+_LOCAL_MULTIPLIER = rf"(?:(?:тыс|млн|млрд|ths)\.?|{_MULTIPLIER_WORD.pattern})"
+_LOCAL_CURRENCY = (
+    rf"(?:{_SAFE_ISO}|US\$|(?:российских\s+)?руб(?:лей|\.)?|долл(?:ар(?:ов|а|ы)?)?\.?\s+США)"
+)
 _LOCAL_SCALED = re.compile(
-    rf"(?:тыс|млн|млрд)(?:\.\s*|\s+)(?:{_SAFE_ISO}|долл(?:ар(?:ов|а|ы)?)?\.?\s+США)"
-    rf"|(?:{_SAFE_ISO})\s*,\s*(?:тыс|млн|млрд)\.?",
+    rf"{_LOCAL_MULTIPLIER}\s+{_LOCAL_CURRENCY}|{_LOCAL_CURRENCY}(?:,\s*|\s+){_LOCAL_MULTIPLIER}"
+    rf"|(?:тыс|млн|млрд)\.{_LOCAL_CURRENCY}",
+    re.IGNORECASE,
+)
+# An entire monetary field may use a preposition, reverse scale order
+# or spell out the currency. A measure inside a line name is not enough.
+_FIELD_CURRENCY = (
+    rf"(?:{_LOCAL_CURRENCY}|[£$€₽]|евро|долл(?:ар(?:ов|а|ы)?)?\.?(?:\s*США)?|"
+    r"pounds?|dollars?|euros?)"
+)
+_FIELD_SCALE = rf"(?:{_LOCAL_MULTIPLIER}|{_SCALE_TOKEN}|(?:тысяч|миллион|миллиард)ах)\.?"
+_NEGATED_SCALE = re.compile(
+    rf"\b(?:не\s+(?:в\s+)?|not\s+(?:in\s+)?)(?:{_FIELD_CURRENCY}\s+)?"
+    rf"{_FIELD_SCALE}(?:\s*{_FIELD_CURRENCY})?(?!\w)",
+    re.I,
+)
+_MONEY_FIELD = re.compile(
+    rf"(?:(?:в|in)\s+)?(?:{_FIELD_SCALE}\s*{_FIELD_CURRENCY}"
+    rf"|{_FIELD_CURRENCY}(?:(?:,\s*|\s+)(?:in\s+|в\s+)?{_FIELD_SCALE})?)"
+    r"(?:\s+(?:без\s+НДС|ex\.?\s+VAT))?",
     re.IGNORECASE,
 )
 _ISO_BARE = re.compile(
@@ -86,12 +117,8 @@ _ISO_BARE = re.compile(
 # "тыс. руб.", "т.р.", "млн ₽", "в тысячах рублей": the multiplier stands before the currency.
 # Whole words only: "тысячная доля" and "миллионер" are not a scale.
 _RU_THOUSANDS = re.compile(r"\bтыс\b|\bтысяч(?:а|и|ах)?\b|\bт(?:\.\s*|\s+)(?=руб|р\.)", re.I)
-_RU_MILLIONS = re.compile(r"\bмлн\b|\bмиллион(?:а|ов|ах)?\b", re.I)
-_RU_BILLIONS = re.compile(r"\bмлрд\b|\bмиллиард(?:а|ов|ах)?\b", re.I)
-# A label that is only the multiplier word names the multiplier row (`Thousand` = 1000).
-_MULTIPLIER_WORD = re.compile(
-    r"thousands?|millions?|billions?|тысяч[аи]?|миллион(?:а|ов)?|миллиард(?:а|ов)?"
-)
+_RU_MILLIONS = re.compile(r"\bмлн\b|\bмиллион(?:а|ов|ах|ы)?\b", re.I)
+_RU_BILLIONS = re.compile(r"\bмлрд\b|\bмиллиард(?:а|ов|ах|ы)?\b", re.I)
 _RATIO_TEXT = re.compile(r"^\s*x\s*$", re.I)
 _DATE_TEXT = re.compile(r"^\s*date\s*$", re.I)
 # A trailing period marker is not a second unit: "MWh p.a." is the same count as "MWh".
@@ -272,6 +299,8 @@ def compound_measure(text: str) -> Measure | None:
     currency = _normalize_iso(numerator) if code else currency_code_from_text(numerator)
     if not currency:
         return None
+    if is_period_unit(denominator):
+        return Measure(unit="money", currency=currency, scale=_scale_from(numerator, currency))
     if _PAIR_CODE.fullmatch(denominator) or (
         not _WEIGHT_OR_CURRENCY.fullmatch(denominator) and currency_code_from_text(denominator)
     ):
@@ -285,7 +314,7 @@ def compound_measure(text: str) -> Measure | None:
 
 
 def _parse_text(text: str) -> Measure:
-    if not text.strip():
+    if not text.strip() or negated_unit(text):
         return Measure()
     if compound := compound_measure(text.strip()):
         return compound
@@ -348,6 +377,8 @@ def unit_caption(text: str | None) -> str | None:
     if blob.casefold() == "index":
         return blob
     stripped = _PER_ANNUM_SUFFIX.sub("", blob).strip()
+    if stripped.endswith("/"):
+        return blob  # Keep the denominator in «USD/p.a.».
     if not stripped or stripped.casefold() in {"p.a.", "p.a", "pa", "per annum"}:
         return None
     return stripped
@@ -524,6 +555,21 @@ def is_iso_unit_caption(text: str | None) -> bool:
     )
 
 
+def negated_unit(text: str) -> bool:
+    """A denial may have a note, just like an affirmative unit field."""
+    prefix, marker, note = text.strip().partition("(")
+    return bool((not marker or note.endswith(")")) and _NEGATED_SCALE.fullmatch(prefix.strip()))
+
+
+def is_money_field(text: str) -> bool:
+    # A denial in a dedicated unit field still belongs to that field.
+    # Keep it available to block the banner without asserting a new unit.
+    amount, comma, denial = text.partition(",")
+    if comma and negated_unit(denial):
+        text = amount
+    return bool(_MONEY_FIELD.fullmatch(text.strip()) or negated_unit(text))
+
+
 def _iso_scale(text: str) -> str | None:
     match = _ISO_SCALED.search(text)
     if match is None:
@@ -531,7 +577,7 @@ def _iso_scale(text: str) -> str | None:
     token = (
         match.group("pre") or match.group("post") or match.group("pre2") or ""
     ).casefold()
-    if token in {"m", "mn", "mm"}:
+    if token in {"m", "mn", "mm", "mln"}:
         return "m"
     if token in {"k", "'000", "000"}:
         return "k"
@@ -543,6 +589,7 @@ def _iso_scale(text: str) -> str | None:
 def _named_scales(
     text: str, currency: str | None, *, is_amount_format: bool = False,
 ) -> tuple[str, ...]:
+    text = _NEGATED_SCALE.sub(" ", text)
     blob = text.casefold().strip()
     # The row *is* the multiplier (`Thousand` = 1000), not a scaled amount.
     if not is_amount_format and _MULTIPLIER_WORD.fullmatch(blob):

@@ -125,6 +125,8 @@ def test_scale_token_label_is_not_a_scaled_amount() -> None:
     ("USD/pound", ("price", "USD", "unit", "pound")),
     ("USD/£", ("ratio", None, None, None)),
     ("тыс. USD", ("money", "USD", "k", None)),
+    ("RUB ths.", ("money", "RUB", "k", None)),
+    ("THS EUR", ("money", "EUR", "k", None)),
     ("млн долл.", ("money", "USD", "m", None)),
     ("USD m", ("money", "USD", "m", None)),
     ("руб.", ("money", "RUB", "unit", None)),
@@ -147,12 +149,37 @@ def test_period_amount_keeps_scale(text, scale) -> None:
     assert (measure.unit, measure.currency, measure.scale) == ("money", "RUB", scale)
 
 
+@pytest.mark.parametrize("period", [
+    "г", "г.", "кв", "кв.", "квартал", "полг.", "полугодие", "сут", "сут.",
+    "q", "Qtr", "qtr.", "quarter", "yr.", "month", "год.", "quarter.", "p.a.",
+])
+def test_period_is_not_a_price_denominator(period) -> None:
+    from finance_context.layout.units import is_unit_text
+
+    for numerator, currency, scale in [("тыс. руб.", "RUB", "k"), ("USD", "USD", "unit")]:
+        text = f"{numerator}/{period}"
+        assert is_unit_text(text)
+        assert unit_kind_from_text(text) == "money"
+        measure = parse_measure(text)
+        assert (measure.unit, measure.currency, measure.scale, measure.per) == (
+            "money", currency, scale, None,
+        )
+
+
 @pytest.mark.parametrize("text", ["руб./", "н/д", "Доход USD / расходы", "Продажи за год"])
 def test_incomplete_or_non_unit_cell(text) -> None:
     from finance_context.layout.units import is_unit_text
 
     assert not is_unit_text(text)
     assert parse_measure(text).unit not in {"ratio", "price"}
+
+
+@pytest.mark.parametrize("text", ["RUB months", "USD thsX", "ths."])
+def test_thousands_abbreviation_needs_currency_and_whole_word(text) -> None:
+    from finance_context.layout.units import is_unit_text
+
+    assert not is_unit_text(text)
+    assert parse_measure(text).scale != "k"
 
 
 def test_currency_per_energy_is_a_price() -> None:
@@ -276,6 +303,29 @@ def test_russian_multiplier_label_is_not_a_scaled_amount(label: str) -> None:
 @pytest.mark.parametrize("label", ["тысячная доля", "миллиардный", "миллионер", "Стоимость труб"])
 def test_word_built_on_a_multiplier_is_not_a_scale(label: str) -> None:
     assert parse_measure(label=label).scale is None
+
+
+@pytest.mark.parametrize("label", [
+    "Выручка, не в тыс. руб.", "В рублях (не в тысячах)", "Revenue, USD not in thousands",
+    "Income, not in RUB ths.", "В долларах, не в млн долл.",
+])
+def test_negated_denomination_does_not_multiply(label) -> None:
+    from finance_context.layout.units import is_measure_value
+
+    assert parse_measure(label=label).scale in {None, "unit"}
+    assert not is_measure_value(label)
+
+
+@pytest.mark.parametrize("cell", [
+    "не в тыс. руб.", "not in thousands", "не в тыс.руб.", "не в тысячах (без НДС)",
+    "not in thousands (ex. VAT)",
+])
+def test_negated_scale_is_only_a_veto_in_a_unit_field(cell) -> None:
+    from finance_context.layout.units import is_measure_value, is_unit_text
+
+    assert is_measure_value(cell)
+    assert not is_unit_text(cell)
+    assert parse_measure(cell).scale is None
 
 
 def test_rub_label_in_thousands_phrase_is_scaled() -> None:

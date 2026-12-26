@@ -42,7 +42,12 @@ from finance_context.layout.periods import (
     is_start_period_label,
     normalize_header,
 )
-from finance_context.layout.units import annotated_unit_caption, is_unit_text
+from finance_context.layout.units import (
+    annotated_unit_caption,
+    contract_currency,
+    is_measure_value,
+    is_unit_text,
+)
 
 # `должен` is a whole word: the bare stem also hits `задолженность`.
 # `проверк` is a substring (`Перепроверка` has no such collision).
@@ -803,6 +808,7 @@ def _data_rows(
             name_cols=name_cols,
             note_cols=note_cols,
             index_cols=index_cols,
+            unit_cols=unit_cols,
             by_row=by_row,
             floor_row=band_rows[0] if band_rows else None,
         )
@@ -877,6 +883,7 @@ def _data_rows(
             name_cols=name_cols,
             note_cols=note_cols,
             index_cols=index_cols,
+            unit_cols=unit_cols,
         )
         out.append(item)
         previous_name_template = name_template
@@ -1598,6 +1605,18 @@ def _column_headers(
             if text and not _is_number(text):
                 captions[col] = text
         row_roles = {col: role for col, text in captions.items() if (role := _caption_role(text))}
+        # Contract currency can precede a bespoke name. Keep the column
+        # out of the name span in either order, including stacked headers.
+        if len(captions) > 1:
+            for col, text in captions.items():
+                if contract_currency(text):
+                    row_roles[col] = "unit"
+        # In a table with an explicit name field a scale or currency column
+        # cannot supply missing names, even when its values are prose.
+        if "label" in row_roles.values():
+            for col, text in captions.items():
+                if _header_key(text) in {"масштаб", "разрядность", "scale", "валюта", "currency"}:
+                    row_roles[col] = "unit"
         # A section title above the column captions remains a row of the table.
         if row_n < top and (len(captions) < 2 or not row_roles):
             break
@@ -1605,6 +1624,18 @@ def _column_headers(
         for col, role in row_roles.items():
             roles.setdefault(col, role)
     return headers, roles
+
+
+_CATEGORY_FIELD = re.compile(
+    r"^(?:виды?|типы?|наименовани[ея]|категори[ия]|групп[аы])\s+\w"
+    r"|\b(?:types?|categor(?:y|ies)|names?|descriptions?) of \w"
+    r"|\w\s+(?:types?|categor(?:y|ies)|names?|descriptions?)$"
+)
+
+
+def _is_category_field(label: str) -> bool:
+    """A field naming types of items, as distinct from a particular item."""
+    return _CATEGORY_FIELD.search(label.strip().casefold()) is not None
 
 
 def _caption_role(text: str) -> str | None:
@@ -1677,7 +1708,7 @@ def _left_of_axis_label(
         if int(cell["col"]) in unit_cols
         and (include_hidden or not cell.get("hidden"))
         and (text := _label_piece(cell, date1904)) is not None
-        and not is_unit_text(text)
+        and not is_measure_value(text)
         and not is_entry_instruction(text)
         and not _SERVICE_MARK.fullmatch(text.strip())
     ]

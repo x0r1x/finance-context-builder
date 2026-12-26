@@ -2,6 +2,36 @@ from __future__ import annotations
 
 import re
 
+from finance_context.layout.format_words import searcher
+
+_AGREEMENT = searcher(("договор", "дог", "контракт", "соглашение", "contract", "agreement"))
+_CURRENCY = searcher(("валют", "деноминация", "currency", "denomination"))
+
+
+def names_currency(text: str) -> bool:
+    return bool(_CURRENCY.search(text))
+
+
+def contract_currency(text: str) -> bool:
+    return names_currency(text) and bool(_AGREEMENT.search(text))
+
+
+def is_measure_value(text: str | None) -> bool:
+    """Within a measure field, allow annotations such as 'USD in millions'.
+
+    Do not use this to classify arbitrary line labels or report banners:
+    a business name can mention the currency too.
+    """
+    from finance_context.context.measure import is_money_field
+
+    if not text:
+        return False
+    prefix, marker, annotation = text.strip().partition("(")
+    if marker and annotation.endswith(")"):
+        text = prefix.strip()
+    return is_unit_text(text) or is_money_field(text)
+
+
 _UNIT_TEXT = re.compile(
     r"^(k?[£$€₽]|gbp|usd|eur|euro|pound|руб\.?|долл\.?|евро|"
     r"%|years?|year|months?|month|days?|day|"
@@ -16,8 +46,8 @@ _RU_PER_UNIT = (
     r"|(?:кв|куб)\.?\s*м|м[²³23]|[кмг]?вт\s*[-*·]?\s*ч)"
 )
 _UNIT_TOKEN = re.compile(
-    r"^(?:(?:k|m|mn|bn)\s*)?(?:eur|usd|gbp|rub|chf|[£$€₽])\s*"
-    r"(?:'?000|k|m|mn|bn|thousands?|millions?)?"
+    r"^(?:(?:k|m|mn|bn|thousands?|millions?|billions?)\s*)?(?:eur|usd|gbp|rub|chf|[£$€₽])\s*"
+    r"(?:'?000|k|m|mn|bn|thousands?|millions?|billions?)?"
     r"(?:\s*/\s*(?:mwh|mw|mwp|kwh|kw|year|yr|month|unit|veh))?(?:\s*p\.?\s*a\.?)?$"
     r"|^%(?:\s*p\.?\s*a\.?)?$|^x$|^#$"
     r"|^(?:mwh|mw|mwp|kwh|kw|gwh)(?:\s*/\s*(?:mw|mwp|kw|year|yr))?$"
@@ -34,20 +64,30 @@ _PERIOD_BANNER = re.compile(
     r"^(?:years?|months?|quarters?|weeks?|days?|dates?|год(?:а|ов)?|лет)$",
     re.IGNORECASE,
 )
-_PERIOD_UNIT = re.compile(r"yr|мес\.?|месяц|квартал|недел[яю]|день|сутки", re.I)
+_PERIOD_UNIT = re.compile(
+    r"yrs?|q(?:tr)?s?|mos?|wks?|annum|p\.?a|г|кв|полг|мес|нед|дн|сут|"
+    r"месяц|квартал|полугодие|недел[яю]|день|сутки",
+    re.I,
+)
 _UNIT_SEPARATOR = re.compile(r"/|(?<=\s)(?:за|per)(?=\s)", re.I)
 _DENOMINATOR = re.compile(rf"{_RU_PER_UNIT}|[^\W\d_][\w·*^.-]*|[£$€₽]", re.I)
 
 
+def is_period_unit(text: str) -> bool:
+    """Только весь знаменатель. В «руб./кв. м» указана площадь."""
+    text = text.removesuffix(".")
+    return bool(_PERIOD_BANNER.fullmatch(text) or _PERIOD_UNIT.fullmatch(text))
+
+
 def unit_parts(text: str) -> tuple[str, str] | None:
-    """Разделяем единицу целиком, сохраняя прежнюю трактовку сумм за период."""
     parts = _UNIT_SEPARATOR.split(text, maxsplit=1)
     if len(parts) != 2:
-        return None
+        # «в месяц» задаёт период, «в рублях» не является ценой за рубль.
+        parts = re.split(r"\s+в\s+", text, maxsplit=1, flags=re.I)
+        if len(parts) != 2 or not is_period_unit(parts[1].strip()):
+            return None
     numerator, denominator = (part.strip() for part in parts)
     if not numerator or not _DENOMINATOR.fullmatch(denominator):
-        return None
-    if _PERIOD_BANNER.fullmatch(denominator) or _PERIOD_UNIT.fullmatch(denominator):
         return None
     return numerator, denominator
 

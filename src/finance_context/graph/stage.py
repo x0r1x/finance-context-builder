@@ -252,9 +252,19 @@ def _links_from_formulas(
     return links
 
 
-def _value_sources(book: Path, formulas: dict[str, _Formula], cells=None) -> dict[str, str]:
+def _value_sources(
+    book: Path, formulas: dict[str, _Formula], cells=None, *,
+    copy_sources: dict[str, str] | None = None,
+) -> dict[str, str]:
     candidates = ((cell, rec.formula, rec.refs) for cell, rec in formulas.items() if rec.formula)
-    return value_sources(book, candidates, cells)
+    sources = value_sources(book, candidates, cells, include_self=copy_sources is not None)
+    if copy_sources is not None:
+        # A selected self-reference stops inheritance but is not a published link.
+        copy_sources.update(sources)
+        for cell, target in copy_sources.items():
+            if cell == target:
+                sources.pop(cell, None)
+    return sources
 
 
 def _circular_rows(layout: Layout) -> dict[tuple[str, int], str]:
@@ -390,6 +400,7 @@ def build_formula_graph(
     cell_edges: list | None = None,
     book_dir: Path | None = None,
     settings: Settings | None = None,
+    copy_sources: dict[str, str] | None = None,
 ) -> GraphPointer:
     chosen = settings if isinstance(settings, Settings) else Settings()
     book = book_dir or dest_dir
@@ -463,6 +474,7 @@ def build_formula_graph(
             period_of,
             cell_edge_path,
             stream_json=chosen.json_stream,
+            copy_sources=copy_sources,
             node_count=node_count,
             circular_ids=circular_ids,
         )
@@ -512,7 +524,7 @@ def build_formula_graph(
         _add_range_lags(lags, users, view, period_of)
         _bind_refs(formulas, edges)
         _attach_formula_text(book, formulas)
-        sources = _value_sources(book, formulas, cells)
+        sources = _value_sources(book, formulas, cells, copy_sources=copy_sources)
         doc.links = _links_from_formulas(formulas, lags, sources=sources)
         if chosen.json_stream:
             _stream_graph_files(dest_dir, doc)
@@ -1259,6 +1271,7 @@ def _graph_from_parquet(
     path: Path,
     *,
     stream_json: bool,
+    copy_sources: dict[str, str] | None,
     node_count: int,
     circular_ids: dict[tuple[str, int], list[str]] | None,
 ):
@@ -1483,7 +1496,7 @@ def _graph_from_parquet(
     _rss_mark("before_formula_text", formulas=len(formulas))
     _attach_formula_text(book, formulas)
     _rss_mark("after_formula_text", formulas=len(formulas))
-    sources = _value_sources(book, formulas)
+    sources = _value_sources(book, formulas, copy_sources=copy_sources)
     if stream_json:
         _stream_graph_files(dest_dir, doc, formulas, sources=sources)
     else:

@@ -1,10 +1,14 @@
-"""Evidence for one observation that copies a monetary cell."""
+"""Evidence for one observation that copies an amount, FX quote or price."""
 
 import logging
 from collections.abc import Sequence
 from pathlib import Path
 
-from finance_context.context.assemble import _display_scales, _non_monetary_row_label
+from finance_context.context.assemble import (
+    _display_divisor,
+    _display_scales,
+    _non_monetary_row_label,
+)
 from finance_context.context.measure import (
     _format_has_dimension_marker,
     _has_percent_operator,
@@ -14,6 +18,7 @@ from finance_context.context.measure import (
     format_named_scales,
     has_currency_pair,
     is_physical_unit_caption,
+    negated_unit,
     parse_measure,
 )
 from finance_context.context.series import excludes_measure, normalize_value, scale_factor_for
@@ -25,6 +30,20 @@ from finance_context.models.observation import Observation, ObservationUnit
 from finance_context.store.fs import cache_columns, read_parquet_dicts
 
 _LOGGER = logging.getLogger("finance_context.pipeline")
+
+
+def _proven_sources(start: str, proven: dict[str, str]) -> list[str] | None:
+    """Return the full confirmed path, or None if it enters a cycle."""
+    seen = {start}
+    chain: list[str] = []
+    current = proven.get(start)
+    while current is not None:
+        if current in seen:
+            return None
+        seen.add(current)
+        chain.append(current)
+        current = proven.get(current)
+    return chain
 
 
 def cached_cells(path: Path, refs: Sequence[str]) -> list[dict]:
@@ -66,7 +85,9 @@ def copy_caches(path: Path, links: Sequence[FormulaLink]) -> tuple[dict, dict[st
     return by_cell, confirmed
 
 
-def _format_conflicts(fmt: str, cached: str, currency: str, scale: str | None) -> bool:
+def _format_conflicts(
+    fmt: str, cached: str, currency: str, scale: str | None, *, display_only: bool = False,
+) -> bool:
     for section in _observed_numeric_formats(fmt, cached):
         if _parse_format(section).unit in {"ratio", "price"}:
             _LOGGER.info(
@@ -80,10 +101,21 @@ def _format_conflicts(fmt: str, cached: str, currency: str, scale: str | None) -
             or (scales and scales != {scale})
             or _has_percent_operator(section)
             or _format_has_dimension_marker(section)
-            or _display_scales(section)
+            or (_display_scales(section) and not display_only)
         ):
             return True
     return False
+
+
+def matches_display(fmt: str, raw: str, scale: str | None, factor: int | None) -> bool:
+    """A scaled display can name either the stored or the displayed denomination."""
+    nominal = scale_factor_for(scale)
+    if not factor or nominal in (None, 1):
+        return False
+    divisors = {_display_divisor(f) for f in _observed_numeric_formats(fmt, raw)}
+    return len(divisors) == 1 and 1 not in divisors and nominal in (
+        factor, factor * divisors.pop(),
+    )
 
 
 def _compatible(
@@ -97,21 +129,23 @@ def _compatible(
         or _non_monetary_row_label(row.label)
     ):
         return False
+    number_format = cache.get("number_format") or "General"
+    raw = str(cache.get("cached_value") or "")
     for cell in row.cells:
         if cell.role != "unit" or not cell.cached_value:
             continue
         measure = parse_measure(cell.cached_value)
         if (
-            is_physical_unit_caption(annotated_unit_caption(cell.cached_value) or cell.cached_value)
+            negated_unit(cell.cached_value)
+            or is_physical_unit_caption(
+                annotated_unit_caption(cell.cached_value) or cell.cached_value
+            )
             or measure.unit not in (None, "money")
             or measure.currency not in (None, currency)
             or scale_factor_for(measure.scale) not in (None, factor)
         ):
             return False
-    number_format = cache.get("number_format") or "General"
-    return not _format_conflicts(
-        number_format, str(cache.get("cached_value") or ""), currency, scale,
-    )
+    return not _format_conflicts(number_format, raw, currency, scale)
 
 
 def copy_cell_accepts(
@@ -133,6 +167,27 @@ def copy_cell_accepts(
         currency,
         scale,
     )
+
+
+def apply_local_scale(item: Observation, row: BlockRow, cache: dict) -> None:
+    """A local denomination can apply in just the unscaled display sections."""
+    if excludes_measure(cache):
+        return
+    unit, = [c.cached_value for c in row.cells if c.role == "unit" and c.cached_value]
+    measure = parse_measure(unit)
+    factor = scale_factor_for(measure.scale)
+    if (
+        factor in (None, 1) or measure.unit != item.unit.kind
+        or measure.currency != item.unit.currency
+        or normalize_value(item.value, factor) != item.normalized_value
+        or _format_conflicts(
+            cache.get("number_format") or "General", item.value or "",
+            measure.currency or "", measure.scale,
+        )
+    ):
+        return
+    item.unit.scale = measure.scale
+    item.scale_factor = factor
 
 
 def inherit_copy_unit(
@@ -171,6 +226,62 @@ def inherit_copy_unit(
     if len(units) != 1:
         return
     kind, currency, scale, factor = next(iter(units))
+    if (
+        kind in {"money", "price"} and kind == target.unit.kind
+        and currency and currency == target.unit.currency
+        and factor and factor == scale_factor_for(scale) and target.scale_factor is None
+        and not _non_monetary_row_label(target_row.label)
+    ):
+        captions = [c.cached_value for c in target_row.cells if c.role == "unit" and c.cached_value]
+        fmt = target_cache.get("number_format") or "General"
+        if len(captions) <= 1 and not any(negated_unit(text) for text in captions):
+            nominal = parse_measure(captions[0] if captions else None, target_row.label)
+            if (
+                nominal.unit == kind and nominal.currency == currency
+                and (kind != "price" or (
+                    nominal.per and all(row.hints.unit_per == nominal.per for _, row in viewed)
+                ))
+                and matches_display(fmt, raw, nominal.scale, factor)
+                and not _format_conflicts(fmt, raw, currency, nominal.scale, display_only=True)
+                and target.normalized_value == normalize_value(raw, factor)
+                and all(o.normalized_value == target.normalized_value for o, _ in viewed)
+            ):
+                target.unit.scale = scale
+                target.scale_factor = factor
+                return
+    if kind in {"ratio", "price"}:
+        # A price needs one denominator across all layout views. A bare
+        # ratio (e.g. an index) is not evidence of an exchange rate.
+        if kind == "price":
+            denominators = {row.hints.unit_per for _, row in viewed}
+            if (
+                len(denominators) != 1 or not all(denominators)
+                or not currency or factor is None or scale_factor_for(scale) != factor
+            ):
+                return
+        elif any(
+            not has_currency_pair(row.label)
+            and not any(
+                c.role == "unit"
+                and has_currency_pair(annotated_unit_caption(c.cached_value) or c.cached_value)
+                for c in row.cells
+            )
+            for _, row in viewed
+        ):
+            return
+        if (
+            target.unit.kind or target.unit.currency or target.scale_factor is not None
+            or any(c.role == "unit" and c.cached_value for c in target_row.cells)
+            or _non_monetary_row_label(target_row.label)
+            or _format_conflicts(target_cache.get("number_format") or "General", raw, "", None)
+        ):
+            return
+        normalized = normalize_value(raw, factor)
+        if normalized is not None and all(o.normalized_value == normalized for o, _ in viewed):
+            target.unit = ObservationUnit(kind=kind, currency=currency, scale=scale)
+            target.scale_factor = factor
+            target.normalized_value = normalized
+        return
     if kind != "money" or currency is None:
         return
     # Currency without a scale. Keep it and leave the multiplier unset.
