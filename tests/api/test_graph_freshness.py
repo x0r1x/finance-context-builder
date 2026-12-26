@@ -169,6 +169,81 @@ def test_crash_before_ir_stamp_cannot_reuse_partial_replacement(tmp_path, ranges
     _check_edges(book, dest, _MEMBERS[:2])
 
 
+@pytest.mark.parametrize("first,last", [(2, 64), (64, 2)])
+def test_fallback_cannot_cross_session_range_policy(tmp_path, ranges, first, last):
+    _, job, _ = ranges
+    alpha = Settings(
+        data_dir=tmp_path,
+        session_id="alpha",
+        range_expand_cap=first,
+        embedded_worker=False,
+        _env_file=None,
+    )
+    dest = _run(ranges, alpha)
+    edges = dest / "graph/edges.parquet"
+    url = f"/v1/context-jobs/{job}/"
+    params = {"q": "Total", "period_id": "2023", "precedent_depth": 1}
+    trace = {"from": "Budget!C5", "depth": 1, "range_members": 0}
+    with TestClient(create_app(alpha)) as client:
+
+        def check_sources():
+            response = client.get(url + "observations", params=params)
+            item = response.json()["observations"][0]
+            assert [r["cell"] for r in item["formula"]["precedents"]] == _MEMBERS[:first]
+            nodes = client.get(url + "graph/trace", params=trace).json()["nodes"]
+            assert [n["addr"] for n in nodes if n["depth"]] == _MEMBERS[:first]
+            return {"If-None-Match": response.headers["etag"]}
+
+        local = check_sources()
+        parked = edges.rename(tmp_path / "parked.parquet")
+        matching = check_sources()
+        assert matching != local
+        for method in (client.get, client.head):
+            cached = method(url + "observations", params=params, headers=matching)
+            assert cached.status_code == 304 and not cached.content
+        parked.replace(edges)
+        _run(ranges, alpha.model_copy(update={"session_id": "beta", "range_expand_cap": last}))
+        check_sources()
+        edges.rename(parked)
+        assert client.get(url + "graph/trace", params=trace).status_code == 409
+        assert client.get(url + "observations", params={"q": "Total"}).status_code == 200
+        for method in (client.get, client.head):
+            for headers in (matching, {"If-None-Match": "*"}):
+                response = method(url + "observations", params=params, headers=headers)
+                assert response.status_code == 409 and "etag" not in response.headers
+        parked.replace(edges)
+        check_sources()
+
+
+def test_shared_edge_fallback_distinguishes_legacy_from_incomplete_stamps(tmp_path, ranges):
+    _, job, book = ranges
+    settings = Settings(data_dir=tmp_path, embedded_worker=False, _env_file=None)
+    dest = _run(ranges, settings)
+    (dest / "graph/edges.parquet").unlink()
+    graph_stamp = dest / "graph/inputs.json"
+    ir_stamp = book / "ir/compile.json"
+    original = json.loads(ir_stamp.read_bytes())
+    url = f"/v1/context-jobs/{job}/graph/trace"
+    with TestClient(create_app(settings)) as client:
+
+        def status():
+            return client.get(url, params={"from": "Budget!C5"}).status_code
+
+        ir_stamp.unlink()
+        assert status() == 409
+        ir_stamp.write_text(json.dumps(original), encoding="utf-8")
+        assert status() == 200
+        graph_stamp.write_text("partial", encoding="utf-8")
+        assert status() == 409
+        graph_stamp.unlink()
+        assert status() == 409
+        del original["graph_inputs_required"]
+        ir_stamp.write_text(json.dumps(original), encoding="utf-8")
+        assert status() == 200
+        ir_stamp.unlink()
+        assert status() == 200
+
+
 def test_missing_if_branch_keeps_structural_refs_but_only_proven_units(tmp_path):
     cells = [
         CellSpec("A2", "Показатель", type="inlineStr"),
