@@ -5,7 +5,7 @@ import json
 import zlib
 from pathlib import Path
 
-from finance_context.excel.a1 import format_addr, parse_addr
+from finance_context.excel.a1 import ColumnNames, format_addr, parse_addr
 from finance_context.formulas.csr import (
     SheetUsage,
     active_range_cap,
@@ -100,7 +100,11 @@ def compile_workbook(
 ) -> CompileResult:
     chosen = settings if isinstance(settings, Settings) else Settings()
     meta = json.loads((dest_dir / "raw" / "workbook.json").read_text(encoding="utf-8"))
-    engine = FormulaEngine(locale_hint=meta.get("locale_hint"))
+    columns = ColumnNames(
+        (item["name"], item.get("sheet")) for item in meta.get("defined_names") or []
+        if item.get("name")
+    )
+    engine = FormulaEngine(locale_hint=meta.get("locale_hint"), column_names=columns)
     # An absent stamp is a valid legacy fallback. Publish an incomplete stamp
     # before replacing any parquet so even a legacy reader path fails closed.
     stamp = dest_dir / "ir" / "compile.json"

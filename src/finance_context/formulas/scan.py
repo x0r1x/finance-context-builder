@@ -4,7 +4,7 @@ import re
 from dataclasses import dataclass
 from typing import Any
 
-from finance_context.excel.a1 import col_to_index, in_grid
+from finance_context.excel.a1 import AxisPair, col_to_index, in_grid, match_axis
 
 _ERRORS = (
     "#GETTING_DATA!",
@@ -21,12 +21,6 @@ _ERRORS = (
 # Up to three column letters and nothing word-like after the row: `LOG10(`, `DEC2HEX`
 # and `Table1[` are not cells. `in_grid` then drops `Rate1` and `XFE1`.
 _CELL_BODY = re.compile(r"(\$?)([A-Za-z]{1,3})(\$?)(\d+)(?![\w.(\[])")
-
-
-_COL_PAIR = re.compile(r"(\$?)([A-Za-z]{1,3}):(\$?)([A-Za-z]{1,3})(?![\w.(\[])")
-
-
-_ROW_PAIR = re.compile(r"(\$?)(\d+):(\$?)(\d+)(?!\d)")
 
 
 _UNQUOTED_SHEET = re.compile(r"[^\W\d][\w.]*!")
@@ -46,7 +40,7 @@ class Token:
     pos: int
 
 
-def _tokenize(text: str, decimal: str, sep: str) -> list[Token]:
+def _tokenize(text: str, decimal: str, sep: str, names: frozenset[str]) -> list[Token]:
     tokens: list[Token] = []
     i = 0
     n = len(text)
@@ -69,11 +63,16 @@ def _tokenize(text: str, decimal: str, sep: str) -> list[Token]:
         if ch.isdigit() or (
             ch == decimal and i + 1 < n and text[i + 1].isdigit()
         ):
+            # An unqualified whole-row reference also starts with a digit.
+            if axis := match_axis(text, i):
+                tokens.append(Token("REF", _axis_node(axis), i))
+                i = axis.match.end()
+                continue
             value, i = _scan_number(text, i, decimal)
             tokens.append(Token("NUMBER", value, i))
             continue
         if ch in "'[$" or ch.isalpha() or ch == "_":
-            scanned = _scan_reference(text, i)
+            scanned = _scan_reference(text, i, names)
             if scanned is not None:
                 node, j = scanned
                 tokens.append(Token("REF", node, i))
@@ -168,7 +167,7 @@ def _scan_number(text: str, i: int, decimal: str) -> tuple[float, int]:
     return float(raw), i
 
 
-def _scan_reference(text: str, i: int) -> tuple[dict[str, Any], int] | None:
+def _scan_reference(text: str, i: int, names: frozenset[str]) -> tuple[dict[str, Any], int] | None:
     n = len(text)
     if i < n and text[i] == "'":
         return _scan_quoted_ref(text, i)
@@ -187,7 +186,7 @@ def _scan_reference(text: str, i: int) -> tuple[dict[str, Any], int] | None:
         node, j = body
         node["sheet"] = sheet_match.group(0)[:-1]
         return node, j
-    return _scan_range_body(text, i)
+    return _scan_range_body(text, i, names)
 
 
 def _scan_quoted_ref(text: str, i: int) -> tuple[dict[str, Any], int] | None:
@@ -292,7 +291,19 @@ def _grid_cell(text: str, i: int) -> re.Match[str] | None:
     return None
 
 
-def _scan_range_body(text: str, i: int) -> tuple[dict[str, Any], int] | None:
+def _axis_node(axis: AxisPair) -> dict[str, Any]:
+    key = "col" if axis.columns else "row"
+    return {
+        "op": "range",
+        f"{key}_only": True,
+        "start": {key: axis.start, f"abs_{key}": axis.match[1].startswith("$")},
+        "end": {key: axis.end, f"abs_{key}": axis.match[3].startswith("$")},
+    }
+
+
+def _scan_range_body(
+    text: str, i: int, names: frozenset[str] = frozenset()
+) -> tuple[dict[str, Any], int] | None:
     cell = _grid_cell(text, i)
     if cell:
         start = _cell_node(cell)
@@ -306,28 +317,8 @@ def _scan_range_body(text: str, i: int) -> tuple[dict[str, Any], int] | None:
                     cell2.end(),
                 )
         return start, j
-    cols = _COL_PAIR.match(text, i)
-    if cols and in_grid(col_to_index(cols.group(2))) and in_grid(col_to_index(cols.group(4))):
-        return (
-            {
-                "op": "range",
-                "col_only": True,
-                "start": {"col": col_to_index(cols.group(2)), "abs_col": cols.group(1) == "$"},
-                "end": {"col": col_to_index(cols.group(4)), "abs_col": cols.group(3) == "$"},
-            },
-            cols.end(),
-        )
-    rows = _ROW_PAIR.match(text, i)
-    if rows:
-        return (
-            {
-                "op": "range",
-                "row_only": True,
-                "start": {"row": int(rows.group(2)), "abs_row": rows.group(1) == "$"},
-                "end": {"row": int(rows.group(4)), "abs_row": rows.group(3) == "$"},
-            },
-            rows.end(),
-        )
+    if axis := match_axis(text, i, names):
+        return _axis_node(axis), axis.match.end()
     return None
 
 

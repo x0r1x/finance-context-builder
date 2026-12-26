@@ -1,19 +1,76 @@
 from __future__ import annotations
 
 import re
+from collections.abc import Iterable
+from typing import NamedTuple
 
 _MAX_COL = 16_384  # XFD
 _MAX_ROW = 1_048_576
 
 _ADDR = re.compile(r"\$?([A-Za-z]+)\$?(\d+)")
 # A cell in formula text is not part of a longer token: not after a word character or
-# a dot (`Rate_A1`, `1E5`, `_xlfn.LOG10`), not before one or `(` / `[` (`LOG10(`,
-# `DEC2HEX`, `Table1[`).
+# a dot (`Rate_A1`, `1E5`, `_xlfn.LOG10`), not before one or `(` / `[` / `!`
+# (`LOG10(`, `DEC2HEX`, `Table1[`, `Q1!C:C`).
 _REF = re.compile(
     r"(?<![\w.])(?P<sheet>[\w.]+!)?"
-    r"(?P<abscol>\$)?(?P<col>[A-Z]{1,3})(?P<absrow>\$)?(?P<row>\d+)(?![\w.(\[])",
+    r"(?P<abscol>\$)?(?P<col>[A-Z]{1,3})(?P<absrow>\$)?(?P<row>\d+)(?![\w.!(\[])",
     re.IGNORECASE,
 )
+
+
+def _axis_pair(token: str) -> re.Pattern[str]:
+    # A trailing ! marks a sheet span (A:C!C:C), and $ can continue a cell (Net:C$2).
+    return re.compile(rf"(?<![\w.$\\])(\$?{token})(\s*:\s*)(\$?{token})(?![\w.$\\!(\[])")
+
+
+_COLUMNS = _axis_pair("[A-Za-z]{1,3}")
+_ROWS = _axis_pair("[0-9]{1,7}")
+
+
+class ColumnNames:
+    """Defined names that could be mistaken for columns in a pair of names."""
+
+    def __init__(self, names: Iterable[tuple[str, str | None]] = ()) -> None:
+        scopes: dict[str | None, set[str]] = {}
+        for name, sheet in names:
+            if len(name) <= 3:
+                scopes.setdefault(sheet, set()).add(name.casefold())
+        self._global = frozenset(scopes.pop(None, ()))
+        self._local = {sheet: self._global.union(local) for sheet, local in scopes.items()}
+
+    def on_sheet(self, sheet: str) -> frozenset[str]:
+        return self._local.get(sheet, self._global)
+
+
+class AxisPair(NamedTuple):
+    match: re.Match[str]
+    columns: bool
+    start: int
+    end: int
+
+
+def match_axis(
+    text: str, i: int, names: frozenset[str] = frozenset()
+) -> AxisPair | None:
+    """Recognize the same complete axis token for text expansion and AST edges."""
+    match = _COLUMNS.match(text, i) or _ROWS.match(text, i)
+    if match is None:
+        return None
+    columns = match.re is _COLUMNS
+    if columns:
+        if (
+            names and (not i or text[i - 1] != "!")
+            and match[1].casefold() in names and match[3].casefold() in names
+        ):
+            return None
+        parse, limit = col_to_index, _MAX_COL
+    else:
+        parse, limit = int, _MAX_ROW
+    start = parse(match[1].removeprefix("$"))
+    end = parse(match[3].removeprefix("$"))
+    if not (1 <= start <= limit and 1 <= end <= limit):
+        return None
+    return AxisPair(match, columns, start, end)
 
 
 def col_to_index(col: str) -> int:
@@ -86,12 +143,16 @@ def is_derived_addr(addr: str, col: int, row: int) -> bool:
     return int(tail) == row
 
 
-def shift_formula(formula: str, from_col: int, from_row: int, to_col: int, to_row: int) -> str:
+def shift_formula(
+    formula: str, from_col: int, from_row: int, to_col: int, to_row: int,
+    *, names: frozenset[str] = frozenset(),
+) -> str:
     dc = to_col - from_col
     dr = to_row - from_row
     if dc == 0 and dr == 0:
         return formula
     out: list[str] = []
+    has_ranges = ":" in formula
     i = 0
     in_quote = False
     while i < len(formula):
@@ -111,6 +172,10 @@ def shift_formula(formula: str, from_col: int, from_row: int, to_col: int, to_ro
             end = _segment_end(formula, i)
             out.append(formula[i:end])
             i = end
+            continue
+        if has_ranges and (axis := match_axis(formula, i, names)):
+            out.append(_shift_axis(axis, dc, dr))
+            i = axis.match.end()
             continue
         match = _REF.match(formula, i)
         if match is None:
@@ -135,11 +200,36 @@ def shift_formula(formula: str, from_col: int, from_row: int, to_col: int, to_ro
     return "".join(out)
 
 
+def _shift_axis(axis: AxisPair, dc: int, dr: int) -> str:
+    first, separator, last = axis.match.groups()
+    render, delta = (index_to_col, dc) if axis.columns else (str, dr)
+    if not delta:
+        return axis.match[0]
+    if not first.startswith("$"):
+        first = render(max(axis.start + delta, 1))
+    if not last.startswith("$"):
+        last = render(max(axis.end + delta, 1))
+    return first + separator + last
+
+
 def _segment_end(formula: str, i: int) -> int:
     """End of the `[...]` or `'...'` segment at `i`. `''` inside quotes is one quote."""
     if formula[i] == "[":
-        close = formula.find("]", i + 1)
-        return len(formula) if close < 0 else close + 1
+        # Structured references can nest brackets and escape a literal ] with '.
+        depth = 1
+        j = i + 1
+        while j < len(formula):
+            if formula[j] == "'":
+                j += 2
+                continue
+            if formula[j] == "[":
+                depth += 1
+            elif formula[j] == "]":
+                depth -= 1
+                if depth == 0:
+                    return j + 1
+            j += 1
+        return len(formula)
     j = i + 1
     while j < len(formula):
         if formula[j] == "'":

@@ -1021,14 +1021,12 @@ def _series_numbers(
             values.append(str(cached))
             statuses.append("cached")
             continue
-        fmt = None if cell is None else cell.get("number_format")
-        displayed = display_cell_text(
-            cached if cached is not None else None,
-            fmt,
-            date1904=date1904,
-        )
-        if displayed is not None:
-            cached = displayed
+        # Excel date formats apply to numeric caches (the default OOXML type).
+        # Entered text can still be a decimal-comma input for normalization.
+        if cell and cell.get("cache_type") in (None, "n"):
+            displayed = display_cell_text(cached, cell.get("number_format"), date1904=date1904)
+            if displayed is not None:
+                cached = displayed
         text = None if cached in (None, "") else str(cached)
         values.append(text)
         structural = layout_row.kind not in _SERIES_KINDS and text is None
