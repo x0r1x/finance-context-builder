@@ -2,11 +2,27 @@ from __future__ import annotations
 
 from typing import Any
 
+from xlrd.formula import func_defs
+
 from finance_context.formulas.scan import FormulaSyntaxError, Token
 
 _XL_FUNC_PREFIXES = ("_xlfn.", "_xlws.")
-# Omitted arguments still count towards the positional limit.
-_MAX_ARGUMENTS = {"IF": 3, "ЕСЛИ": 3, "IFERROR": 2, "ЕСЛИОШИБКА": 2, "VLOOKUP": 4, "ВПР": 4}
+# xlrd's BIFF signatures use the old 30-argument ceiling for variadic functions.
+# A modern worksheet allows up to 255 positions, including omitted ones.
+_ARG_COUNTS = {
+    name: (minimum, 255 if maximum == 30 else maximum)
+    for name, minimum, maximum, *_ in func_defs.values()
+}
+_ARG_COUNTS.update({
+    "IFERROR": (2, 2), "IFNA": (2, 2), "XLOOKUP": (3, 6), "XMATCH": (2, 4),
+    "XIRR": (2, 3), "XNPV": (3, 3), "AVERAGEIF": (2, 3),
+})
+_ALIASES = {
+    "ЕСЛИ": "IF", "ЕСЛИОШИБКА": "IFERROR", "ЕСНД": "IFNA",
+    "ВПР": "VLOOKUP", "ГПР": "HLOOKUP", "ИНДЕКС": "INDEX", "ПОИСКПОЗ": "MATCH",
+    "ОКРУГЛ": "ROUND", "СУММ": "SUM", "СРЗНАЧ": "AVERAGE", "СМЕЩ": "OFFSET",
+    "ПЛТ": "PMT", "БС": "FV", "ПС": "PV", "СТАВКА": "RATE",
+}
 
 
 class _Parser:
@@ -155,11 +171,13 @@ class _Parser:
     def _parse_call(self, name: str) -> dict[str, Any]:
         self.eat("LPAREN")
         args: list[dict[str, Any]] = []
+        omitted = False
         if self.peek() is not None and self.peek().kind != "RPAREN":
             while True:
                 token = self.peek()
                 if token is not None and token.kind in {"SEP", "RPAREN"}:
                     # A missing slot has a function-specific meaning in Excel.
+                    omitted = True
                     args.append({"op": "missing"})
                 else:
                     args.append(self.parse_expr())
@@ -168,9 +186,12 @@ class _Parser:
                 self.eat("SEP")
         self.eat("RPAREN")
         name = _canonical_func_name(name)
-        limit = _MAX_ARGUMENTS.get(name.upper())
-        if limit is not None and len(args) > limit:
-            raise FormulaSyntaxError(f"too many arguments for {name}")
+        if omitted:
+            # Don't infer an argument position for a macro or unknown function.
+            key = name.upper()
+            bounds = _ARG_COUNTS.get(_ALIASES.get(key, key))
+            if bounds is None or not bounds[0] <= len(args) <= bounds[1]:
+                raise FormulaSyntaxError(f"invalid omitted argument for {name}")
         return {"op": "func", "name": name, "args": args}
 
     def _parse_named_range(self, start: str) -> dict[str, Any]:

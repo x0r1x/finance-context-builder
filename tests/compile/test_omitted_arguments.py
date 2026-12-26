@@ -17,6 +17,13 @@ from finance_context.settings import Settings
         ("en", "=IF(A1,B1,)", ["ref", "ref", "missing"], ["A1", "B1"]),
         ("en", "=IF(A1,B1,C1)", ["ref"] * 3, ["A1", "B1", "C1"]),
         ("en", "=SUM(A1,B1,C1,)", ["ref"] * 3 + ["missing"], ["A1", "B1", "C1"]),
+        ("en", "=ROUND(B1,)", ["ref", "missing"], ["B1"]),
+        ("en", "=INDEX(B1:C5,,1)", ["range", "missing", "num"], ["B1:C5"]),
+        ("en", "=PMT(A1,B1,,C1)", ["ref", "ref", "missing", "ref"], ["A1", "B1", "C1"]),
+        ("en", "=_xlfn.IFNA(A1,)", ["ref", "missing"], ["A1"]),
+        ("en", "=Custom(A1,B1)", ["ref", "ref"], ["A1", "B1"]),
+        ("ru", "=СУММ(A1;;C1;)", ["ref", "missing", "ref", "missing"], ["A1", "C1"]),
+        ("ru", "=ГПР(A1;B1:C5;2;)", ["ref", "range", "num", "missing"], ["A1", "B1:C5"]),
         ("en", "=IFERROR(A1,)", ["ref", "missing"], ["A1"]),
         ("en", "=VLOOKUP(A1,B1:C5,2,)", ["ref", "range", "num", "missing"], ["A1", "B1:C5"]),
         ("ru", "=ЕСЛИ(A1;;C1)", ["ref", "missing", "ref"], ["A1", "C1"]),
@@ -57,12 +64,28 @@ def test_omissions_do_not_repair_invalid_expressions(text):
         ("en", "=_xlfn.if(A1,,C1,D1)"),
         ("en", "=IFERROR(A1,B1,)"),
         ("en", "=VLOOKUP(A1,B1:C5,2,FALSE,)"),
+        ("en", "=ROUND(A1,0,)"),
+        ("en", "=ABS(B1,)"),
+        ("en", "=IFNA(A1,B1,)"),
+        ("en", "=_xlfn.IFNA(A1,B1,)"),
+        ("en", "=HLOOKUP(A1,B1:C5,1,FALSE,)"),
+        ("en", "=IF(A1,ROUND(B1,0,),C1)"),
+        ("en", "=Custom(A1,)"),
+        ("en", "=PMT(A1,)"),
+        ("ru", "=ОКРУГЛ(A1;0;)"),
         ("ru", "=ЕСЛИ(A1;B1;C1;)"),
     ],
 )
 def test_extra_argument_is_not_an_omission(locale, text):
     result = FormulaEngine(locale).parse(text, sheet="План", addr="E1")
     assert result.unparsed and not result.edges
+
+
+def test_omitted_position_counts_against_modern_variadic_limit():
+    for count in (31, 255, 256):
+        text = "=SUM(" + "A1," * (count - 1) + ")"
+        parsed = FormulaEngine().parse(text, sheet="Plan", addr="C1")
+        assert parsed.unparsed == (count > 255)
 
 
 def test_boolean_literal_does_not_hide_a_declared_or_qualified_name():
