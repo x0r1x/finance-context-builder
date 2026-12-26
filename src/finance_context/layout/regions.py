@@ -570,9 +570,10 @@ def report_regions(by_row, date1904, name_headers=None, *, check_ownership=None)
         cuts = []
         shared = {}
         predecessors = {}
-        for left, right in pairwise(starts):
-            if left not in owners or right not in owners:
-                continue
+        # An inferred caption without named amounts (e.g. a one-time
+        # field after a note) cannot hide the next established owner.
+        # Keep every ruler, including unconfirmed ones, in the seam veto.
+        for left, right in pairwise(sorted(owners)):
             if any(h.start < right <= h.values[-1] for h in headers):
                 continue
             joined = False
