@@ -23,7 +23,7 @@ from finance_context.layout.format_words import (
     month_numbers,
 )
 from finance_context.layout.models import AxisPeriod, TimeAxis
-from finance_context.layout.params import _index_value
+from finance_context.layout.params import _index_section, _index_value
 from finance_context.layout.periods import classify_atom, normalize_header
 from finance_context.layout.rows import (
     _calendar_caption,
@@ -330,6 +330,10 @@ def _body_rows(by_row, rows, header, columns, evidence, date1904):
             if col == period:
                 continue
             if roles.get(col) == "index":
+                if _index_section(cell, cells.values(), date1904):
+                    if _new_heading(_text(cell, date1904), year):
+                        return None
+                    continue
                 if name not in cells or not _index_value(cell, date1904):
                     return None
                 continue

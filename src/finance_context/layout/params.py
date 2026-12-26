@@ -963,6 +963,22 @@ def _index_value(cell: dict, date1904: bool) -> bool:
     )
 
 
+def _index_section(cell, cells, date1904: bool) -> bool:
+    """A standalone title can start in the index column, merged or not."""
+    text = _text(cell, date1904) or ""
+    return (
+        cell.get("cache_type") not in {"b", "e", "d"}
+        and not _is_number(text)
+        and any(ch.isalpha() for ch in text)
+        and not _header_role(text)
+        and not any(
+            c["col"] != cell["col"]
+            and (_text(c, date1904) or c.get("formula_raw") or c.get("formula_template"))
+            for c in cells
+        )
+    )
+
+
 def _local_indexes(by_row: dict[int, list[dict]], date1904: bool) -> set[int]:
     """An explicit field beside the item header can sit below a report title."""
     indexes: set[int] = set()
@@ -973,7 +989,10 @@ def _local_indexes(by_row: dict[int, list[dict]], date1904: bool) -> set[int]:
             col = int(cell["col"])
             if cell.get("hidden") or col in conflicts:
                 continue
-            if cell.get("formula_raw") or cell.get("formula_template"):
+            formula = cell.get("formula_raw") or cell.get("formula_template")
+            if (formula or col in indexes) and _index_section(cell, cells, date1904):
+                continue
+            if formula:
                 conflicts.add(col)
                 continue
             text = _text(cell, date1904) or ""

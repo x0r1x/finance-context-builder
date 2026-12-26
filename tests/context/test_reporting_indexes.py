@@ -125,6 +125,41 @@ def test_title_over_the_code_field_does_not_make_codes_amounts(tmp_path, en, ind
     )
 
 
+@pytest.mark.parametrize("en", [False, True])
+@pytest.mark.parametrize("section", ["note", "title", "quarter"])
+def test_service_field_under_a_section_title(tmp_path, en, section):
+    book = _report(en, "B", year_codes=True)
+    for c in book.cells:
+        col, row = col_row(c.addr)
+        if row >= 6:
+            c.addr = c.addr[0] + str(row + 1)
+            if col == 2 and section == "quarter":
+                c.value = str(2100 + 10 * (row - 6))
+    title = "Service fees" if en else "Сервисные платежи"
+    if section == "note":
+        book.cells += [
+            _text("C6", title),
+            _text("F5", "Note" if en else "Примечание"),
+            _text("F6", "See appendix" if en else "См. приложение"),
+        ]
+    else:
+        book.cells.append(_text("B6", title))
+        if en:
+            book.merges.append("B6:H6")
+    if section == "quarter":
+        quarter = "Statement for Q2 2025" if en else "Отчёт за II квартал 2025 года"
+        book.cells.append(CellSpec("B2", quarter, formula=f'"{quarter}"', type="str"))
+    rows = published_rows(tmp_path, book)
+    amounts = sorted(
+        (o["source"]["cell"], o["period_id"], o["normalized_value"])
+        for _, obs in rows for o in obs if o["normalized_value"] is not None
+    )
+    period = "value" if section == "quarter" else "2025"
+    assert amounts == [
+        (f"H{r}", period, str(v if en else v * 1000)) for r, v in enumerate((137, 59, 73), 7)
+    ]
+
+
 def _axes(book, formats=None):
     cells = []
     for cell in book.cells:
