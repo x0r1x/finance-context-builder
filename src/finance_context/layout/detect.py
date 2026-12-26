@@ -64,6 +64,7 @@ from finance_context.layout.rows import (
     _year_run_is_header,
 )
 from finance_context.layout.sensitivity import sensitivity_blocks
+from finance_context.layout.single_period import single_report_axis
 from finance_context.layout.snapshots import snapshot_blocks, snapshot_units
 from finance_context.layout.timelines import _share_repeated_axes, link_workbook_timelines
 from finance_context.layout.units import is_unit_text
@@ -216,6 +217,13 @@ def _blocks_indexed(
         by_row = _without_taken(by_row, reserved)
         bind_row_index(by_row)
     found, axis_notes = _axis_candidates(sheet, by_row, date1904, hidden_cols)
+    single_body = None
+    single_ruler = None
+    if not found and not (grids or snapshots):
+        single = single_report_axis(sheet, by_row, date1904, set(hidden_cols or ()))
+        if single is not None:
+            single_body, single_ruler, axis = single
+            found.append(([axis.header_row], axis))
     if fallbacks:
         found = [(band, a) for band, a in found if not fallbacks.rejects(sheet, a, by_row)]
     horizontal_headers = sorted({axis.header_row for _band, axis in found if not axis.transposed})
@@ -250,6 +258,8 @@ def _blocks_indexed(
         _group_body(index, group_cols, row_ids, starts, ends, title_owners)
         for index in range(len(groups))
     ]
+    if single_body is not None:
+        raw_bodies = [[r for r in body if r in single_body] for body in raw_bodies]
     reveal_rows = [
         {row for row, owners in title_owners.items() if index in owners}
         for index in range(len(groups))
@@ -264,6 +274,9 @@ def _blocks_indexed(
         raw_bodies, groups, group_cols, by_row, local_rows, limits, captions, date1904
     )
     side_taken: set[tuple[int, int]] = set()
+    if single_ruler is not None:
+        # The following header must not reappear as an unperiodized amount.
+        side_taken.add(single_ruler)
     sparse_params: list[Block] = []
     for index, group in enumerate(groups):
         group_axes = [axis for _, axis in group]
