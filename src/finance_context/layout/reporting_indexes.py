@@ -3,7 +3,7 @@
 from __future__ import annotations
 
 from bisect import bisect_right
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from itertools import groupby
 
 from finance_context.layout.cells import _is_number, _text
@@ -17,6 +17,7 @@ class IndexedTable:
     header: int
     last: int
     codes: set[tuple[int, int]]
+    measures: set[int] = field(default_factory=set)
 
 
 def _fields(cells, date1904):
@@ -85,9 +86,18 @@ def indexed_tables(by_row: dict[int, list[dict]], date1904: bool) -> list[Indexe
         if name not in content or not _label_piece(content[name], date1904):
             active = None
             continue
-        if not values.intersection(numeric):
+        amounts = values.intersection(numeric)
+        # A parameter table can end in textual choices or statuses. A
+        # populated description or note alone cannot prove continuation:
+        # look for text in the very fields that carried measures above.
+        if not amounts and not (
+            numeric <= indexes
+            and all(_index_value(content[col], date1904) for col in numeric)
+            and active.measures.intersection(content)
+        ):
             active = None
             continue
+        active.measures.update(amounts)
         active.last = row
         active.codes.update(
             (row, col) for col in indexes.intersection(content)
@@ -96,11 +106,32 @@ def indexed_tables(by_row: dict[int, list[dict]], date1904: bool) -> list[Indexe
     return [table for table in tables if table.codes]
 
 
+def _prior_field(cell, protected):
+    if cell.get("formula_raw") or cell.get("formula_template"):
+        return True
+    if cell.get("cached_value") in (None, ""):
+        return False
+    left = cell["col"]
+    right = cell.get("merge_end_col") or left
+    return _is_number(str(cell["cached_value"])) or any(left <= c <= right for c in protected)
+
+
 def parameter_regions(by_row, tables):
     """A params block has one role per column. Split before inferring them."""
     if not tables:
         yield by_row
         return
-    boundaries = sorted({r for t in tables for r in (t.header, t.last + 1)})
+    cuts = {r for t in tables for r in (t.header, t.last + 1)}
+    first = tables[0]
+    # Introductory text outside the index and measure fields still
+    # belongs to the table. Earlier amounts need independent roles.
+    protected = first.measures | {col for _, col in first.codes}
+    if not any(
+        _prior_field(c, protected)
+        for row, cells in by_row.items() if row < first.header
+        for c in cells
+    ):
+        cuts.discard(first.header)
+    boundaries = sorted(cuts)
     for _, rows in groupby(sorted(by_row), key=lambda row: bisect_right(boundaries, row)):
         yield {row: by_row[row] for row in rows}

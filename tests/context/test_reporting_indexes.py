@@ -5,6 +5,7 @@ from tests.helpers.pipeline_api import published_rows
 from tests.helpers.xlsx import CellSpec, SheetSpec, col_row
 
 from finance_context.layout.detect import detect_layout
+from finance_context.layout.reporting_indexes import indexed_tables, parameter_regions
 
 
 def _text(addr, value):
@@ -357,3 +358,50 @@ def test_new_window_ends_the_year_and_keeps_the_amount(tmp_path, en, position, t
     assert (last["label"], last["normalized_value"], last["unit"]["currency"]) == (
         ("Rent", "83", "USD") if en else ("Аренда", "83000", "RUB")
     )
+
+
+@pytest.mark.parametrize("en", [False, True])
+def test_indexed_parameters_keep_titles_and_textual_values(tmp_path, en):
+    titles = ("Credit terms", "Borrower options") if en else ("Условия кредита", "Опции заёмщика")
+    cells = [
+        _text("E1", titles[0]), _text("F3", titles[1]),
+        _text("A5", "No." if en else "№ п/п"),
+        _text("B5", "Group" if en else "Группа"),
+        _text("C5", "Item" if en else "Показатель"),
+        _text("E5", "Note" if en else "Примечание"),
+        _text("G5", "Base" if en else "Базовый"),
+        _text("J5", "Alternative" if en else "Альтернативный"),
+    ]
+    labels = (
+        ["Drawdown", "Limit", "Interest", "Term", "Rate basis", "Repayment"]
+        if en else ["Выдача", "Лимит", "Проценты", "Срок", "Вид ставки", "Погашение"]
+    )
+    choices = ("Fixed", "Bullet") if en else ("Фикс.", "В конце срока")
+    merges = []
+    for i, label in enumerate(labels):
+        r = 6 + i * 2
+        merges.append(f"A{r}:A{r + 1}")
+        cells.extend([CellSpec(f"A{r}", str(i + 1)), _text(f"B{r}", "A"), _text(f"C{r}", label)])
+        for col in ("G", "J"):
+            addr = f"{col}{r}"
+            if i < 4:
+                cells.append(CellSpec(addr, str(100 + i)))
+            else:
+                cells.append(_text(addr, choices[i - 4]))
+    rows = published_rows(tmp_path, SheetSpec("Options", cells, merges=merges))
+    assert {row["label"] for row, _ in rows}.issuperset([*titles, *labels])
+    assert sorted(
+        (o["source"]["cell"], o["value"])
+        for _, obs in rows for o in obs if o["source"]["cell"] in {"G14", "G16", "J14", "J16"}
+    ) == [
+        ("G14", choices[0]), ("G16", choices[1]), ("J14", choices[0]), ("J16", choices[1]),
+    ]
+
+
+@pytest.mark.parametrize("prior", [{"formula_template": "=RC[-1]"}, {"cached_value": 0}])
+def test_previous_formula_or_amount_keeps_its_own_region(prior):
+    by_row = {1: [dict(col=4, **prior)]}
+    for r, fields in enumerate([("No.", "Item", "Value"), ("1", "Fees", "80")], start=3):
+        by_row[r] = [dict(col=c, cached_value=v) for c, v in enumerate(fields, start=1)]
+    regions = parameter_regions(by_row, indexed_tables(by_row, False))
+    assert [sorted(region) for region in regions] == [[1], [3, 4]]
