@@ -8,6 +8,7 @@ from pathlib import Path
 from finance_context.excel.a1 import format_addr, parse_addr
 from finance_context.formulas.csr import (
     SheetUsage,
+    active_range_cap,
     active_range_node_min_cells,
     canonical_sheets,
     expand_cell_edges,
@@ -99,6 +100,8 @@ def compile_workbook(
     chosen = settings if isinstance(settings, Settings) else Settings()
     meta = json.loads((dest_dir / "raw" / "workbook.json").read_text(encoding="utf-8"))
     engine = FormulaEngine(locale_hint=meta.get("locale_hint"))
+    # A crash while replacing parquet files must not leave a valid old stamp.
+    (dest_dir / "ir" / "compile.json").unlink(missing_ok=True)
     raw_path = dest_dir / "raw" / "cells.parquet"
     spill: Path | None = None
     if chosen.parse_streaming:
@@ -472,21 +475,23 @@ def _release_parsed(
     return release
 
 
-def compile_schema_id() -> str:
+def compile_schema_id(settings: Settings | None = None) -> str:
     names = [
         name
         for columns in (IR_CELL_COLUMNS, IR_EDGE_COLUMNS, IR_CELL_EDGE_COLUMNS)
         for name, _dtype in columns
     ]
-    # RANGE_NODE_MIN_CELLS decides which ranges compile to one node edge, so IR
-    # compiled under another threshold is stale.
-    node_min = f"range-node-min={active_range_node_min_cells()}"
-    # Older IR lost calls with omitted arguments and linked boolean literals as names.
-    payload = "\n".join([*names, "name-edges-3", "range-nodes-2", "omitted-args-1", node_min])
+    # POST checks freshness outside the compiler's job-local settings.
+    node_min = settings.range_node_min_cells if settings else active_range_node_min_cells()
+    cap = settings.range_expand_cap if settings else active_range_cap()
+    payload = "\n".join([
+        *names, "name-edges-3", "range-nodes-2", "omitted-args-2",
+        f"range-node-min={node_min}", f"range-expand-cap={cap}",
+    ])
     return hashlib.sha256(payload.encode()).hexdigest()
 
 
-def ir_is_current(dest_dir: Path) -> bool:
+def ir_is_current(dest_dir: Path, settings: Settings | None = None) -> bool:
     ir = dest_dir / "ir"
     if not all((ir / name).is_file() for name in COMPILE_FILES):
         return False
@@ -495,13 +500,14 @@ def ir_is_current(dest_dir: Path) -> bool:
         return False
     try:
         payload = json.loads(path.read_text(encoding="utf-8"))
-    except (OSError, json.JSONDecodeError):
+    except (OSError, ValueError):
         return False
     if not isinstance(payload, dict):
         return False
-    return payload.get("schema_id") == compile_schema_id() and list(
-        payload.get("files") or []
-    ) == list(COMPILE_FILES)
+    return (
+        payload.get("schema_id") == compile_schema_id(settings)
+        and payload.get("files") == list(COMPILE_FILES)
+    )
 
 
 class EdgeCount:
