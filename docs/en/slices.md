@@ -2,7 +2,7 @@
 
 [Русский](../ru/slices.md) · **English**
 
-The job canon is `context.json` / `context.md` (schema `1.15.0`) and `graph.json` / `graph.md` (schema `1.7.0`). The slice below is a projection of those files. A route returns it in the response and does not write a second JSON. It does not replace `blocks[].rows`. Cells, AST, and edges are not copied into the slice.
+The job canon is `context.json` / `context.md` (schema `1.16.0`) and `graph.json` / `graph.md` (schema `1.7.0`). The slice below is a projection of those files. A route returns it in the response and does not write a second JSON. It does not replace `blocks[].rows`. Cells, AST, and edges are not copied into the slice.
 
 Related documents: [overview](overview.md), [architecture](architecture.md), [graph](graph.md).
 
@@ -82,11 +82,11 @@ The `ETag` of catalog, summary, and observations is strong: schema, `content_sha
 | `period_id` | `axes[].periods[]` of the axis the row's series belongs to | Axis key (`Y5`, a calendar year, a date). Grain comes from that axis |
 | `value` | `row.series[]` with the same `axis_id`, otherwise `row.values[i]` | Excel cache string or `null`. Not a float: formulas are not recalculated |
 | `value_status` | `row.value_statuses[i]` | `cached`, `empty`, `zero_explicit`, or `not_applicable`. An empty cell is not replaced with zero |
-| `normalized_value` | `row.normalized_values[i]` | A string in base units, or `null` if the number cannot be parsed. Not a replacement for `value` |
-| `scale_factor` | `row.scale_factor` | Integer multiplier `1` / `1000` / `1000000` / `1000000000`, or `null` |
+| `normalized_value` | `series.normalized_values[i]` on the selected axis | Normalized number as a string, or `null`. Copies reflect the confirmed source |
+| `scale_factor` | Local row multiplier or verified multiplier for this position | `1` / `1000` / `1000000` / `1000000000`, or `null` |
 | `scenario` | header of a params value/scenario column (`cells[].header`) | `Live` or `Case N`. Absent on a timeline row |
 | `timeline.start_date`, `end_date` | `axes[].periods[]` | ISO when the axis was built from a Start/End band. Otherwise the keys are absent |
-| `unit.kind`, `currency`, `scale` | `hints.unit`, `hints.currency`, `hints.scale` | `scale` is the token `unit` / `k` / `m` / `bn`. The multiplier is the separate `scale_factor`. Without `kind` a rate looks like money |
+| `unit.kind`, `currency`, `scale` | Local `hints` refined for this cell | `scale` is the token `unit` / `k` / `m` / `bn`. The multiplier is the separate `scale_factor` |
 | `formula.text` | the link with the same `row_key` and `period_id`, otherwise `row.formula` | The formula text of this period. No link means the row fingerprint or `null`. A stub formula is not substituted |
 | `formula.class` | `links[].formula_class` | The class of this cell in the response. It is not in `context.json`. AST is not copied |
 | `formula.precedents` | `trace_graph` when `precedent_depth` is 1–3 | `depth`, `label`, `row_key`, `period_id`, the cache in `value`, the address in `cell`. `depth` 1 is a direct input. `label` is the context row with the same `row_key`. The list is the whole walk at the requested depth, and `precedents_total` is its length. Depth 0 leaves the list empty and `precedents_total` at 0. A wider walk is a higher `precedent_depth` or `graph/trace` |
@@ -94,6 +94,34 @@ The `ETag` of catalog, summary, and observations is strong: schema, `content_sha
 | `timeline.group_key`, `flags` | `axes[].periods[]` with the same `period_key` on the series axis | Copied into the slice so the model does not join. `group_key` is set on a month under a repeated year |
 
 `flags` (case, covenant, repayment, and other 0/1 overlays) come from the axis whose rows contain the flags.
+
+## Normalizing copies
+
+Starting with context schema `1.16.0`, the publisher and observations use the
+same source checks. The selected formula branch must link matching caches.
+Checks cover intermediate references, local units and the active number
+format. A cycle, an unconfirmed branch or conflicting source units prevent
+scale inheritance. If the source has only a currency and no normalized
+amount, the copy can also have a `null` normalized value.
+
+For a verified copy of `11` in thousands of dollars, the series and observation
+both report `11000`. Normalization starts from the original cache `11`,
+preserved in `values`. The multiplier has already been applied. The flat
+`row.normalized_values` mirrors the first series. Row `hints` and `scale_factor`
+stay local. Adjacent periods can have different or missing multipliers.
+
+The optional `series.local_normalized_values` stores the result before
+inheritance only for positions whose number changed. Keys are zero-based
+indices into that series, for example `{"2":"11"}`. When IR is available,
+the slice starts from the local result and verifies the formula and source
+again. Replacing IR changes the ETag and can revoke a multiplier. Without IR,
+the slice reads the published amounts without further unit evidence.
+The observation ETag representation version advances from 16 to 17.
+The response schema remains `observation-2`.
+
+Existing `1.15.0` snapshots remain readable. The slice still checks their
+copies against IR. Their `context.json` retains its original numbers until
+rebuilt. Consumers of that file need to reload the new publication.
 
 ## Cell addresses for horizontal and vertical axes
 

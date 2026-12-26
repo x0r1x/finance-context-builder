@@ -1281,6 +1281,15 @@ def test_money_copy_inherits_per_physical_cell(
         )
         for addr in expected
     } == expected
+    by_row = {
+        r["row"]: r for b in context["blocks"] for r in b["rows"] if r["row_key"] in rows
+    }
+    for addr, (raw, _currency, _factor, normalized) in expected.items():
+        line = by_row[int(addr[1:])]
+        index = "DEF".index(addr[0])
+        assert line["values"][index] == raw
+        assert line["normalized_values"][index] == normalized
+        assert line["series"][0]["normalized_values"][index] == normalized
     graph = json.loads((dest / "graph/graph.json").read_text())
     links = {item["cell"]: item for item in graph["links"]}
     assert links["Раскрытия!D9"]["value_source_cell"] == "Отчёт!D9"
@@ -1443,7 +1452,7 @@ def test_second_copy_keeps_a_compatible_scale_and_stops_on_conflict(
     assert (own["unit"], own["hints"]["currency"], own["scale_factor"]) == (
         "money", "EUR", 1_000_000,
     )
-    # The inherited multiplier stays off context.json.
+    # Inheritance belongs to the physical value. The row has no local scale.
     assert rows["Сверка", "Общая"]["scale_factor"] is None
     keys = [row["row_key"] for row in rows.values() if row["label"] in {hop[1] for hop in hops}]
     with TestClient(create_app(settings)) as client:
@@ -1483,6 +1492,10 @@ def test_second_copy_keeps_a_compatible_scale_and_stops_on_conflict(
         ("Сверка", "Американская копия"): ("2", "USD", 1000, "2000"),
     }
     assert {key: found[key] for key in expected} == expected
+    for key, (raw, _currency, _factor, normalized) in expected.items():
+        assert rows[key]["values"][0] == raw
+        assert rows[key]["normalized_values"][0] == normalized
+        assert rows[key]["series"][0]["normalized_values"][0] == normalized
     middle_millions = found["Раскрытие", "Миллионы"]
     assert middle_millions[2] != 1000 and middle_millions[3] != "2000"
     assert found["Раскрытие", "Своя единица"][1:] == ("EUR", 1_000_000, "2000000")
@@ -1667,6 +1680,12 @@ def test_copy_cycle_preserves_local_units_and_formula_trace(
     }
     assert local_units["LoopAnchor"] == ("money", "RUB", 1000)
     assert local_units["LoopMid"] == local_units["LoopTail"] == (None, None, None)
+    for block in context["blocks"]:
+        for row in block["rows"]:
+            if row["sheet"] in expected and row["row"] == 9:
+                normalized = expected[row["sheet"]][1][-1]
+                assert row["normalized_values"][0] == normalized
+                assert row["series"][0]["normalized_values"][0] == normalized
 
     endpoint = f"/v1/context-jobs/{_JOB}"
     uri = f"{endpoint}/observations"

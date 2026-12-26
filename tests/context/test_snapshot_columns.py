@@ -337,6 +337,11 @@ def test_unknown_denomination_survives_copy(tmp_path: Path, stream: bool, swap: 
     settings, dest = _publish_copy_chain(tmp_path, source, stream, columnar=stream)
     url = f"/v1/context-jobs/{_JOB}/observations"
     context = json.loads((dest / "context/context.json").read_text())
+    copy, = [r for b in context["blocks"] for r in b["rows"] if r["label"] == "Перенос"]
+    assert copy["values"] == ["15000", "7", "8"]
+    assert copy["normalized_values"] == [None, "7", "8"]
+    assert copy["series"][0]["normalized_values"] == copy["normalized_values"]
+    assert copy["series"][0]["local_normalized_values"] == {"0": "15000"}
     keys = [r["row_key"] for b in context["blocks"] for r in b["rows"]
             if r["label"] in ("Section total", "Other debt")]
     assert len(keys) == 2
