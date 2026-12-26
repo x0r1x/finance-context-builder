@@ -304,7 +304,7 @@ def _repeated_ruler(value, text, label, unit, header, date1904):
     )
 
 
-def _body_rows(by_row, rows, header, columns, evidence, date1904):
+def _body_rows(by_row, rows, header, columns, evidence, date1904, indexed_end):
     """Collect local rows, leaving textual value slots out of the calendar."""
     name, unit, period, year = columns
     roles = {c["col"]: _caption_role(_text(c, date1904) or "") for c in by_row[header]}
@@ -319,7 +319,10 @@ def _body_rows(by_row, rows, header, columns, evidence, date1904):
             continue
         # Distance only bounds the search. Aligned ratios need neither
         # a unit nor a formula, just like the other rows in this band.
-        if row - previous - 1 > 4:
+        if indexed_end is not None:
+            if row > indexed_end:
+                break
+        elif row - previous - 1 > 4:
             break
         value = cells.get(period)
         text = (_text(value, date1904) or "") if value else ""
@@ -330,9 +333,7 @@ def _body_rows(by_row, rows, header, columns, evidence, date1904):
             if col == period:
                 continue
             if roles.get(col) == "index":
-                if _index_section(cell, cells.values(), date1904):
-                    if _new_heading(_text(cell, date1904), year):
-                        return None
+                if _index_section(cell, cells.values(), roles, date1904):
                     continue
                 if name not in cells or not _index_value(cell, date1904):
                     return None
@@ -354,7 +355,8 @@ def _body_rows(by_row, rows, header, columns, evidence, date1904):
                     inline=col == period,
                 )
                 for col, c in cells.items()
-                if roles.get(col) not in {"note", "index"} and not c.get("hidden")
+                if roles.get(col) != "note" and not c.get("hidden")
+                and not (roles.get(col) == "index" and _index_value(c, date1904))
             ):
                 break
             if not value or text in {"-", "–", "—"}:
@@ -408,7 +410,7 @@ def _after_measures(by_row, ordered, start, end, columns, date1904):
     return start
 
 
-def single_report_axis(sheet, by_row, date1904, hidden_cols):
+def single_report_axis(sheet, by_row, date1904, hidden_cols, indexed_ends):
     ordered = sorted(by_row)
     # A failed candidate is a local boundary. Do not let its amounts,
     # headings or scenario flags qualify the next table.
@@ -431,7 +433,10 @@ def single_report_axis(sheet, by_row, date1904, hidden_cols):
         if evidence is None:
             continue
         end = candidates[i + 1][0] if i + 1 < len(candidates) else len(ordered)
-        body = _body_rows(by_row, ordered[start:end], header, columns, evidence, date1904)
+        body = _body_rows(
+            by_row, ordered[start:end], header, columns, evidence, date1904,
+            indexed_ends.get(header),
+        )
         if body is None:
             continue
         if end < len(ordered):

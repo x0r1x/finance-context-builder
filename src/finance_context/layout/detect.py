@@ -50,6 +50,7 @@ from finance_context.layout.params import (
 from finance_context.layout.periods import classify_header
 from finance_context.layout.regions import report_regions
 from finance_context.layout.report_units import report_units
+from finance_context.layout.reporting_indexes import indexed_tables, parameter_regions
 from finance_context.layout.resolve import period_headers, project_axis
 from finance_context.layout.rows import (
     _NAME_COLUMN_SKIP,
@@ -271,7 +272,9 @@ def _blocks_indexed(
     if reserved:
         by_row = _without_taken(by_row, reserved)
         bind_row_index(by_row)
-    found, axis_notes = _axis_candidates(sheet, by_row, date1904, hidden_cols, shared_rulers)
+    tables = indexed_tables(by_row, date1904)
+    codes = {pos for table in tables for pos in table.codes}
+    found, axis_notes = _axis_candidates(sheet, by_row, date1904, hidden_cols, shared_rulers, codes)
     single_body = None
     single_ruler = None
     if not found and not (grids or snapshots):
@@ -280,7 +283,10 @@ def _blocks_indexed(
             single_rows = dict(by_row)
             for row, ancestors_here in ancestors.items():
                 single_rows[row] = [*by_row.get(row, ()), *ancestors_here]
-        single = single_report_axis(sheet, single_rows, date1904, set(hidden_cols or ()))
+        single = single_report_axis(
+            sheet, single_rows, date1904, set(hidden_cols or ()),
+            {table.header: table.last for table in tables},
+        )
         if single is not None:
             single_body, single_ruler, axis = single
             found.append(([axis.header_row], axis))
@@ -478,10 +484,15 @@ def _blocks_indexed(
     )
     if year_blocks:
         blocks = [*blocks, *year_blocks]
-    if not blocks:
-        extra = detect_params_block(sheet, by_row, date1904, edges, defined_names)
-        if extra is not None:
-            blocks.append(extra)
+    if not blocks or (tables and single_body is not None):
+        timeline_header = axes[0].header_row if axes and single_body is not None else None
+        regions = parameter_regions(by_row, tables, timeline_header) if tables else [by_row]
+        for region in regions:
+            extra = detect_params_block(
+                sheet, region, date1904, edges, defined_names, bounded=bool(tables)
+            )
+            if extra is not None:
+                blocks.append(extra)
     parameters = _parameters_above_model_years(sheet, blocks, axes, by_row, date1904)
     if parameters:
         blocks = sorted(
@@ -505,7 +516,7 @@ def _blocks_indexed(
         hidden_cols,
         # Even without a row name these amounts have a calendar. Do not
         # let fallback coverage invent a generic matrix named e.g. "USD".
-        taken=_vertical_period_cells(axes) | side_taken | (calendar_cells or set()),
+        taken=_vertical_period_cells(axes) | side_taken | (calendar_cells or set()) | codes,
         axes=axes,
     )
     if covered or grids or panels or sparse_params or snapshots:

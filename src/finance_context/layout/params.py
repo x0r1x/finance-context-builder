@@ -45,10 +45,14 @@ def detect_params_block(
     date1904: bool,
     edges: list | Path | None = None,
     defined_names: list | None = None,
+    *,
+    bounded: bool = False,
 ) -> Block | None:
     if _looks_like_grid(by_row, date1904):
         return _grid_title_block(sheet, by_row, date1904)
     roles = _column_roles(by_row, date1904, sheet, edges or [])
+    if bounded and "label" not in roles.values():
+        _amount_fields(by_row, date1904, roles)
     label_col = _label_column(by_row, date1904, roles)
     value_cols = [col for col, role in roles.items() if role == "value"]
     if not value_cols:
@@ -60,12 +64,24 @@ def detect_params_block(
         return None
     switches = selector_rows(by_row, date1904, defined_names=defined_names, sheet=sheet)
     header_rows, header_row = _header_rows(by_row, date1904, roles, label_col, switches)
+    if bounded and header_rows == {min(by_row)}:
+        # A table can start directly with an amount and a unit. Under a
+        # previous report's index, that first amount is not a caption.
+        first = by_row[header_row]
+        if not any(_header_role(_text(c, date1904) or "") for c in first) and any(
+            roles.get(c["col"]) == "unit" and is_unit_text(_text(c, date1904))
+            for c in first
+        ) and any(
+            c["col"] in value_cols and _is_number(_text(c, date1904) or "")
+            for c in first
+        ):
+            header_rows = set()
     check_table = _is_check_table(by_row, header_rows, date1904)
     data_rows = _params_data_rows(
         by_row, date1904, label_col, roles, header_rows, check_table, switches
     )
     content_rows = [row for row in data_rows if row.kind in {"fact", "helper"}]
-    if len(content_rows) < _MIN_VALUE_ROWS:
+    if len(content_rows) < (2 if bounded else _MIN_VALUE_ROWS):
         return None
     headers = _axis_headers(roles, by_row, date1904, header_rows)
     if not headers:
@@ -77,6 +93,32 @@ def detect_params_block(
         rows=data_rows,
         kind="params",
     )
+
+
+def _amount_fields(by_row, date1904, roles):
+    """An untitled list can put the only name after its amount.
+
+    Long item names resemble notes. Require a repeated name/amount/unit
+    layout and no declared role for the name before using this evidence.
+    """
+    pairs = Counter()
+    for cells in by_row.values():
+        texts = {
+            c["col"]: text for c in cells
+            if not c.get("hidden") and (text := _text(c, date1904))
+        }
+        units = {col for col, text in texts.items() if is_unit_text(text)}
+        numbers = {col for col, text in texts.items() if _is_number(text)}
+        names = texts.keys() - units - numbers
+        if units and len(names) == len(numbers) == 1:
+            pairs[names.pop(), numbers.pop()] += 1
+    if len(pairs) != 1:
+        return
+    (name, value), count = pairs.most_common(1)[0]
+    if count < 2 or _header_role(_column_caption(by_row, name, date1904) or ""):
+        return
+    roles[name] = "label"
+    roles.setdefault(value, "value")
 
 
 def attach_stub_cells(
@@ -810,7 +852,6 @@ def _column_roles(
         caption = _column_caption(by_row, col, date1904)
         if caption and _is_index_header(caption):
             roles[col] = "index"
-    roles.update(dict.fromkeys(_local_indexes(by_row, date1904), "index"))
     for col, texts in _column_bodies(by_row, date1904).items():
         if roles.get(col) == "index":
             continue
@@ -963,7 +1004,7 @@ def _index_value(cell: dict, date1904: bool) -> bool:
     )
 
 
-def _index_section(cell, cells, date1904: bool) -> bool:
+def _index_section(cell, cells, roles, date1904: bool) -> bool:
     """A standalone title can start in the index column, merged or not."""
     text = _text(cell, date1904) or ""
     return (
@@ -973,44 +1014,12 @@ def _index_section(cell, cells, date1904: bool) -> bool:
         and not _header_role(text)
         and not any(
             c["col"] != cell["col"]
+            and roles.get(c["col"]) != "note"
+            and not (roles.get(c["col"]) == "unit" and is_unit_text(_text(c, date1904)))
             and (_text(c, date1904) or c.get("formula_raw") or c.get("formula_template"))
             for c in cells
         )
     )
-
-
-def _local_indexes(by_row: dict[int, list[dict]], date1904: bool) -> set[int]:
-    """An explicit field beside the item header can sit below a report title."""
-    indexes: set[int] = set()
-    conflicts: set[int] = set()
-    for row in sorted(by_row):
-        cells = by_row[row]
-        for cell in cells:
-            col = int(cell["col"])
-            if cell.get("hidden") or col in conflicts:
-                continue
-            formula = cell.get("formula_raw") or cell.get("formula_template")
-            if (formula or col in indexes) and _index_section(cell, cells, date1904):
-                continue
-            if formula:
-                conflicts.add(col)
-                continue
-            text = _text(cell, date1904) or ""
-            if not text:
-                continue
-            if _is_index_header(text) and any(
-                not c.get("hidden") and _header_role(_text(c, date1904) or "") == "label"
-                for c in cells
-            ):
-                indexes.add(col)
-            elif col in indexes:
-                if not _index_value(cell, date1904):
-                    conflicts.add(col)
-            elif _is_number(text):
-                conflicts.add(col)
-    # Parameter roles cover the whole block. Do not hide unrelated values
-    # above this header or in a subsequent table using the same column.
-    return indexes - conflicts
 
 
 def _column_caption(

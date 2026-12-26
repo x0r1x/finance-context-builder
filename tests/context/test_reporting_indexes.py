@@ -266,3 +266,83 @@ def test_text_only_prior_table_cannot_supply_a_year():
         _text("H2", "Нет данных"),
     ]
     assert not any(p.period_key == "2019" for a in _axes(book) for p in a.periods)
+
+
+@pytest.mark.parametrize(
+    "en,heading,partial",
+    [(False, "merged", True), (True, "named", True),
+     (False, "none", False), (True, "title", False)],
+)
+def test_amount_column_reusing_a_line_code_is_local(tmp_path, en, heading, partial):
+    book = _report(en, "B")
+    unit, scale = ("USD", 1) if en else ("тыс. руб.", 1000)
+    if partial:
+        book.cells.append(_text("B2", "Results for Q3" if en else "Итоги за 9 мес."))
+    # A title can be in the old code field, span the table, or be absent.
+    if heading == "named":
+        book.cells.extend([_text("C18", "Item"), _text("B18", "Amount"), _text("D18", "Unit")])
+    elif heading != "none":
+        title = "Service fees, USD" if en else "Стоимость услуг, тыс. руб."
+        book.cells.append(_text("A18" if heading == "merged" else "B18", title))
+        if heading == "merged":
+            book.merges.append("A18:D18")
+    for r, amount in enumerate((311, 312, 313), 19):
+        name = ("Commission" if en else "Комиссия по договору") + f" №{r}"
+        book.cells.extend([CellSpec(f"B{r}", str(amount)), _text(f"C{r}", name),
+                           _text(f"D{r}", unit)])
+    rows = published_rows(tmp_path, book)
+    facts = sorted(
+        (o["source"]["cell"], o["period_id"], o["normalized_value"])
+        for _, obs in rows for o in obs if o["normalized_value"] is not None
+    )
+    assert facts == [
+        (f"B{r}", "value", str(amount * scale)) for r, amount in enumerate((311, 312, 313), 19)
+    ] + [
+        ("H6", "value" if partial else "2025", str(137 * scale)),
+        ("H7", "value" if partial else "2025", str(59 * scale)),
+    ]
+
+
+@pytest.mark.parametrize("en,col", [(True, "B"), (False, "E")])
+def test_continuing_codes_after_gap_and_noted_section(tmp_path, en, col):
+    book = _report(en, col, year_codes=True)
+    for cell in book.cells:
+        _, row = col_row(cell.addr)
+        if row >= 6:
+            cell.addr = cell.addr[0] + str(row + 25)
+    book.cells.extend([
+        _text("F5", "Note" if en else "Примечание"),
+        _text("C6", "Actual" if en else "Факт"),
+        CellSpec("H6", "1"),
+        _text("C7", "Forecast" if en else "План"),
+        CellSpec("H7", "0"),
+        _text(col + "30", "Rental income" if en else "Доходы от сдачи в аренду"),
+        _text("F30", "See appendix" if en else "См. приложение"),
+    ])
+    if col == "B":
+        book.merges.append("B30:D30")
+    rows = published_rows(tmp_path, book)
+    assert sorted(
+        (o["source"]["cell"], o["period_id"], o["value"])
+        for _, obs in rows for o in obs if o["value"] is not None
+    ) == sorted([
+        ("H6", "2025", "1"), ("H7", "2025", "0"), ("H31", "2025", "137"),
+        ("H32", "2025", "59"), ("H33", "2025", "73"),
+    ])
+
+
+@pytest.mark.parametrize("en", [False, True])
+def test_new_quarter_under_the_code_preserves_the_previous_year(tmp_path, en):
+    book = _report(en, "B")
+    quarter = "Statement for Q2 2025" if en else "Отчёт за II квартал 2025 года"
+    book.cells.extend([
+        _text("F5", "Note" if en else "Примечание"),
+        _text("B8", quarter), _text("F8", "See notes" if en else "См. приложение"),
+        CellSpec("B9", "2130"), _text("C9", "Rent" if en else "Аренда"),
+        _text("D9", "USD" if en else "тыс. руб."), CellSpec("H9", "83"),
+    ])
+    rows = published_rows(tmp_path, book)
+    facts = {o["source"]["cell"]: o["period_id"] for _, obs in rows for o in obs}
+    assert facts["H6"] == facts["H7"] == "2025"
+    assert facts.get("H9") != "2025"
+    assert not {"B6", "B7", "B9"}.intersection(facts)
