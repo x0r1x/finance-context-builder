@@ -100,7 +100,8 @@ _FIELD_CURRENCY = (
 )
 _FIELD_SCALE = rf"(?:{_LOCAL_MULTIPLIER}|{_SCALE_TOKEN}|(?:тысяч|миллион|миллиард)ах)\.?"
 _NEGATED_SCALE = re.compile(
-    rf"\b(?:не\s+(?:в\s+)?|not\s+(?:in\s+)?)(?:{_FIELD_CURRENCY}\s+)?{_FIELD_SCALE}(?!\w)",
+    rf"\b(?:не\s+(?:в\s+)?|not\s+(?:in\s+)?)(?:{_FIELD_CURRENCY}\s+)?"
+    rf"{_FIELD_SCALE}(?:\s+{_FIELD_CURRENCY})?(?!\w)",
     re.I,
 )
 _MONEY_FIELD = re.compile(
@@ -313,7 +314,7 @@ def compound_measure(text: str) -> Measure | None:
 
 
 def _parse_text(text: str) -> Measure:
-    if not text.strip():
+    if not text.strip() or _NEGATED_SCALE.fullmatch(text.strip()):
         return Measure()
     if compound := compound_measure(text.strip()):
         return compound
@@ -553,7 +554,9 @@ def is_iso_unit_caption(text: str | None) -> bool:
 
 
 def is_money_field(text: str) -> bool:
-    return _MONEY_FIELD.fullmatch(text.strip()) is not None
+    # A denial in a dedicated unit field still belongs to that field.
+    # Keep it available to block the banner without asserting a new unit.
+    return bool(_MONEY_FIELD.fullmatch(text.strip()) or _NEGATED_SCALE.fullmatch(text.strip()))
 
 
 def _iso_scale(text: str) -> str | None:

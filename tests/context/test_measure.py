@@ -310,7 +310,19 @@ def test_word_built_on_a_multiplier_is_not_a_scale(label: str) -> None:
     "Income, not in RUB ths.", "В долларах, не в млн долл.",
 ])
 def test_negated_denomination_does_not_multiply(label) -> None:
+    from finance_context.layout.units import is_measure_value
+
     assert parse_measure(label=label).scale in {None, "unit"}
+    assert not is_measure_value(label)
+
+
+@pytest.mark.parametrize("cell", ["не в тыс. руб.", "not in thousands"])
+def test_negated_scale_is_only_a_veto_in_a_unit_field(cell) -> None:
+    from finance_context.layout.units import is_measure_value, is_unit_text
+
+    assert is_measure_value(cell)
+    assert not is_unit_text(cell)
+    assert parse_measure(cell).scale is None
 
 
 def test_rub_label_in_thousands_phrase_is_scaled() -> None:

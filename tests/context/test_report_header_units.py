@@ -2485,6 +2485,7 @@ def test_local_display_denomination_does_not_rescale_copy(
         (15, "Copied thousands", caption, 3),
         (16, "Stale cache", caption, 1),
         (17, "Mixed display", caption, None),
+        (18, "Исключение", "не в тыс. руб." if currency == "RUB" else "not in thousands", None),
     ]:
         cells.append(_text(f"B{n}", name))
         if local:
@@ -2529,7 +2530,7 @@ def test_local_display_denomination_does_not_rescale_copy(
     with TestClient(create_app(settings)) as client:
         response = client.get(
             f"/v1/context-jobs/{_JOB}/observations",
-            params={"row_key": [rows[n]["row_key"] for n in range(9, 18)], "limit": 48},
+            params={"row_key": [rows[n]["row_key"] for n in range(9, 19)], "limit": 48},
         )
         response.raise_for_status()
         points = {o["source"]["cell"]: o for o in response.json()["observations"]}
@@ -2543,3 +2544,6 @@ def test_local_display_denomination_does_not_rescale_copy(
         assert item["scale_factor"] == 1
         assert points[f"{col}15"]["normalized_value"] == "123000"
         assert points[f"{col}16"]["scale_factor"] is None
+        assert rows[18]["scale_factor"] is None
+        assert points[f"{col}18"]["scale_factor"] is None
+        assert points[f"{col}18"]["normalized_value"] == value

@@ -6,6 +6,7 @@ from pathlib import Path
 
 from finance_context.context.assemble import _display_scales, _non_monetary_row_label
 from finance_context.context.measure import (
+    _NEGATED_SCALE,
     _format_has_dimension_marker,
     _has_percent_operator,
     _number_format_currencies,
@@ -118,7 +119,10 @@ def _compatible(
             continue
         measure = parse_measure(cell.cached_value)
         if (
-            is_physical_unit_caption(annotated_unit_caption(cell.cached_value) or cell.cached_value)
+            _NEGATED_SCALE.fullmatch(cell.cached_value.strip())
+            or is_physical_unit_caption(
+                annotated_unit_caption(cell.cached_value) or cell.cached_value
+            )
             or measure.unit not in (None, "money")
             or measure.currency not in (None, currency)
             or (
