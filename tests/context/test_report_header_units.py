@@ -2498,6 +2498,9 @@ def test_local_display_denomination_does_not_rescale_copy(
         (18, "Исключение", "не в тыс. руб." if currency == "RUB" else "not in thousands", None),
         (19, "Налог", "не в тысячах (без НДС)" if currency == "RUB"
          else "not in thousands (ex. VAT)", None),
+        (20, "Смешанное хранение", caption, None),
+        (21, "Different sources", caption, None),
+        (22, "Displayed thousands", caption, 1),
     ]:
         cells.append(_text(f"B{n}", name))
         if local:
@@ -2509,7 +2512,7 @@ def test_local_display_denomination_does_not_rescale_copy(
             if n == 12:
                 formula += "/1000"
                 value = str(int(value) / 1000)
-            if n in {14, 15}:
+            if n in {14, 15, 22}:
                 formula = None if n == 14 else f"{col}14"
                 value = "123"
             if n == 16:
@@ -2519,6 +2522,14 @@ def test_local_display_denomination_does_not_rescale_copy(
                 value = "123"
             if n == 17:
                 style = 1 if col == "D" else None
+            if n in {20, 21}:
+                style = 1 if col == ("D" if currency == "RUB" else "E") else None
+                if not style and n == 20:
+                    formula += "/1000"
+                    value = str(int(value) / 1000)
+                elif not style:
+                    formula = f"{col}14"
+                    value = "123"
             cells.append(CellSpec(f"{col}{n}", value, formula=formula, style=style))
     source = build_xlsx(
         tmp_path / "display.xlsx", sheets=[SheetSpec("Test", cells)],
@@ -2528,7 +2539,7 @@ def test_local_display_denomination_does_not_rescale_copy(
     settings, dest = _publish_copy_chain(tmp_path, source, stream, columnar=stream)
     doc = json.loads((dest / "context/context.json").read_text(encoding="utf-8"))
     rows = {r["row"]: r for b in doc["blocks"] for r in b["rows"]}
-    for n in [9, 10, 11, 12, 13, 17]:
+    for n in [9, 10, 11, 12, 13, 17, 20]:
         assert rows[n]["normalized_values"] == raw
         assert rows[n]["series"][0]["normalized_values"] == raw
     assert rows[11]["values"] == raw
@@ -2545,12 +2556,12 @@ def test_local_display_denomination_does_not_rescale_copy(
     with TestClient(create_app(settings)) as client:
         response = client.get(
             f"/v1/context-jobs/{_JOB}/observations",
-            params={"row_key": [rows[n]["row_key"] for n in range(9, 20)], "limit": 48},
+            params={"row_key": [rows[n]["row_key"] for n in range(9, 23)], "limit": 48},
         )
         response.raise_for_status()
         points = {o["source"]["cell"]: o for o in response.json()["observations"]}
     for col, value in zip("DEF", raw, strict=True):
-        for n in [9, 10, 11, 12, 13, 17]:
+        for n in [9, 10, 11, 12, 13, 17, 20]:
             assert points[f"{col}{n}"]["normalized_value"] == value
         item = points[f"{col}11"]
         assert item["formula"]["text"] == f"{col}9"
@@ -2564,3 +2575,57 @@ def test_local_display_denomination_does_not_rescale_copy(
         assert points[f"{col}18"]["normalized_value"] == value
         assert points[f"{col}19"]["scale_factor"] is None
         assert points[f"{col}19"]["normalized_value"] == "123"
+        displayed = col == ("D" if currency == "RUB" else "E")
+        for n in (20, 21):
+            assert points[f"{col}{n}"]["scale_factor"] == (1 if displayed else 1000)
+        expected = value if displayed else "123000"
+        assert points[f"{col}21"]["normalized_value"] == expected
+        assert rows[21]["normalized_values"]["DEF".index(col)] == expected
+        assert points[f"{col}22"]["normalized_value"] == "123000"
+        assert points[f"{col}22"]["scale_factor"] == 1000
+        assert rows[22]["normalized_values"]["DEF".index(col)] == "123000"
+
+
+@pytest.mark.parametrize("stream", [False, True])
+def test_copied_quotes_and_prices_under_a_money_banner(tmp_path: Path, stream: bool) -> None:
+    cells = [_text("F3", "тыс. руб."), *_ruler(7, "C", "EFG"), _text("D7", "Ед. изм.")]
+    for row, label, unit, origin in [
+        (8, "Котировка", None, 12),
+        (9, "Fuel price", None, 13),
+        (10, "Договор", "EUR", 13),
+        (11, "Доля", None, 12),
+        (12, "Исходный курс", "руб./USD (ЦБ)", None),
+        (13, "Contract tariff", "USD per pallet", None),
+    ]:
+        cells.append(_text(f"C{row}", label))
+        if unit:
+            cells.append(_text(f"D{row}", unit))
+        for col in "EFG":
+            cells.append(CellSpec(
+                f"{col}{row}", "87", formula=f"{col}" + str(origin) if origin else None,
+                style=1 if row == 11 else None,
+            ))
+    source = build_xlsx(
+        tmp_path / "quotes.xlsx", sheets=[SheetSpec("Rates", cells)], cell_xfs=[0, 9],
+    )
+    settings, dest = _publish_copy_chain(tmp_path, source, stream)
+    doc = json.loads((dest / "context/context.json").read_text(encoding="utf-8"))
+    rows = {r["row"]: r for b in doc["blocks"] for r in b["rows"]}
+    assert rows[9]["hints"]["unit_per"] == "pallet"
+    with TestClient(create_app(settings)) as client:
+        response = client.get(
+            f"/v1/context-jobs/{_JOB}/observations",
+            params={"row_key": [rows[n]["row_key"] for n in range(8, 12)]},
+        )
+        response.raise_for_status()
+    points = {o["source"]["cell"]: o for o in response.json()["observations"]}
+    for n, kind, currency in [
+        (8, "ratio", None), (9, "price", "USD"), (10, "money", "EUR"), (11, "rate", None),
+    ]:
+        assert rows[n]["hints"]["unit"] == kind
+        assert rows[n]["normalized_values"] == ["87"] * 3
+        for col in "EFG":
+            point = points[f"{col}{n}"]
+            assert point["normalized_value"] == "87"
+            assert point["unit"]["kind"] == kind
+            assert point["unit"]["currency"] == currency

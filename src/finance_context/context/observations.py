@@ -7,6 +7,7 @@ from collections.abc import Callable, Collection, Sequence
 from pathlib import Path
 
 from finance_context.context.copy_units import (
+    apply_local_scale,
     cached_cells,
     copy_caches,
     copy_cell_accepts,
@@ -64,6 +65,18 @@ def build_observations(
     selected = found[:limit]
     if cell_cache is not None:
         _inherit_copy_units(context, axes, selected, by_cell.values(), cell_cache)
+        local = [
+            (item, row) for item, row in selected
+            if item.scale_factor is None and item.normalized_value is not None
+            and item.unit.kind in {"money", "price"} and item.unit.currency
+            and sum(1 for c in row.cells if c.role == "unit" and c.cached_value) == 1
+        ]
+        if local:
+            caches = cached_cells(cell_cache, [_cell_id(item) for item, _ in local])
+            by_addr = {f"{c['sheet']}!{c['addr']}": c for c in caches}
+            for item, row in local:
+                if cache := by_addr.get(_cell_id(item)):
+                    apply_local_scale(item, row, cache)
         # В смешанном ряду единица строки относится только к числовым соседям.
         ambiguous = [
             item for item, _ in selected

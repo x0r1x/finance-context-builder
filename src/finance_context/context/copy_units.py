@@ -157,6 +157,27 @@ def copy_cell_accepts(
     )
 
 
+def apply_local_scale(item: Observation, row: BlockRow, cache: dict) -> None:
+    """A local denomination can apply in just the unscaled display sections."""
+    if excludes_measure(cache):
+        return
+    unit, = [c.cached_value for c in row.cells if c.role == "unit" and c.cached_value]
+    measure = parse_measure(unit)
+    factor = scale_factor_for(measure.scale)
+    if (
+        factor in (None, 1) or measure.unit != item.unit.kind
+        or measure.currency != item.unit.currency
+        or normalize_value(item.value, factor) != item.normalized_value
+        or _format_conflicts(
+            cache.get("number_format") or "General", item.value or "",
+            measure.currency or "", measure.scale,
+        )
+    ):
+        return
+    item.unit.scale = measure.scale
+    item.scale_factor = factor
+
+
 def inherit_copy_unit(
     target: Observation,
     target_row: BlockRow,

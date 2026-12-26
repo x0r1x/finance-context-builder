@@ -3,21 +3,33 @@ from __future__ import annotations
 import json
 import logging
 import os
+import re
 from collections import Counter
 from collections.abc import Callable, Iterator
 from pathlib import Path
 
 from finance_context.context.assemble import (
     _SERIES_KINDS,
+    _display_scales,
+    _measure_hints,
+    _non_monetary_row_label,
     _relations_for_block,
     _resolved_hints,
     _row_for_layout,
 )
-from finance_context.context.measure import bare_currency_matches, has_currency_pair, parse_measure
+from finance_context.context.copy_units import _format_conflicts
+from finance_context.context.measure import (
+    Measure,
+    _observed_numeric_formats,
+    bare_currency_matches,
+    has_currency_pair,
+    parse_measure,
+)
 from finance_context.context.series import (
     excludes_measure,
     format_number,
     normalize_series,
+    normalize_value,
     scale_factor_for,
     value_status,
 )
@@ -26,8 +38,9 @@ from finance_context.context.timeline import (
     build_axes,
 )
 from finance_context.excel.a1 import format_addr, index_to_col, value_coord
-from finance_context.formulas.csr import SheetUsage
+from finance_context.formulas.csr import SheetUsage, canonical_sheets
 from finance_context.formulas.edge_file import iterate_edges
+from finance_context.graph.value_sources import matching_numeric_caches
 from finance_context.layout.adjacency import RangeReads, row_adjacency
 from finance_context.layout.cells import parse_number
 from finance_context.layout.models import (
@@ -48,7 +61,7 @@ from finance_context.layout.periods import (
 )
 from finance_context.layout.relations import RowRelation
 from finance_context.layout.resolve import axes_for
-from finance_context.layout.units import is_block_unit_caption
+from finance_context.layout.units import annotated_unit_caption, is_block_unit_caption
 from finance_context.models.context import (
     BLOCK_ROW_ADAPTER,
     SCHEMA_VERSION,
@@ -120,6 +133,7 @@ def build_context(
         cell_total = len(cells)
         memory_by_addr = {(c["sheet"], int(c["row"]), int(c["col"])): c for c in cells}
     source = _CellSource(cell_path, memory_by_addr)
+    declarations = _DeclaredMeasures(layout, source)
     if switch_rows is None:
         by_sheet_row: dict[str, dict[int, list[dict]]] = {}
         assert cells is not None
@@ -205,6 +219,7 @@ def build_context(
                     axes_by_id=axes_by_id,
                     header_by_addr=header_by_addr,
                     source=source,
+                    declarations=declarations,
                     switches=switches,
                     precedents=precedents,
                     dependents=dependents,
@@ -365,6 +380,7 @@ def _stream_one_block(
     axes_by_id: dict[str, ContextAxis],
     header_by_addr: dict,
     source: _CellSource,
+    declarations: _DeclaredMeasures,
     switches: dict,
     precedents: dict,
     dependents: dict,
@@ -520,6 +536,13 @@ def _stream_one_block(
                 if layout_row.unresolved_scale and hints.unit == "money":
                     _LOGGER.info("row_scale_skip reason=unresolved_denomination")
                     hints.scale = None
+                factors = {}
+                if not conflict and not layout_row.unresolved_scale and not unmeasured:
+                    hints, factors = _physical_measures(
+                        hints, layout_row, sheet.name, hint_headers, block_cells,
+                        declarations, unit_text,
+                        banner=bool(not units and (report_unit or header_banner)),
+                    )
                 allow_plain_text = not (hints.unit or hints.currency or hints.scale)
                 series_unit = hints.unit
                 series: list[RowSeries] = []
@@ -545,6 +568,7 @@ def _stream_one_block(
                         by_addr=block_cells,
                         date1904=date1904,
                         factor=scale_factor_for(hints.scale),
+                        factors=factors,
                         conflicting_units=conflict,
                     )
                     series.append(
@@ -632,6 +656,146 @@ class _CellSource:
             for key, cell in self.memory.items()
             if key[0] == sheet and int(key[1]) in rows
         }
+
+
+# The compiler renders a reference with absolute coordinates or signed
+# offsets. No arithmetic, ranges, external references or branch selection.
+_DIRECT = re.compile(r"=\+?(?:([^\[\]]+)!)?R(\[-?\d+\]|\d+)C(\[-?\d+\]|\d+)")
+
+
+class _DeclaredMeasures:
+    """Find the explicit unit at a direct reference, in either row order."""
+
+    def __init__(self, layout: Layout, source: _CellSource):
+        self.source = source
+        self.names = canonical_sheets(sheet.name for sheet in layout.sheets)
+        self.sheets = {s.name: s for s in layout.sheets}
+        self.rows: dict[str, dict] = {}
+        self.extra: dict[str, dict] = {}
+
+    def _index(self, name: str) -> dict:
+        sheet = self.sheets[name]
+        index: dict = {}
+        for block in sheet.blocks:
+            cols = {h.col for _, headers in _block_views(sheet, block) for h in headers}
+            for row in block.rows:
+                if not row.value_col:
+                    index.setdefault(row.row, []).append((cols, row))
+        return index
+
+    def lookup(self, cell: dict, cells: dict) -> Measure | None:
+        template = cell.get("formula_template") or ""
+        ref = _DIRECT.fullmatch(template)
+        if not ref:
+            return None
+        sheet = self.names.get((ref[1] or cell["sheet"]).casefold())
+        if sheet is None:
+            return None
+
+        def coord(token: str, start: int) -> int:
+            return start + int(token[1:-1]) if token.startswith("[") else int(token)
+
+        r, c = coord(ref[2], cell["row"]), coord(ref[3], cell["col"])
+        if sheet not in self.rows:
+            self.rows[sheet] = self._index(sheet)
+        owners = [
+            row for cols, row in self.rows[sheet].get(r, ())
+            if c in cols and c not in row.excluded_cols
+        ]
+        if len(owners) != 1 or owners[0].unresolved_scale:
+            return None
+        row = owners[0]
+        units = [role.col for role in row.cells if role.role == "unit"]
+        if len(units) != 1:
+            return None
+        if sheet != cell["sheet"] or (sheet, r, c) not in cells:
+            if sheet not in self.extra:
+                wanted = {
+                    n for n, rows in self.rows[sheet].items()
+                    if any(role.role == "unit" for _, line in rows for role in line.cells)
+                }
+                # Bound the extra cache to one source sheet during streaming.
+                self.extra = {sheet: self.source.load(sheet, wanted)}
+            cells = self.extra[sheet]
+        original = cells.get((sheet, r, c))
+        unit = cells.get((sheet, r, units[0]))
+        if (
+            not original or not unit or excludes_measure(original)
+            or _DIRECT.fullmatch(original.get("formula_template") or "")
+            or not matching_numeric_caches(
+                str(cell.get("cached_value") or ""), str(original.get("cached_value") or ""),
+            )
+        ):
+            return None
+        text = unit.get("cached_value") or ""
+        measure = parse_measure(text)
+        if measure.scale not in (None, "unit") and any(
+            _display_scales(f) for f in _observed_numeric_formats(
+                original.get("number_format") or "General", original.get("cached_value"),
+            )
+        ):
+            return None
+        if measure.unit == "ratio" and not has_currency_pair(annotated_unit_caption(text) or text):
+            return None
+        return measure
+
+
+def _physical_measures(
+    hints: RowHints, row: LayoutRow, sheet: str, headers: list, cells: dict,
+    declarations: _DeclaredMeasures, unit: str | None, *, banner: bool,
+) -> tuple[RowHints, dict]:
+    """Separate a local display scale from storage and a copied quote from a banner."""
+    if hints.unit not in {None, "money", "price"}:
+        return hints, {}
+    mixed = hints.scale is None and bool(hints.currency)
+    if mixed:
+        nominal = parse_measure(unit, row.label)
+        if nominal.scale in (None, "unit") or nominal.currency != hints.currency:
+            return hints, {}
+    elif not (
+        ((banner and hints.unit == "money") or (not unit and hints == RowHints()))
+        and not _non_monetary_row_label(row.label) and parse_measure(label=row.label) == Measure()
+    ):
+        return hints, {}
+    selected = {}
+    for header in headers:
+        cell = _value_cell(sheet, row, header, cells, row.row)
+        if not cell or excludes_measure(cell):
+            continue
+        raw = cell.get("cached_value")
+        if not raw or parse_number(raw) is None:
+            continue
+        fmt = cell.get("number_format") or "General"
+        point = _value_coord(row, header, row.row)
+        source = declarations.lookup(cell, cells)
+        if mixed:
+            if (
+                source and source.unit == nominal.unit and source.currency == nominal.currency
+                and source.per == nominal.per and source.scale in ("unit", nominal.scale)
+            ):
+                selected[point] = source
+            elif not any(_display_scales(f) for f in _observed_numeric_formats(fmt, raw)):
+                selected[point] = nominal
+        elif (
+            source and source.unit in {"ratio", "price"}
+            and not _format_conflicts(fmt, raw, "", None)
+        ):
+            selected[point] = source
+        else:
+            selected[point] = None
+    if not mixed:
+        if not any(selected.values()):
+            return hints, {}
+        measures = set(selected.values())
+        if len(measures) == 1:
+            return _measure_hints(measures.pop()), {}
+        # No single dimension describes a mix of amounts and prices.
+        selected = {
+            pt: m or Measure(unit=hints.unit, currency=hints.currency, scale=hints.scale)
+            for pt, m in selected.items()
+        }
+        hints = RowHints()
+    return hints, {pt: scale_factor_for(m.scale) for pt, m in selected.items()}
 
 
 def _axis_cell_rows(layout: Layout) -> dict[str, set[int]]:
@@ -748,6 +912,7 @@ def _series_numbers(
     by_addr: dict[tuple[str, int, int], dict],
     date1904: bool,
     factor: int | None,
+    factors: dict[tuple[int, int], int | None] | None = None,
     conflicting_units: bool = False,
 ) -> tuple[list[str | None], list[ValueStatus], list[str | None]]:
     keep_cols = {header.col for header in value_headers}
@@ -785,6 +950,11 @@ def _series_numbers(
         _LOGGER.info("series_normalization_skip reason=uncertain_measure")
         return values, statuses, [None] * len(values)
     normalized = normalize_series(values, factor)
+    if factors:
+        for i, header in enumerate(headers):
+            point = _value_coord(layout_row, header, row_num)
+            if point in factors:
+                normalized[i] = normalize_value(values[i], factors[point])
     if unmeasured:
         logging.getLogger("finance_context.pipeline").info(
             "normalization_skip reason=non_numeric_cache cells=%s", len(unmeasured)
