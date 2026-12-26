@@ -155,3 +155,9 @@ def test_section_with_unit_outside_label_column(tmp_path, title, stop, en):
     facts = _publish(tmp_path, [_text("C11", title), unit], en=en)
     assert "J10" in facts
     assert ("J13" not in facts) == stop
+
+
+@pytest.mark.parametrize("caption,annual", [("Year chosen", True), ("Q3 results", False)])
+def test_side_field_and_selected_window(tmp_path, caption, annual):
+    facts = _publish(tmp_path, [_text("L4", caption), _text("B4", "Plan")])
+    assert ("J10" in facts) == annual

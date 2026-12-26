@@ -216,7 +216,7 @@ def _year_evidence(by_row, order, header, name, unit, period, year, date1904):
             if not start <= period <= end:
                 # An offset heading can constrain the time window, but
                 # cannot declare the field's role without covering it.
-                if not cell.get("hidden") and _new_heading(text, year):
+                if not cell.get("hidden") and _new_heading(text, year, side=start > period):
                     return None
                 continue
             caption = _year_caption(cell, date1904)
@@ -248,7 +248,7 @@ def _year_evidence(by_row, order, header, name, unit, period, year, date1904):
     return None if needs_reporting_field else _Evidence.NEEDS_FLAGS
 
 
-def _new_heading(text, year, *, inline=False):
+def _new_heading(text, year, *, inline=False, side=False):
     text = (normalize_header(text) or "").casefold()
     marker = _LIST_MARKER.match(text)
     if marker:
@@ -267,8 +267,10 @@ def _new_heading(text, year, *, inline=False):
             for qualifier in _TIME_QUALIFIER.finditer(text)
         ):
             return False
+    # A role (e.g. "Year chosen") can qualify a neighbour to the right.
+    # A specific year or window is meaningful even outside the label field.
     timed = _CALENDAR_NUMBER.search(text) or (
-        not inline and (_YEAR_WORD.search(text) or _DATE_ROLE.search(text))
+        not (side or inline) and (_YEAR_WORD.search(text) or _DATE_ROLE.search(text))
     )
     return window or bool(timed and not _compatible_group(text, year))
 
