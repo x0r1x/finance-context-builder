@@ -2,38 +2,38 @@
   "note": "Regenerate with UPDATE_SYNTHETIC_GOLDEN=1 uv run pytest tests/synthetic/test_golden.py and commit this file.",
   "books": {
     "rel5k": {
-      "context/context.json": "79b8c12f36c0006aca9765aa6bd6b7f933cb0ddc744ac88d68c14352d2545f9d",
-      "context/context.md": "e126ac424d930c93aeb4ccf63f2182c420c1f35501c71910a7d415b9b3750e79",
+      "context/context.json": "78dd3566f5e1c47fce73e33c1ae75c5c2ee9631bd6f2de8492bf8ece466c7707",
+      "context/context.md": "661fea923ddb306a13ed6d7263b6056721e4a607bd105bd2810810f27b61d448",
       "graph/graph.json": "2a10b3f09659ea86386c30a2acc2d8bf5a2fe59fff7222b02242e36f1f4c3fa0",
       "layout/layout.json": "9327b44633ea8fc582b77550efb6633f0c2baa634bead95aa6cfc09d5eaf23c1"
     },
     "hops10k": {
-      "context/context.json": "9dbb7e433111eb540ae26942ba59ff3a0c92bd2cf9c7e28d8cbe9fb8ef41a9a4",
-      "context/context.md": "8f5d5a5b7c2e497c56d332e0293d70b3527d5a5bb14655674dd8a2dd2ec472fa",
+      "context/context.json": "da898013ef0f07e2c592ff630be25f446b01b6cd7e6f4a22b41a550e69460342",
+      "context/context.md": "82bc6fef1560eaa9a4347c745bb61c6cbdc7fd60187aaca83cdb7d254addc5df",
       "graph/graph.json": "ad078d0167e9766a9e3d86bf715b5f17aa711ec71623777f219a7301cf5b6d5c",
       "layout/layout.json": "782c3bd1137967e1079821a76e8fb92ba77159f1d8f61a6ef78cc269ef4777d1"
     },
     "sumif10k": {
-      "context/context.json": "d503720708b55dd450698db1fd8d70e21c9b37d9446fb40851e448d0757f877d",
-      "context/context.md": "0fd4f7a8df6e57a58d3437676e7310aef75f00640870302ab5161cca853680d4",
+      "context/context.json": "ec25ff552af9866a70c94124aaa5b181ed0b443b38fbda3555891efa7e4c273a",
+      "context/context.md": "9eb12c68dfb9c5f6472e48008c2a14f2fb382a1695c54777e094b7bf7d7e3bc4",
       "graph/graph.json": "0ca2c1ee824e768190e9bb2bbcaa8de7452768afc7f34e0c0b74d4263f6dff70",
       "layout/layout.json": "8d2c4bb0863deb01cea2a33e19550c433774a0e2f319fe21d38b27e7ace639e7"
     },
     "outline": {
-      "context/context.json": "2bca53ef669a6714d725f19edb1c183acfeae0fd7e6f606346277eb864578b31",
-      "context/context.md": "9b8912de807d64d40a28df26880cf3462662b0d3b5306764585c455e6c8c9f47",
+      "context/context.json": "0b3f0e0ef71ab2cdfd7a7e7af1bb5cd7ec81cd511a07a993eaefe44ca00744a3",
+      "context/context.md": "7ad01a0ea811d2a587af7bcc42bf4176689607f5972a8c20a9ee9f7d038d5d64",
       "graph/graph.json": "4713f254148052e69e390bb5b1b8785f09a58c0c9d39168f1241fe5652a16324",
       "layout/layout.json": "5181a1d607e7b747e1f0e12e78b2e9ad3f1b2deca2a0f6d5f838cff5d07b24f2"
     },
     "text100": {
-      "context/context.json": "d0eefbf0e9dd1451ecb5606ac185b6aa5e0f13591e3222bfca8cc8b2714b8bd6",
-      "context/context.md": "0f2937763f71eeba33a263f05672584f32a0e187ef1c85bdf075d4698272988c",
+      "context/context.json": "76bb5eb97c52b252e13e85444185f8d645eece7e4d5a076b88048b531c30599a",
+      "context/context.md": "64d1a1495c96a946712768e97505e5a986f288d80ce1fd4f2a0601bfa2b874d8",
       "graph/graph.json": "17f6cadad43835d4ea7aa595abb8fc204bbae16d1b3831594b0f8ea779661161",
       "layout/layout.json": "0c90c293e817db860942da299c0662937ff710e4dc939d0c2f9f0c1672aad590"
     },
     "block8": {
-      "context/context.json": "8971e1d9f53a91055031d2dcf36ef46979c6277ccd11f6f8497bdf42be7b8008",
-      "context/context.md": "35ddf9d433f6a917e50fb4a79678f2ddf096d96186097d9801682516f8fd71b9",
+      "context/context.json": "5b04ffb0d21d13a5d1acfdae3479e5ba1df994267ed251dc6bc003f5da3b8040",
+      "context/context.md": "f961eacee39f65849cca13c16da6d3081b2fc784031617f394904748332fb5af",
       "graph/graph.json": "098c9af7fe840f7213816fa341877592526549cdc08ccab18cb3f5d99e60edfd",
       "layout/layout.json": "03801e7ac6ec742499cf34cbb7f690d5aa1aabcbca79048b41894edea211b49c"
     }
