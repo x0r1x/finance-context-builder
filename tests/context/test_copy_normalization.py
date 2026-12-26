@@ -16,6 +16,7 @@ from tests.helpers.xlsx import CellSpec, SheetSpec, build_xlsx
 
 from finance_context.api.app import create_app
 from finance_context.app.pipeline import Pipeline
+from finance_context.context import observations
 from finance_context.context.build import build_context, read_streamed_context
 from finance_context.context.observations import build_observations
 from finance_context.layout.models import (
@@ -226,3 +227,81 @@ def test_multiple_views_and_repeated_periods(tmp_path: Path, other_unit: str):
     assert second.series[1].normalized_values == [None]
     assert second.series[1].value_statuses == ["not_applicable"]
     assert loaded.blocks[1].rows[0].normalized_values == expected
+
+
+@pytest.mark.parametrize("reversed_rows", [False, True])
+def test_verified_chain_keeps_format_and_currency_boundaries(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, reversed_rows: bool,
+):
+    axis = TimeAxis(
+        id="years", header_row=2, periods=[AxisPeriod(col=3, text="2029", period_key="2029")],
+    )
+    sheet = "Plan"
+    rows = [LayoutRow(row=3, label="Sales (USD thousand)")]
+    rows.extend(LayoutRow(row=n, label="Reimbursement") for n in range(4, 44))
+    rows.extend([
+        LayoutRow(row=44, label="Balance (EUR million)"),
+        LayoutRow(row=45, label="Carry forward"),
+        LayoutRow(row=46, label="Displayed"),
+        LayoutRow(row=47, label="Copied display"),
+    ])
+    cells = [
+        {
+            "sheet": sheet, "row": n, "col": 3, "cached_value": "9",
+            "number_format": "0.0," if n == 46 else "General",
+        } for n in range(3, 48)
+    ]
+    original = {f"Plan!C{n}": f"Plan!C{n - 1}" for n in range(4, 48)}
+    original["Plan!C46"] = "Plan!C43"
+    links = original.copy()
+    block = Block(
+        block_id="sales", label_col=1, axis_ids=[axis.id],
+        rows=list(reversed(rows)) if reversed_rows else rows,
+    )
+    checks = 0
+    check = observations.copy_cell_accepts
+
+    def count(*args, **kwargs):
+        nonlocal checks
+        checks += 1
+        return check(*args, **kwargs)
+
+    monkeypatch.setattr(observations, "copy_cell_accepts", count)
+    doc = build_context(
+        job_id=_JOB, workbook_meta={"sheets": [{"name": sheet}]},
+        layout=Layout(sheets=[SheetLayout(name=sheet, axes=[axis], blocks=[block])]),
+        cells=cells, copy_sources=links, context_dir=tmp_path,
+    )
+    amounts = {r.row: r.normalized_values[0] for r in read_streamed_context(doc).blocks[0].rows}
+    assert all(amounts[n] == "9000" for n in range(3, 44))
+    assert amounts[44] == "9000000"
+    assert amounts[45] == amounts[46] == amounts[47] == "9"
+    assert links == original
+    assert 0 < checks < 3 * len(links)
+
+
+@pytest.mark.parametrize("stream", [False, True])
+def test_empty_block_before_published_copies(tmp_path: Path, stream: bool):
+    first = SheetSpec("Отчёт", [
+        *_ruler(2, "A", "CDEF"), _text("B2", "Ед. изм."),
+        _text("A3", "Выручка"), _text("B3", "тыс. руб."),
+        CellSpec("C3", "11"), CellSpec("D3", "12"), CellSpec("E3", "13"), CellSpec("F3", "14"),
+        _text("A16", "Остаток на дату"),
+        CellSpec("D16", "45100", style=1),
+        CellSpec("E16", "45101", style=1),
+        CellSpec("F16", "45102", style=1),
+    ])
+    second = SheetSpec("Fees", [
+        *_ruler(5, "B", "DEF"), _text("B6", "External fee"),
+        CellSpec("D6", "11", formula="'Отчёт'!C3"), CellSpec("E6", "8"), CellSpec("F6", "9"),
+    ])
+    source = build_xlsx(
+        tmp_path / "empty-block.xlsx", sheets=[first, second],
+        cell_xfs=[0, 164], num_formats={164: "dd.mm.yyyy"},
+    )
+    _, dest = _publish_copy_chain(tmp_path, source, stream)
+    doc = ContextDocument.model_validate_json((dest / "context/context.json").read_bytes())
+    empty, following = doc.blocks[-2:]
+    assert empty.sheet == "Отчёт" and empty.axis_ids and not empty.rows
+    assert following.sheet == "Fees" and following.rows[0].normalized_values[0] == "11000"
+    assert (dest / "context/context.md").read_text() == render_markdown(doc)

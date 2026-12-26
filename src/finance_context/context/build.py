@@ -699,9 +699,11 @@ def _stream_one_block(
         on_rows(state["n"])
         body.row_count += state["n"]
         body.extend(_block_intro(skeleton, axes_by_id, state["n"]))
+        if not state["n"]:
+            return
         for writer in writers:
             writer.assemble(body)
-        if state["n"] and skeleton.relations:
+        if skeleton.relations:
             body.extend(_relations_section(skeleton.relations))
     finally:
         for writer in writers:
