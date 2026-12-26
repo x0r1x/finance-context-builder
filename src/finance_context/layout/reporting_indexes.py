@@ -111,9 +111,9 @@ def _prior_field(cell, protected):
         return True
     if cell.get("cached_value") in (None, ""):
         return False
-    left = cell["col"]
-    right = cell.get("merge_end_col") or left
-    return _is_number(str(cell["cached_value"])) or any(left <= c <= right for c in protected)
+    # A merged title occupies its anchor in the column classifier. Its
+    # horizontal span over the data fields does not populate those fields.
+    return _is_number(str(cell["cached_value"])) or cell["col"] in protected
 
 
 def parameter_regions(by_row, tables):

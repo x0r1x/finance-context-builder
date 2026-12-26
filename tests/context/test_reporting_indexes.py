@@ -377,7 +377,7 @@ def test_indexed_parameters_keep_titles_and_textual_values(tmp_path, en):
         if en else ["Выдача", "Лимит", "Проценты", "Срок", "Вид ставки", "Погашение"]
     )
     choices = ("Fixed", "Bullet") if en else ("Фикс.", "В конце срока")
-    merges = []
+    merges = ["E1:J1", "F3:H3"]
     for i, label in enumerate(labels):
         r = 6 + i * 2
         merges.append(f"A{r}:A{r + 1}")
