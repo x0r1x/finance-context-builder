@@ -47,6 +47,7 @@ def detect_params_block(
     defined_names: list | None = None,
     *,
     bounded: bool = False,
+    section: int | None = None,
 ) -> Block | None:
     if _looks_like_grid(by_row, date1904):
         return _grid_title_block(sheet, by_row, date1904)
@@ -77,11 +78,20 @@ def detect_params_block(
         ):
             header_rows = set()
     check_table = _is_check_table(by_row, header_rows, date1904)
+    body = by_row
+    minimum = 2 if bounded else _MIN_VALUE_ROWS
+    if section is not None:
+        # The whole table established the fields. Only the portion after
+        # the reporting window changed has no proven calendar of its own.
+        # Start its hierarchy anew, without the preceding annual rows.
+        header_row = section
+        body = {r: cells for r, cells in by_row.items() if r >= section}
+        minimum = 1
     data_rows = _params_data_rows(
-        by_row, date1904, label_col, roles, header_rows, check_table, switches
+        body, date1904, label_col, roles, header_rows, check_table, switches
     )
     content_rows = [row for row in data_rows if row.kind in {"fact", "helper"}]
-    if len(content_rows) < (2 if bounded else _MIN_VALUE_ROWS):
+    if len(content_rows) < minimum:
         return None
     headers = _axis_headers(roles, by_row, date1904, header_rows)
     if not headers:

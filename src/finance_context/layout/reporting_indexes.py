@@ -96,10 +96,11 @@ def indexed_tables(by_row: dict[int, list[dict]], date1904: bool) -> list[Indexe
     return [table for table in tables if table.codes]
 
 
-def parameter_regions(by_row, tables, timeline_header):
+def parameter_regions(by_row, tables):
     """A params block has one role per column. Split before inferring them."""
+    if not tables:
+        yield by_row
+        return
     boundaries = sorted({r for t in tables for r in (t.header, t.last + 1)})
     for _, rows in groupby(sorted(by_row), key=lambda row: bisect_right(boundaries, row)):
-        region = {row: by_row[row] for row in rows}
-        if timeline_header not in region:
-            yield region
+        yield {row: by_row[row] for row in rows}

@@ -277,6 +277,7 @@ def _blocks_indexed(
     found, axis_notes = _axis_candidates(sheet, by_row, date1904, hidden_cols, shared_rulers, codes)
     single_body = None
     single_ruler = None
+    new_section = None
     if not found and not (grids or snapshots):
         single_rows = by_row
         if ancestors:
@@ -288,7 +289,7 @@ def _blocks_indexed(
             {table.header: table.last for table in tables},
         )
         if single is not None:
-            single_body, single_ruler, axis = single
+            single_body, single_ruler, new_section, axis = single
             found.append(([axis.header_row], axis))
     if fallbacks:
         found = [(band, a) for band, a in found if not fallbacks.rejects(sheet, a, by_row)]
@@ -486,10 +487,15 @@ def _blocks_indexed(
         blocks = [*blocks, *year_blocks]
     if not blocks or (tables and single_body is not None):
         timeline_header = axes[0].header_row if axes and single_body is not None else None
-        regions = parameter_regions(by_row, tables, timeline_header) if tables else [by_row]
-        for region in regions:
+        for region in parameter_regions(by_row, tables):
+            section = None
+            if timeline_header in region:
+                if new_section not in region:
+                    continue
+                section = new_section
             extra = detect_params_block(
-                sheet, region, date1904, edges, defined_names, bounded=bool(tables)
+                sheet, region, date1904, edges, defined_names,
+                bounded=bool(tables), section=section,
             )
             if extra is not None:
                 blocks.append(extra)

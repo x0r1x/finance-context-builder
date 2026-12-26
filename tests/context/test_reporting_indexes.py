@@ -331,18 +331,29 @@ def test_continuing_codes_after_gap_and_noted_section(tmp_path, en, col):
     ])
 
 
-@pytest.mark.parametrize("en", [False, True])
-def test_new_quarter_under_the_code_preserves_the_previous_year(tmp_path, en):
+@pytest.mark.parametrize(
+    "en,position,title",
+    [
+        (False, "B8", "Отчёт за II квартал 2025 года"),
+        (True, "B8", "Statement for Q2 2025"),
+        (False, "C8", "Результаты за 9 мес."),
+        (True, "C8", "Results for 2026"),
+    ],
+)
+def test_new_window_ends_the_year_and_keeps_the_amount(tmp_path, en, position, title):
     book = _report(en, "B")
-    quarter = "Statement for Q2 2025" if en else "Отчёт за II квартал 2025 года"
     book.cells.extend([
         _text("F5", "Note" if en else "Примечание"),
-        _text("B8", quarter), _text("F8", "See notes" if en else "См. приложение"),
+        _text(position, title), _text("F8", "See notes" if en else "См. приложение"),
         CellSpec("B9", "2130"), _text("C9", "Rent" if en else "Аренда"),
         _text("D9", "USD" if en else "тыс. руб."), CellSpec("H9", "83"),
     ])
     rows = published_rows(tmp_path, book)
-    facts = {o["source"]["cell"]: o["period_id"] for _, obs in rows for o in obs}
-    assert facts["H6"] == facts["H7"] == "2025"
-    assert facts.get("H9") != "2025"
-    assert not {"B6", "B7", "B9"}.intersection(facts)
+    facts = [o for _, obs in rows for o in obs if o["normalized_value"] is not None]
+    assert sorted((o["source"]["cell"], o["period_id"]) for o in facts) == [
+        ("H6", "2025"), ("H7", "2025"), ("H9", "value"),
+    ]
+    [last] = [o for o in facts if o["source"]["cell"] == "H9"]
+    assert (last["label"], last["normalized_value"], last["unit"]["currency"]) == (
+        ("Rent", "83", "USD") if en else ("Аренда", "83000", "RUB")
+    )

@@ -312,6 +312,7 @@ def _body_rows(by_row, rows, header, columns, evidence, date1904, indexed_end):
     saw_value = False
     local = set()
     ruler = None
+    new_section = None
     previous = header
     for row in rows:
         cells = _content(by_row[row])
@@ -358,6 +359,10 @@ def _body_rows(by_row, rows, header, columns, evidence, date1904, indexed_end):
                 if roles.get(col) != "note" and not c.get("hidden")
                 and not (roles.get(col) == "index" and _index_value(c, date1904))
             ):
+                # A different reporting window ends the year, even when
+                # the same item, unit and amount fields continue below.
+                if indexed_end is not None:
+                    new_section = row
                 break
             if not value or text in {"-", "–", "—"}:
                 local.add(row)
@@ -391,7 +396,7 @@ def _body_rows(by_row, rows, header, columns, evidence, date1904, indexed_end):
                 return None
         saw_value = True
     if saw_value and (evidence is _Evidence.REPORTING_FIELD or len(flags) == 2):
-        return local, ruler
+        return local, ruler, new_section
     return None
 
 
@@ -441,10 +446,11 @@ def single_report_axis(sheet, by_row, date1904, hidden_cols, indexed_ends):
             continue
         if end < len(ordered):
             return None  # A proved report followed by a competing ruler is not standalone.
-        rows, ruler = body
+        rows, ruler, new_section = body
         return (
             rows,
             ruler,
+            new_section,
             TimeAxis(
                 id=f"{sheet}!r{header}",
                 grain="year",
