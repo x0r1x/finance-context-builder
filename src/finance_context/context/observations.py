@@ -7,6 +7,7 @@ from collections.abc import Callable, Collection, Sequence
 from pathlib import Path
 
 from finance_context.context.copy_units import (
+    CopyPoint,
     _proven_sources,
     apply_local_scale,
     cached_cells,
@@ -20,7 +21,13 @@ from finance_context.excel.a1 import format_addr, parse_addr, value_coord
 from finance_context.graph.models import FormulaLink
 from finance_context.graph.value_sources import populated_caches_agree
 from finance_context.labels import own_label_contains
-from finance_context.models.context import BlockRow, ContextDocument, ContextPeriod, FinancialBlock
+from finance_context.models.context import (
+    BlockRow,
+    ContextDocument,
+    ContextPeriod,
+    FinancialBlock,
+    RowSeries,
+)
 from finance_context.models.observation import (
     Observation,
     ObservationDocument,
@@ -61,7 +68,9 @@ def build_observations(
         for row in block.rows:
             if _selected(row, keys, needle):
                 found.extend(
-                    (item, row) for item in _row_observations(block, row, axes, by_cell, periods)
+                    (item, row) for item in _row_observations(
+                        block, row, axes, by_cell, periods, local=cell_cache is not None,
+                    )
                 )
     selected = found[:limit]
     if cell_cache is not None:
@@ -117,10 +126,12 @@ def _row_observations(
     axes: dict,
     by_cell: dict[str, FormulaLink],
     periods: set[str],
+    *,
+    local: bool = False,
 ) -> list[Observation]:
     if block.kind in {"params", "key_value", "matrix"}:
-        return _params_row(block, row, by_cell, periods=periods)
-    return _timeline_row(block, row, axes, by_cell, periods=periods)
+        return _params_row(block, row, by_cell, periods=periods, local=local)
+    return _timeline_row(block, row, axes, by_cell, periods=periods, local=local)
 
 
 def _cell_id(item: Observation) -> str:
@@ -163,37 +174,111 @@ def _inherit_copy_units(
         link.cell: link.value_source_cell for link in proof_links
         if link.value_source_cell is not None
         and confirmed.get(link.cell) == link.value_source_cell
-        and populated_caches_agree(
-            str(cells.get(link.cell, {}).get("cached_value") or ""),
-            str(cells.get(link.value_source_cell, {}).get("cached_value") or ""),
-        )
     }
     for cell, target in confirmed.items():
         if target == cell and cell in needed:
             proven[cell] = cell
     if not proven:
         return
-    chains = {
-        target: chain for target in targets if (chain := _proven_sources(target, proven))
-    }
-    if not chains:
-        return
-    origins = {cell for chain in chains.values() for cell in chain}
-    source_views = _copy_source_views(context, axes, origins)
+    resolver = CopyResolver(proven, cells)
+    for block in context.blocks:
+        for row in block.rows:
+            resolver.record(block, row, axes)
     for item, row in selected:
-        target_id = _cell_id(item)
-        chain = chains.get(target_id)
-        if chain is None:
-            continue
-        origin = _money_context_origin(chain, source_views, cells)
-        if origin is not None and origin in cells and target_id in cells:
-            inherit_copy_unit(
-                item, row, cells[target_id], source_views.get(origin, ()), cells[origin]
+        resolver.apply(_cell_id(item), item, row)
+
+
+class CopyResolver:
+    """Resolve a physical copy using only the original, local measurements.
+
+    Both the publisher and the slice use this index. Source views are
+    independent of row order and never contain a previously inherited result.
+    """
+
+    def __init__(self, sources: dict[str, str], cells: dict):
+        self.cells = cells
+        self.proven = {
+            cell: source for cell, source in sources.items()
+            if cell == source or populated_caches_agree(
+                str(cells.get(cell, {}).get("cached_value") or ""),
+                str(cells.get(source, {}).get("cached_value") or ""),
             )
+        }
+        self.origins = set(self.proven.values())
+        self.rows = set()
+        self.cols = set()
+        for ref in self.origins:
+            sheet, addr = ref.rsplit("!", 1)
+            col, line = parse_addr(addr)
+            self.rows.add((sheet, line))
+            self.cols.add((sheet, col))
+        self.views: dict[str, list[tuple[CopyPoint, BlockRow]]] = {}
+
+    def record(self, block: FinancialBlock, row: BlockRow, axes: dict) -> None:
+        if row.value_col:
+            if (row.sheet, row.value_col) not in self.cols:
+                return
+        elif (row.sheet, row.row) not in self.rows:
+            return
+        # Retain the row label and its unit cells, never its arrays of
+        # values, formulas, neighbors, other role cells or timeline objects.
+        view = BlockRow(
+            row_key=row.row_key, sheet=row.sheet, row=row.row, label=row.label, kind=row.kind,
+            cells=[c for c in row.cells if c.role == "unit"], hints=row.hints,
+            scale_factor=row.scale_factor,
+        )
+        unit = _unit(row)
+        for item in _row_observations(block, row, axes, {}, set(), local=True):
+            ref = _cell_id(item)
+            if ref in self.origins:
+                point = CopyPoint(
+                    row.label, item.value, item.normalized_value, unit, row.scale_factor,
+                )
+                self.views.setdefault(ref, []).append((point, view))
+
+    def apply(self, cell: str, item: Observation | CopyPoint, row: BlockRow) -> None:
+        if not (
+            item.value is not None and item.unit.kind in (None, "money", "price")
+            and (item.scale_factor is None or item.unit.currency is None)
+        ):
+            return
+        chain = _proven_sources(cell, self.proven)
+        if not chain:
+            return
+        origin = _money_context_origin(chain, self.views, self.cells)
+        if origin is not None and origin in self.cells and cell in self.cells:
+            inherit_copy_unit(
+                item, row, self.cells[cell], self.views.get(origin, ()), self.cells[origin],
+            )
+
+    def publish(self, block: FinancialBlock, row: BlockRow, axes: dict) -> None:
+        """Publish checked numbers in-place, without spreading a unit to other periods."""
+        if row.scale_factor is not None and row.hints.currency is not None:
+            return
+        for series in row.series:
+            for i, raw in enumerate(series.values):
+                if raw is None:
+                    continue
+                if block.kind in {"params", "key_value", "matrix"}:
+                    col, line = block.periods[i]["col"], row.row
+                else:
+                    period = axes[series.axis_id].periods[i]
+                    col, line = value_coord(row.value_col, period.row, period.col, row.row)
+                cell = f"{row.sheet}!{format_addr(col, line)}"
+                if cell not in self.proven:
+                    continue
+                before = series.normalized_values[i]
+                point = CopyPoint(row.label, raw, before, _unit(row), row.scale_factor)
+                self.apply(cell, point, row)
+                if point.normalized_value != before:
+                    series.local_normalized_values[i] = before
+                    series.normalized_values[i] = point.normalized_value
+        if row.series:
+            row.normalized_values = list(row.series[0].normalized_values)
 
 
 def _published_unit(
-    views: dict[str, list[tuple[Observation, BlockRow]]], cell: str,
+    views: dict[str, list[tuple[CopyPoint, BlockRow]]], cell: str,
 ) -> tuple | None:
     """One published measurement, or an empty tuple when the row has none.
 
@@ -213,7 +298,7 @@ def _published_unit(
 
 def _money_context_origin(
     chain: Sequence[str],
-    views: dict[str, list[tuple[Observation, BlockRow]]],
+    views: dict[str, list[tuple[CopyPoint, BlockRow]]],
     cells: dict,
 ) -> str | None:
     """Context cell whose money unit a copy may use.
@@ -281,30 +366,6 @@ def _money_context_origin(
         if not copy_cell_accepts(rows, cache, currency, scale, factor):
             return None
     return candidate
-
-
-def _copy_source_views(
-    context: ContextDocument, axes: dict, origins: set[str],
-) -> dict[str, list[tuple[Observation, BlockRow]]]:
-    # Build physical views only for row/column coordinates implicated by the
-    # selected copies, not every observation in the workbook.
-    coordinates: dict[str, list[tuple[int, int]]] = {}
-    for ref in origins:
-        sheet, addr = ref.rsplit("!", 1)
-        coordinates.setdefault(sheet, []).append(parse_addr(addr))
-    found: dict[str, list[tuple[Observation, BlockRow]]] = {}
-    for block in context.blocks:
-        for row in block.rows:
-            if not any(
-                row.value_col == col if row.value_col else row.row == line
-                for col, line in coordinates.get(row.sheet, ())
-            ):
-                continue
-            for item in _row_observations(block, row, axes, {}, set()):
-                ref = _cell_id(item)
-                if ref in origins:
-                    found.setdefault(ref, []).append((item, row))
-    return found
 
 
 def _row_labels(context: ContextDocument) -> dict[str, str]:
@@ -389,6 +450,12 @@ def _at[T](items: Sequence[T], index: int) -> T | None:
     return items[index]
 
 
+def _normalized(series: RowSeries, index: int, *, local: bool) -> str | None:
+    if local and index in series.local_normalized_values:
+        return series.local_normalized_values[index]
+    return _at(series.normalized_values, index)
+
+
 def _timeline_row(
     block: FinancialBlock,
     row: BlockRow,
@@ -396,6 +463,7 @@ def _timeline_row(
     by_cell: dict[str, FormulaLink],
     *,
     periods: set[str],
+    local: bool = False,
 ) -> list[Observation]:
     series_for = {item.axis_id: item for item in row.series}
     axis_ids = list(block.axis_ids) or list(series_for)
@@ -412,11 +480,9 @@ def _timeline_row(
             used_fallback = True
             values: Sequence[str | None] = row.values
             statuses: Sequence[str] = row.value_statuses
-            normalized: Sequence[str | None] = row.normalized_values
         else:
             values = series.values
             statuses = series.value_statuses
-            normalized = series.normalized_values
         for index, period in enumerate(axis.periods):
             if periods and period.period_key not in periods:
                 continue
@@ -428,7 +494,10 @@ def _timeline_row(
                     by_cell,
                     text=_at(values, index),
                     status=_at(statuses, index),
-                    normalized=_at(normalized, index),
+                    normalized=(
+                        _normalized(series, index, local=local) if series is not None
+                        else _at(row.normalized_values, index)
+                    ),
                 )
             )
     return out
@@ -474,6 +543,7 @@ def _params_row(
     by_cell: dict[str, FormulaLink],
     *,
     periods: set[str],
+    local: bool = False,
 ) -> list[Observation]:
     cells = sorted(
         (cell for cell in row.cells if cell.role in _VALUE_ROLES),
@@ -499,7 +569,7 @@ def _params_row(
         if series is not None and index is not None:
             text = _at(series.values, index)
             status = _at(series.value_statuses, index)
-            normalized = _at(series.normalized_values, index)
+            normalized = _normalized(series, index, local=local)
         else:
             text = cell.cached_value
             status = None

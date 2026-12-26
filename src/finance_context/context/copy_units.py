@@ -2,6 +2,7 @@
 
 import logging
 from collections.abc import Sequence
+from dataclasses import dataclass
 from pathlib import Path
 
 from finance_context.context.assemble import (
@@ -30,6 +31,17 @@ from finance_context.models.observation import Observation, ObservationUnit
 from finance_context.store.fs import cache_columns, read_parquet_dicts
 
 _LOGGER = logging.getLogger("finance_context.pipeline")
+
+
+@dataclass(slots=True)
+class CopyPoint:
+    """Measurement fields needed while checking a physical copy."""
+
+    label: str
+    value: str | None
+    normalized_value: str | None
+    unit: ObservationUnit
+    scale_factor: int | None
 
 
 def _proven_sources(start: str, proven: dict[str, str]) -> list[str] | None:
@@ -191,10 +203,10 @@ def apply_local_scale(item: Observation, row: BlockRow, cache: dict) -> None:
 
 
 def inherit_copy_unit(
-    target: Observation,
+    target: Observation | CopyPoint,
     target_row: BlockRow,
     target_cache: dict,
-    sources: Sequence[tuple[Observation, BlockRow]],
+    sources: Sequence[tuple[CopyPoint, BlockRow]],
     source_cache: dict,
 ) -> None:
     """Apply one checked source measurement, leaving the raw observation intact."""

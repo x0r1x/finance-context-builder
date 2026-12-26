@@ -7,7 +7,7 @@ from pydantic.dataclasses import dataclass
 
 from finance_context.vocab import ValueStatus
 
-SCHEMA_VERSION = "1.15.0"
+SCHEMA_VERSION = "1.16.0"
 
 JobStatus = Literal["queued", "running", "succeeded", "degraded", "needs_input", "failed"]
 
@@ -71,6 +71,16 @@ class RowSeries:
     values: list[str | None] = Field(default_factory=list)
     value_statuses: list[ValueStatus] = Field(default_factory=list)
     normalized_values: list[str | None] = Field(default_factory=list)
+    # Before inheritance, only where a confirmed copy changed the result.
+    # The slice can revoke a proof if the IR backing this context changes.
+    local_normalized_values: dict[int, str | None] = Field(default_factory=dict)
+
+    @model_serializer(mode="wrap")
+    def _slim(self, handler):
+        data = handler(self)
+        if not self.local_normalized_values:
+            data.pop("local_normalized_values", None)
+        return data
 
 
 # `kind` follows defaulted fields, which a dataclass allows only as keyword-only.

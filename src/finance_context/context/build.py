@@ -6,6 +6,7 @@ import os
 from collections import Counter
 from collections.abc import Callable, Iterator
 from pathlib import Path
+from tempfile import TemporaryFile
 
 from finance_context.context.assemble import (
     _SERIES_KINDS,
@@ -24,6 +25,7 @@ from finance_context.context.measure import (
     has_currency_pair,
     parse_measure,
 )
+from finance_context.context.observations import CopyResolver
 from finance_context.context.series import (
     excludes_measure,
     format_number,
@@ -65,6 +67,7 @@ from finance_context.models.context import (
     BLOCK_ROW_ADAPTER,
     SCHEMA_VERSION,
     ArtifactMeta,
+    BlockRow,
     ContextAxis,
     ContextDocument,
     ContextRange,
@@ -209,11 +212,11 @@ def build_context(
         if sheet.get("outline_hidden_rows")
     }
 
-    def _stream_blocks():
+    def _local_blocks():
         for sheet in layout.sheets:
             hidden_by_outline = outline_hidden_rows.get(sheet.name, set())
             for block in sheet.blocks:
-                yield from _stream_one_block(
+                yield _block_rows(
                     sheet,
                     block,
                     axes_by_id=axes_by_id,
@@ -228,11 +231,19 @@ def build_context(
                     hidden_by_outline=hidden_by_outline,
                     date1904=date_flag,
                     not_applicable=not_applicable,
-                    published=published,
-                    body=body,
-                    context_dir=context_dir,
-                    on_rows=lambda count: _add_streamed(count),
                 )
+
+    def _stream_blocks():
+        blocks = _local_blocks()
+        if copy_sources:
+            cells_for_copy = _copy_cells(source, copy_sources)
+            resolver = CopyResolver(copy_sources, cells_for_copy)
+            blocks = _normalized_blocks(blocks, axes_by_id, resolver, context_dir)
+        for block, lines in blocks:
+            published.append(block)
+            yield from _stream_one_block(
+                block, lines, axes_by_id, body, context_dir, on_rows=_add_streamed,
+            )
 
     def _add_streamed(count: int) -> None:
         nonlocal streamed_rows
@@ -373,7 +384,7 @@ def _write_streamed_context(
     src.unlink(missing_ok=True)
 
 
-def _stream_one_block(
+def _block_rows(
     sheet,
     block,
     *,
@@ -389,12 +400,8 @@ def _stream_one_block(
     hidden_by_outline: set[int],
     date1904: bool,
     not_applicable: set[str],
-    published: list[FinancialBlock],
-    body: MarkdownBody,
-    context_dir: Path,
-    on_rows: Callable[[int], None],
-) -> Iterator[dict]:
-    """One block: header keys, then each row, then the markdown for that block."""
+):
+    """Build one block of local measurements before copy inheritance."""
     kind = getattr(block, "kind", "timeline")
     views = _block_views(sheet, block)
     hint_headers = [header for _axis_id, headers in views for header in headers]
@@ -419,11 +426,8 @@ def _stream_one_block(
         rows=[],
         relations=_relations_for_block(relations, block.block_id),
     )
-    published.append(skeleton)
     if not block.rows:
-        body.extend(_block_intro(skeleton, axes_by_id, 0))
-        yield skeleton.model_dump(mode="json")
-        return
+        return skeleton, iter(())
     parent_by_row = {row.row: row.label for row in block.rows}
     report_units = block.report_units
     block_unit = None if report_units else _header_unit(sheet, block, header_by_addr, date1904)
@@ -437,15 +441,9 @@ def _stream_one_block(
             if period.row:
                 block_rows.add(int(period.row))
     block_cells = source.load(sheet.name, block_rows)
-    tables = _markdown_tables(skeleton, axes_by_id)
-    writers = [
-        AxisRows(context_dir, heading, headers, axis_id)
-        for heading, headers, axis_id in tables
-    ]
-    state = {"n": 0}
     shared_rows = shared_horizontal_rows(sheet.blocks)
 
-    def _rows() -> Iterator[dict]:
+    def _rows() -> Iterator[BlockRow]:
         running_unit = block_unit
         body_unit = False
         try:
@@ -614,12 +612,85 @@ def _stream_one_block(
                             not_applicable.add(
                                 f"{sheet.name}!{_value_addr(layout_row, header)}"
                             )
-                for writer in writers:
-                    writer.add(line)
-                state["n"] += 1
-                yield BLOCK_ROW_ADAPTER.dump_python(line, mode="json")
+                yield line
         finally:
             block_cells.clear()
+
+    return skeleton, _rows()
+
+
+def _copy_cells(source: _CellSource, sources: dict[str, str]) -> dict:
+    """Cache only endpoints of selected graph edges, including non-layout hops."""
+    wanted = set(sources).union(sources.values())
+    if source.path is None:
+        assert source.memory is not None
+        return {
+            ref: cell for (sheet, row, col), cell in source.memory.items()
+            if (ref := f"{sheet}!{format_addr(col, row)}") in wanted
+        }
+    fields = cache_columns(source.path, ["sheet", "addr", "cached_value", "number_format"])
+    found = {}
+    for batch in _iter_cell_columns(source.path, fields):
+        for sheet, addr, *values in zip(*batch, strict=True):
+            ref = f"{sheet}!{addr}"
+            if ref in wanted:
+                found[ref] = dict(zip(fields[2:], values, strict=True))
+    return found
+
+
+def _normalized_blocks(
+    blocks: Iterator[tuple[FinancialBlock, Iterator[BlockRow]]],
+    axes: dict[str, ContextAxis],
+    resolver: CopyResolver,
+    context_dir: Path,
+) -> Iterator[tuple[FinancialBlock, Iterator[BlockRow]]]:
+    """A forward reference can reach the last sheet.
+
+    Spool local rows once, retaining only the source evidence and empty
+    block headers. Resolve each row just before JSON and Markdown use it.
+    """
+    headers = []
+    with TemporaryFile(dir=context_dir) as pending:
+        for block, lines in blocks:
+            headers.append(block)
+            for line in lines:
+                resolver.record(block, line, axes)
+                pending.write(BLOCK_ROW_ADAPTER.dump_json(line))
+                pending.write(b"\n")
+            pending.write(b"\n")
+        pending.seek(0)
+
+        def _rows(block: FinancialBlock) -> Iterator[BlockRow]:
+            for encoded in iter(pending.readline, b"\n"):
+                row = BLOCK_ROW_ADAPTER.validate_json(encoded)
+                resolver.publish(block, row, axes)
+                yield row
+
+        for block in headers:
+            yield block, _rows(block)
+
+
+def _stream_one_block(
+    skeleton: FinancialBlock,
+    lines: Iterator[BlockRow],
+    axes_by_id: dict[str, ContextAxis],
+    body: MarkdownBody,
+    context_dir: Path,
+    on_rows: Callable[[int], None],
+) -> Iterator[dict]:
+    tables = _markdown_tables(skeleton, axes_by_id)
+    writers = [
+        AxisRows(context_dir, heading, headers, axis_id)
+        for heading, headers, axis_id in tables
+    ]
+    state = {"n": 0}
+
+    def _rows() -> Iterator[dict]:
+        for line in lines:
+            for writer in writers:
+                writer.add(line)
+            state["n"] += 1
+            yield BLOCK_ROW_ADAPTER.dump_python(line, mode="json")
 
     dumped = skeleton.model_dump(mode="json", exclude={"rows"})
     dumped["rows"] = JsonItems(_rows)

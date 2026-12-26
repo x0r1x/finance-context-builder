@@ -85,4 +85,4 @@ def test_published_block_kinds_keep_their_column_maps(tmp_path: Path) -> None:
         assert row["normalized_values"] == series["normalized_values"]
         assert len(series["normalized_values"]) == len(periods)
 
-    assert document["schema_version"] == document["meta"]["schema_version"] == "1.15.0"
+    assert document["schema_version"] == document["meta"]["schema_version"] == "1.16.0"
