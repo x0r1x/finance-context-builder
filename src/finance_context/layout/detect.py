@@ -1,10 +1,11 @@
 from __future__ import annotations
 
 from bisect import bisect_left
-from collections import defaultdict
+from collections import Counter, defaultdict
 from dataclasses import replace
 from pathlib import Path
 
+from finance_context.excel.a1 import format_addr
 from finance_context.formulas.models import as_edge
 from finance_context.layout.axes import (
     _axis_candidates,
@@ -39,6 +40,7 @@ from finance_context.layout.models import (
     SheetLayout,
     TimeAxis,
 )
+from finance_context.layout.one_time import declared_field, split_one_time_rows
 from finance_context.layout.params import (
     _header_slug,
     attach_orphan_switches,
@@ -46,8 +48,9 @@ from finance_context.layout.params import (
     detect_params_block,
 )
 from finance_context.layout.periods import classify_header
+from finance_context.layout.regions import report_regions
 from finance_context.layout.report_units import report_units
-from finance_context.layout.resolve import project_axis
+from finance_context.layout.resolve import period_headers, project_axis
 from finance_context.layout.rows import (
     _NAME_COLUMN_SKIP,
     _SERVICE_MARK,
@@ -177,22 +180,71 @@ def _blocks_for_sheet(
     by_row: dict[int, list[dict]] = defaultdict(list)
     for cell in cells:
         by_row[int(cell["row"])].append(cell)
-    bind_row_index(by_row)
+    check_ownership: set[tuple[int, int]] = set()
+    regions = report_regions(by_row, date1904, name_headers, check_ownership=check_ownership)
+    publications = []
     try:
-        return _blocks_indexed(
-            sheet,
-            by_row,
-            date1904,
-            edges,
-            hidden_cols,
-            hidden_row_ids,
-            summary_below,
-            defined_names,
-            name_headers,
-            fallbacks,
-        )
+        for region, inherited, shared_rulers in regions:
+            bind_row_index(region)
+            publications.append(_blocks_indexed(
+                sheet, region, date1904, edges, hidden_cols, hidden_row_ids, summary_below,
+                defined_names, name_headers, fallbacks, inherited, shared_rulers, check_ownership,
+            ))
     finally:
         clear_row_index()
+    if len(publications) == 1:
+        return publications[0]
+    # Independent regions may start on one physical row. Use the same column
+    # suffix as two horizontal axes detected in a single ordinary report.
+    ids = Counter(axis.id for _, axes, _ in publications for axis in axes)
+    all_blocks, all_axes, all_notes = [], [], []
+    for blocks, axes, notes in publications:
+        renamed = {
+            axis.id: f"{axis.id}c{axis.periods[0].col}"
+            for axis in axes if ids[axis.id] > 1
+        }
+        for axis in axes:
+            axis.id = renamed.get(axis.id, axis.id)
+        for block in blocks:
+            if block.axis_ids:
+                block.axis_ids = [renamed.get(key, key) for key in block.axis_ids]
+                block.block_id = renamed.get(block.block_id, block.block_id)
+                if block.axis is not None:
+                    block.axis.id = renamed.get(block.axis.id, block.axis.id)
+        all_blocks.extend(blocks)
+        all_axes.extend(axes)
+        all_notes.extend(notes)
+    _disambiguate_ids(all_blocks)
+    if check_ownership:
+        layout = SheetLayout(name=sheet, blocks=all_blocks, axes=all_axes)
+        if warning := _unowned_amount_warning(layout, check_ownership):
+            all_notes.append(warning)
+    return all_blocks, all_axes, list(dict.fromkeys(all_notes))
+
+
+def _unowned_amount_warning(sheet: SheetLayout, candidates: set[tuple[int, int]]) -> str | None:
+    """Check the actual rows, including later scalar and transposed owners."""
+    pending = defaultdict(set)
+    for r, c in candidates:
+        pending[r].add(c)
+    for block in sheet.blocks:
+        headers = period_headers(sheet, block)
+        cols = {h.col for h in headers if not h.row}
+        for row in block.rows:
+            if row.value_col:
+                for h in headers:
+                    if h.row in pending:
+                        pending[h.row].discard(row.value_col)
+            elif row.row in pending:
+                pending[row.row].difference_update(cols.difference(row.excluded_cols))
+    count = sum(map(len, pending.values()))
+    if not count:
+        return None
+    r, c = min((r, min(cols)) for r, cols in pending.items() if cols)
+    return (
+        f"{count} value cell(s) without a row owner under a separate calendar "
+        f"(e.g. {sheet.name}!{format_addr(c, r)})"
+    )
 
 
 def _blocks_indexed(
@@ -206,6 +258,9 @@ def _blocks_indexed(
     defined_names: list | None,
     name_headers: tuple[str, ...] | None = None,
     fallbacks: DateFallbacks | None = None,
+    ancestors: dict[int, list[dict]] | None = None,
+    shared_rulers: dict[tuple[int, int], tuple[int, int]] | None = None,
+    calendar_cells: set[tuple[int, int]] | None = None,
 ) -> tuple[list[Block], list[TimeAxis], list[str]]:
     grids, grid_cells = sensitivity_blocks(sheet, by_row, date1904)
     if grid_cells:
@@ -216,11 +271,16 @@ def _blocks_indexed(
     if reserved:
         by_row = _without_taken(by_row, reserved)
         bind_row_index(by_row)
-    found, axis_notes = _axis_candidates(sheet, by_row, date1904, hidden_cols)
+    found, axis_notes = _axis_candidates(sheet, by_row, date1904, hidden_cols, shared_rulers)
     single_body = None
     single_ruler = None
     if not found and not (grids or snapshots):
-        single = single_report_axis(sheet, by_row, date1904, set(hidden_cols or ()))
+        single_rows = by_row
+        if ancestors:
+            single_rows = dict(by_row)
+            for row, ancestors_here in ancestors.items():
+                single_rows[row] = [*by_row.get(row, ()), *ancestors_here]
+        single = single_report_axis(sheet, single_rows, date1904, set(hidden_cols or ()))
         if single is not None:
             single_body, single_ruler, axis = single
             found.append(([axis.header_row], axis))
@@ -243,14 +303,18 @@ def _blocks_indexed(
         and not any((period.row, period.col) in panel_cells for period in item[1].periods)
     ]
     candidates = [item for item in found if not item[1].transposed]
-    groups = _split_side_tables(_table_groups(candidates), by_row, row_ids, date1904)
+    groups = _table_groups(candidates, shared_rulers)
+    groups = _split_side_tables(groups, by_row, row_ids, date1904, shared_rulers)
     blocks: list[Block] = []
     params_blocks: list[Block] = []
+    scalar_blocks: list[Block] = []
     axes: list[TimeAxis] = []
     header_rows: set[int] = set()
     group_cols = [_group_columns(group) for group in groups]
     starts, ends = _group_bounds(groups, group_cols, row_ids)
-    limits = _side_limits(groups, group_cols, starts, ends, by_row, row_ids, date1904)
+    limits = _side_limits(
+        groups, group_cols, starts, ends, by_row, row_ids, date1904, shared_rulers
+    )
     local_rows = [_table_cells(by_row, low, high) for low, high in limits]
     title_owners = _section_title_owners(groups, group_cols, local_rows, starts, date1904)
     group_headers = [{axis.header_row for _band, axis in group} for group in groups]
@@ -270,8 +334,15 @@ def _blocks_indexed(
             local_rows, groups, reveal_rows, group_cols, strict=True
         )
     ]
+    fields = [
+        declared_field(group, cols, local)
+        for group, cols, local in zip(groups, group_cols, local_rows, strict=True)
+    ]
+    scalar_rows = _group_scalar_rows(
+        fields, raw_bodies, groups, local_rows, group_cols, limits, captions, date1904
+    )
     bodies = _assign_overlapping_rows(
-        raw_bodies, groups, group_cols, by_row, local_rows, limits, captions, date1904
+        raw_bodies, groups, group_cols, by_row, local_rows, limits, captions, date1904, scalar_rows
     )
     side_taken: set[tuple[int, int]] = set()
     if single_ruler is not None:
@@ -285,6 +356,21 @@ def _blocks_indexed(
         period_cols = group_cols[index]
         local = local_rows[index]
         table_headers, column_roles = captions[index]
+        if ancestors and "label" in column_roles.values():
+            # A separate panel may have an empty name column and a
+            # local unit. Only body cells determine the field contents.
+            units = set()
+            other = set()
+            for r in body_rows:
+                if r in table_headers:
+                    continue
+                for cell in local.get(r, ()):
+                    col = int(cell["col"])
+                    if col in column_roles or col >= min(period_cols) or cell.get("hidden"):
+                        continue
+                    if text := _label_piece(cell, date1904):
+                        (units if is_unit_text(text) else other).add(col)
+            column_roles.update(dict.fromkeys(units - other, "unit"))
         header_rows.update(table_headers)
         if limits[index][0]:
             body_rows, dropped = _keep_side_series(
@@ -331,6 +417,10 @@ def _blocks_indexed(
                 for header in group_headers[other]
             }),
         )
+        data_rows, one_time = split_one_time_rows(
+            sheet, fields[index], data_rows, local, label_col, date1904, scalar_rows[index]
+        )
+        scalar_blocks.extend(one_time)
         data_rows, carved = carve_params_regions(
             sheet, data_rows, local, date1904, period_cols, label_col
         )
@@ -403,14 +493,19 @@ def _blocks_indexed(
         axis = block.axis
         if axis is not None and axis.row:
             header_rows.add(int(axis.row))
+    # The coverage pass sees all occupied sources, including typed scalars.
+    # Publish the supplemental blocks after the original timeline/catalog
+    # to keep existing block ordering stable.
     covered, notes = coverage_blocks(
         sheet,
         by_row,
         date1904,
-        blocks,
+        [*blocks, *scalar_blocks] if scalar_blocks else blocks,
         header_rows,
         hidden_cols,
-        taken=_vertical_period_cells(axes) | side_taken,
+        # Even without a row name these amounts have a calendar. Do not
+        # let fallback coverage invent a generic matrix named e.g. "USD".
+        taken=_vertical_period_cells(axes) | side_taken | (calendar_cells or set()),
         axes=axes,
     )
     if covered or grids or panels or sparse_params or snapshots:
@@ -421,6 +516,7 @@ def _blocks_indexed(
             [*blocks, *local, *sparse_params],
             key=lambda block: min((row.row for row in block.rows), default=0),
         )
+    blocks.extend(scalar_blocks)
     report_units(blocks, original_block_axes, by_row, date1904)
     snapshot_units(sheet, snapshot_rows, groups_for_units, blocks, original_block_axes, date1904)
     return blocks, axes, [*axis_notes, *notes]
@@ -768,7 +864,7 @@ def _group_bounds(
     return starts, ends
 
 
-def _split_side_tables(groups, by_row, row_ids, date1904):
+def _split_side_tables(groups, by_row, row_ids, date1904, shared_rulers=None):
     """Keep common-name series together and split runs with their own row names."""
     if all(len(group) == 1 for group in groups):
         return groups
@@ -782,7 +878,9 @@ def _split_side_tables(groups, by_row, row_ids, date1904):
             floor = max(_group_columns([left]))
             cols = _group_columns([right])
             slot += 1
-            if _side_label_col(by_row, row_ids, right[0], ends[slot], cols, floor, date1904):
+            if _side_label_col(
+                by_row, row_ids, right[0], ends[slot], cols, floor, date1904, shared_rulers
+            ):
                 result.append(part)
                 part = []
             part.append(right)
@@ -791,22 +889,45 @@ def _split_side_tables(groups, by_row, row_ids, date1904):
     return result
 
 
-def _side_label_col(by_row, row_ids, band, end, cols, floor, date1904):
+def _side_label_col(by_row, row_ids, band, end, cols, floor, date1904, shared_rulers=None):
+    # Respect positively established row continuity, also in the later
+    # ordinary axis grouping step. Metadata cannot acquire a new owner.
+    if shared_rulers and any((r, min(cols)) in shared_rulers for r in band):
+        return None
     if floor >= min(cols) - 1:
         return None
     _, roles = _column_headers(by_row, band, set(), cols, date1904)
+    # An arbitrary field caption between rulers might describe a source or
+    # code. With a common declared row name its text is not enough to create
+    # another table. Conversely, local amounts *and* a local name on a row
+    # where the common table has neither are independent ownership evidence.
+    common = {col for col, role in roles.items() if col <= floor and role == "label"}
+    ambiguous = {
+        int(c["col"])
+        for r in band for c in by_row.get(r, ())
+        if common and floor < int(c["col"]) < min(cols)
+        and int(c["col"]) not in roles and _text(c, date1904)
+    }
     found = []
     for row in row_ids[bisect_left(row_ids, max(band) + 1):bisect_left(row_ids, end)]:
         cells = by_row[row]
         names = _local_names(cells, cols, floor, roles, date1904)
-        if names and any(
+        if not names or not any(
             int(cell["col"]) in cols and _value_cell(cell, date1904) for cell in cells
         ):
-            found.append(min(int(cell["col"]) for cell in names))
+            continue
+        shared_row = ambiguous and any(
+            (int(c["col"]) in common and _name_cell(c, date1904))
+            or (min(common) < int(c["col"]) <= floor and _value_cell(c, date1904))
+            for c in cells
+        )
+        found.extend(
+            int(c["col"]) for c in names if not shared_row or int(c["col"]) not in ambiguous
+        )
     return min(found, default=None)
 
 
-def _side_limits(groups, group_cols, starts, ends, by_row, row_ids, date1904):
+def _side_limits(groups, group_cols, starts, ends, by_row, row_ids, date1904, shared_rulers=None):
     """Bound an independent table by the preceding ruler and its neighbour's name."""
     limits = [(0, None) for _ in groups]
     for i, cols in enumerate(group_cols):
@@ -817,7 +938,9 @@ def _side_limits(groups, group_cols, starts, ends, by_row, row_ids, date1904):
         if not left:
             continue
         floor = max(max(group_cols[j]) for j in left)
-        name = _side_label_col(by_row, row_ids, groups[i][0][0], ends[i], cols, floor, date1904)
+        name = _side_label_col(
+            by_row, row_ids, groups[i][0][0], ends[i], cols, floor, date1904, shared_rulers
+        )
         if name is None:
             continue
         limits[i] = (floor, limits[i][1])
@@ -859,6 +982,47 @@ def _axis_replaces(current: set[int], later: set[int]) -> bool:
     return overlap >= 0.6 * len(current) and len(later) >= len(current)
 
 
+def _group_scalar_rows(fields, bodies, groups, locals_, columns, limits, captions, date1904):
+    """Bind each numeric input to an active, local header field.
+
+    A newer calendar claiming the same stub supersedes the old declaration,
+    including when its dates are in entirely different columns. Independent
+    horizontal lanes do not supersede one another. A scalar never competes
+    for another group's populated calendar series.
+    """
+    allowed = [{} for _ in groups]
+    if not any(fields):
+        return allowed
+    headers = [max(a.header_row for _, a in group) for group in groups]
+    for i, field in enumerate(fields):
+        if field is None:
+            continue
+        # Simultaneous side-by-side groups have separately bounded stubs.
+        # A later ruler that encompasses this stub and redefines its label
+        # or the field itself starts a new schema, independent of date overlap.
+        stops = []
+        for j, h in enumerate(headers):
+            if h <= field.header:
+                continue
+            same_stub = limits[j][0] < field.column < min(columns[j]) and any(
+                limits[i][0] < int(c["col"]) <= field.column
+                and isinstance(c.get("cached_value"), str)
+                and c["cached_value"].strip()
+                for c in locals_[j].get(h, ()) if not c.get("hidden")
+            )
+            if field.column in columns[j] or same_stub:
+                stops.append(h)
+        end = min(stops, default=float("inf"))
+        for n in bodies[i]:
+            if not field.header < n < end or n in captions[i][0]:
+                continue
+            cells = locals_[i].get(n, ())
+            names = _local_names(cells, columns[i], limits[i][0], captions[i][1], date1904)
+            if names and field.single_value(cells, min(int(c["col"]) for c in names), date1904):
+                allowed[i][n] = field.column
+    return allowed
+
+
 def _assign_overlapping_rows(
     bodies: list[list[int]],
     groups: list[list[tuple[list[int], TimeAxis]]],
@@ -868,6 +1032,7 @@ def _assign_overlapping_rows(
     limits: list[tuple[int, int | None]],
     captions: list[tuple[set[int], dict[int, str]]],
     date1904: bool,
+    scalar_rows=None,
 ) -> list[list[int]]:
     """Resolve competing rulers by coverage and allow independent named rows."""
     owners: dict[int, list[int]] = defaultdict(list)
@@ -885,6 +1050,21 @@ def _assign_overlapping_rows(
             limits[right][0] and max(group_cols[left]) <= limits[right][0]
             for right in indexes for left in indexes
         ):
+            typed = [i for i in indexes if scalar_rows and row_n in scalar_rows[i]]
+            # Only override an older ruler for the same physical input.
+            # Explicit period values of a competing table take precedence.
+            if len(typed) == 1:
+                i = typed[0]
+                header = max(a.header_row for _, a in groups[i])
+                scalar_col = scalar_rows[i][row_n]
+                if all(
+                    not (occupied & group_cols[j])
+                    or (max(a.header_row for _, a in groups[j]) <= header
+                        and occupied & group_cols[j] == {scalar_col})
+                    for j in indexes
+                ):
+                    chosen[i].add(row_n)
+                    continue
             chosen[_prefer_axis(row_n, indexes, groups, group_cols, occupied)].add(row_n)
             continue
         eligible = [i for i in indexes if row_n not in captions[i][0]]
@@ -950,11 +1130,19 @@ def _prefer_axis(
 
 
 def _occupied_cols(cells: list[dict], label_edge: int, date1904: bool) -> set[int]:
-    return {
-        int(cell["col"]) for cell in cells
+    occupied = {
+        int(cell["col"])
+        for cell in cells
         if _value_cell(cell, date1904)
         and (int(cell["col"]) >= label_edge or not _name_cell(cell, date1904))
     }
+    if occupied and max(occupied) < label_edge:
+        # A row containing *only* the new table's unit metadata carries no
+        # old-period amount. Do not override the ordinary coverage test for
+        # actual numeric rows, even when they also contain a currency code.
+        if all(is_unit_text(_text(c, date1904)) for c in cells if int(c["col"]) in occupied):
+            return set()
+    return occupied
 
 
 def _value_cell(cell, date1904):
