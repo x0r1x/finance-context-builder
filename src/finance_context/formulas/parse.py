@@ -5,6 +5,8 @@ from typing import Any
 from finance_context.formulas.scan import FormulaSyntaxError, Token
 
 _XL_FUNC_PREFIXES = ("_xlfn.", "_xlws.")
+# Omitted arguments still count towards the positional limit.
+_MAX_ARGUMENTS = {"IF": 3, "ЕСЛИ": 3, "IFERROR": 2, "ЕСЛИОШИБКА": 2, "VLOOKUP": 4, "ВПР": 4}
 
 
 class _Parser:
@@ -165,7 +167,11 @@ class _Parser:
                     break
                 self.eat("SEP")
         self.eat("RPAREN")
-        return {"op": "func", "name": _canonical_func_name(name), "args": args}
+        name = _canonical_func_name(name)
+        limit = _MAX_ARGUMENTS.get(name.upper())
+        if limit is not None and len(args) > limit:
+            raise FormulaSyntaxError(f"too many arguments for {name}")
+        return {"op": "func", "name": name, "args": args}
 
     def _parse_named_range(self, start: str) -> dict[str, Any]:
         self.eat("COLON")

@@ -15,6 +15,8 @@ from finance_context.settings import Settings
     "locale,formula,ops,targets",
     [
         ("en", "=IF(A1,B1,)", ["ref", "ref", "missing"], ["A1", "B1"]),
+        ("en", "=IF(A1,B1,C1)", ["ref"] * 3, ["A1", "B1", "C1"]),
+        ("en", "=SUM(A1,B1,C1,)", ["ref"] * 3 + ["missing"], ["A1", "B1", "C1"]),
         ("en", "=IFERROR(A1,)", ["ref", "missing"], ["A1"]),
         ("en", "=VLOOKUP(A1,B1:C5,2,)", ["ref", "range", "num", "missing"], ["A1", "B1:C5"]),
         ("ru", "=ЕСЛИ(A1;;C1)", ["ref", "missing", "ref"], ["A1", "C1"]),
@@ -48,6 +50,21 @@ def test_omissions_do_not_repair_invalid_expressions(text):
     assert result.unparsed and not result.edges
 
 
+@pytest.mark.parametrize(
+    "locale,text",
+    [
+        ("en", "=IF(A1,B1,C1,)"),
+        ("en", "=_xlfn.if(A1,,C1,D1)"),
+        ("en", "=IFERROR(A1,B1,)"),
+        ("en", "=VLOOKUP(A1,B1:C5,2,FALSE,)"),
+        ("ru", "=ЕСЛИ(A1;B1;C1;)"),
+    ],
+)
+def test_extra_argument_is_not_an_omission(locale, text):
+    result = FormulaEngine(locale).parse(text, sheet="План", addr="E1")
+    assert result.unparsed and not result.edges
+
+
 def test_boolean_literal_does_not_hide_a_declared_or_qualified_name():
     engine = FormulaEngine("ru")
     parsed = engine.parse("=ЕСЛИ(false;;Ставка)", sheet="План", addr="D1")
@@ -76,6 +93,7 @@ def test_compilation_preserves_excel_cache_and_real_precedents(tmp_path, dest, s
             CellSpec(addr="C1", value="37", formula="=IF(A1,B1,)"),
             CellSpec(addr="D1", value="37", formula="=IF(A1=TRUE,B1,)"),
             CellSpec(addr="E1", value="37", formula="=IF(A1,VLOOKUP(B1,C1:D1,2,FALSE),)"),
+            CellSpec(addr="F1", value="37", formula="=IF(A1,B1,C1,)"),
         ],
     )
     build_xlsx(source, sheets=[sheet])
@@ -87,6 +105,9 @@ def test_compilation_preserves_excel_cache_and_real_precedents(tmp_path, dest, s
     assert compiled["unparsed"] is False
     assert compiled["cached_value"] == "37"
     edges = load_parquet(dest / "ir" / "cell_edges.parquet")
+    invalid = next(c for c in cells if c["addr"] == "F1")
+    assert invalid["unparsed"] and invalid["cached_value"] == "37"
+    assert not any(e["source"] == "Plan!F1" for e in edges)
     assert {e["target"] for e in edges if e["source"] == "Plan!C1"} == {"Plan!A1", "Plan!B1"}
     assert {e["target"] for e in edges if e["source"] == "Plan!D1"} == {"Plan!A1", "Plan!B1"}
     # Compilation expands the short lookup range into its two physical cells.
