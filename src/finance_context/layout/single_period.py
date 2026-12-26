@@ -147,6 +147,8 @@ def _selected_window(text):
     # "Quarterly accounts" describes a report series; unlike "first quarter"
     # it does not select a quarter. An ordinal/dated window must never be
     # silently promoted to a calendar year because a child field says "Year".
+    if re.search(r"\b\d{1,2}\s*(?:мес|mos?)\b", text):
+        return True
     for token in re.findall(r"[^\W_]+", text):
         atom = classify_atom(token)
         if atom and any(v is not None for v in (atom.quarter, atom.half, atom.month, atom.day)):
@@ -212,13 +214,9 @@ def _year_evidence(by_row, order, header, name, unit, period, year, date1904):
             if _is_number(text) and not _is_bare_year_text(text):
                 continue  # A preceding amount cannot be a field caption.
             if not start <= period <= end:
-                # A separate field to the right cannot name this column.
-                # A dated report title can still occupy a row by itself.
-                if (
-                    not cell.get("hidden")
-                    and (start < period or len(cells) == 1)
-                    and _new_heading(text, year, covers_name=start <= period)
-                ):
+                # An offset heading can constrain the time window, but
+                # cannot declare the field's role without covering it.
+                if not cell.get("hidden") and _new_heading(text, year):
                     return None
                 continue
             caption = _year_caption(cell, date1904)
@@ -250,7 +248,7 @@ def _year_evidence(by_row, order, header, name, unit, period, year, date1904):
     return None if needs_reporting_field else _Evidence.NEEDS_FLAGS
 
 
-def _new_heading(text, year, *, covers_name):
+def _new_heading(text, year, *, inline=False):
     text = (normalize_header(text) or "").casefold()
     marker = _LIST_MARKER.match(text)
     if marker:
@@ -258,19 +256,19 @@ def _new_heading(text, year, *, covers_name):
     # "Note: ..." still explains a calculation when merged across the table.
     # "Notes to ..." introduces a section. Its period can conflict with the
     # current one without supplying a valid annual title for a new axis.
-    if (_NOTE_START.match(text) or (marker and not covers_name)) and not _NOTES_SECTION.match(text):
+    if (_NOTE_START.match(text) or (marker and inline)) and not _NOTES_SECTION.match(text):
         return False
     window = _selected_window(text) or _dated_window(text)
     # "Справочно" qualifies either an aside (e.g. an issue year) or a
     # section with its own time frame. "на уровне" does not select a year.
     if _REFERENCE.match(text):
-        if not covers_name or not any(
+        if not any(
             window or _CALENDAR_NUMBER.match(text, qualifier.end())
             for qualifier in _TIME_QUALIFIER.finditer(text)
         ):
             return False
     timed = _CALENDAR_NUMBER.search(text) or (
-        covers_name and (_YEAR_WORD.search(text) or _DATE_ROLE.search(text))
+        not inline and (_YEAR_WORD.search(text) or _DATE_ROLE.search(text))
     )
     return window or bool(timed and not _compatible_group(text, year))
 
@@ -307,6 +305,9 @@ def _repeated_ruler(value, text, label, unit, header, date1904):
 def _body_rows(by_row, rows, header, columns, evidence, date1904):
     """Collect local rows, leaving textual value slots out of the calendar."""
     name, unit, period, year = columns
+    notes = {
+        c["col"] for c in by_row[header] if _caption_role(_text(c, date1904) or "") == "note"
+    }
     flags = {}
     saw_value = False
     local = set()
@@ -333,16 +334,17 @@ def _body_rows(by_row, rows, header, columns, evidence, date1904):
         text = _text(value, date1904) if value else None
         text = text or ""
         if not value or (not _formula(value) and not _is_number(text)):
-            # A standalone section heading can be off the name column.
-            # Do not reinterpret a note or unit beside a row label as a title.
+            # Section headings can be indented independently of the row
+            # label, with a unit or note beside them. Numbered inline text
+            # in the value slot can instead be a footnote.
             if any(
                 _new_heading(
                     _text(c, date1904),
                     year,
-                    covers_name=col <= name <= (c.get("merge_end_col") or col),
+                    inline=col == period,
                 )
                 for col, c in cells.items()
-                if len(cells) == 1 or col in (name, period) or c.get("merge_end_col")
+                if col not in notes and not c.get("hidden")
             ):
                 break
             if not value or text in {"-", "–", "—"}:
@@ -381,6 +383,21 @@ def _body_rows(by_row, rows, header, columns, evidence, date1904):
     return None
 
 
+def _after_measures(by_row, ordered, start, end, columns, date1904):
+    """Rows of an earlier rejected table cannot be captions of the next one."""
+    name, unit, period, _ = columns
+    for i in range(end - 1, start - 1, -1):
+        cells = _content(by_row[ordered[i]])
+        value = cells.get(period)
+        if not value or name not in cells or not _label_piece(cells[name], date1904):
+            continue
+        text = _text(value, date1904) or ""
+        if _formula(value) or _is_number(text) or text in {"-", "–", "—"}:
+            if unit not in cells or is_unit_text(_text(cells[unit], date1904)):
+                return i + 1
+    return start
+
+
 def single_report_axis(sheet, by_row, date1904, hidden_cols):
     ordered = sorted(by_row)
     # A failed candidate is a local boundary. Do not let its amounts,
@@ -393,6 +410,8 @@ def single_report_axis(sheet, by_row, date1904, hidden_cols):
     start = 0
     for i, (index, columns) in enumerate(candidates):
         header = ordered[index]
+        if i:
+            start = _after_measures(by_row, ordered, start, index, candidates[i - 1][1], date1904)
         ancestors = ordered[start:index]
         start = index + 1
         name, unit, period, year = columns

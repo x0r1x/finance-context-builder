@@ -54,17 +54,21 @@ def _publish(tmp_path, extra, *, en=False, generic=False, flags=False, merged=Fa
 
 
 @pytest.mark.parametrize("en", [False, True])
-@pytest.mark.parametrize("prefix", ["count", "amount", "unqualified"])
+@pytest.mark.parametrize(
+    "prefix", ["count", "amount", "unqualified", "old_measure", "dash", "dated_label"]
+)
 def test_continue_after_unproven_header(tmp_path, en, prefix):
     extra = [CellSpec("J1" if prefix == "amount" else "A1", "100")]
-    if prefix == "unqualified":
+    if prefix not in {"count", "amount"}:
         extra = [
             _text("D1", "Item"),
             _text("E1", "Unit"),
             CellSpec("J1", "2019"),
-            _text("D2", "Legacy"),
+            _text("D2", "Расходы за июнь" if prefix == "dated_label" else "Legacy"),
             _text("E2", "USD"),
-            CellSpec("J2", "900"),
+            _text("J2", "—")
+            if prefix == "dash"
+            else CellSpec("J2", "2010" if prefix == "old_measure" else "900"),
         ]
     facts = _publish(tmp_path, extra, en=en)
     assert facts["J10"] == (
@@ -81,6 +85,8 @@ def test_continue_after_unproven_header(tmp_path, en, prefix):
         "Results for Q1 2032",
         "Итоги за 9 месяцев 2032 года",
         "June sales",
+        "Результаты за 9 мес.",
+        "Revenue for 6 mos.",
         "TTM",
         "Баланс за 2030 год",
         "Год открытия",
@@ -131,3 +137,21 @@ def test_two_proven_years_are_not_a_standalone_report(tmp_path):
         CellSpec("J3", "101"),
     ]
     assert not _publish(tmp_path, extra)
+
+
+@pytest.mark.parametrize("en", [False, True])
+@pytest.mark.parametrize(
+    "title,stop",
+    [
+        ("1) Q2 results", True),
+        ("1. Итоги за II квартал 2032", True),
+        ("Справочно: Прогноз на 2033 год", True),
+        ("Результаты за 6 мес.", True),
+        ("[1] Note: closing rate for Q2", False),
+    ],
+)
+def test_section_with_unit_outside_label_column(tmp_path, title, stop, en):
+    unit = _text("D11" if en else "E11", "USD" if en else "тыс. руб.")
+    facts = _publish(tmp_path, [_text("C11", title), unit], en=en)
+    assert "J10" in facts
+    assert ("J13" not in facts) == stop
