@@ -201,15 +201,25 @@ def _compatible_group(text, year):
 
 
 def _year_evidence(by_row, order, header, name, unit, period, year, date1904):
-    """Check only ancestors of this value column. Overlap alone is not ancestry."""
+    """Ownership requires coverage. A conflicting title only needs to be in the header."""
     owner = None
     needs_reporting_field = False
     for row in order:
-        if row == header:
-            break
-        for start, cell in _content(by_row[row]).items():
+        cells = _content(by_row[row])
+        for start, cell in cells.items():
             end = cell.get("merge_end_col") or start
+            text = _text(cell, date1904) or ""
+            if _is_number(text) and not _is_bare_year_text(text):
+                continue  # A preceding amount cannot be a field caption.
             if not start <= period <= end:
+                # A separate field to the right cannot name this column.
+                # A dated report title can still occupy a row by itself.
+                if (
+                    not cell.get("hidden")
+                    and (start < period or len(cells) == 1)
+                    and _new_heading(text, year, covers_name=start <= period)
+                ):
+                    return None
                 continue
             caption = _year_caption(cell, date1904)
             heading = _Heading(row, start, end, caption)
@@ -217,7 +227,6 @@ def _year_evidence(by_row, order, header, name, unit, period, year, date1904):
             # the value area it names a field instead (e.g. a contract ID);
             # a later "year" is not authority to relabel that field.
             if not heading.is_year:
-                text = _text(cell, date1904) or ""
                 if heading.anchor > min(name, unit) or not _compatible_group(text, year):
                     # The group may itself name another time dimension. Do not
                     # select *either* year when their relationship is unknown.
@@ -260,7 +269,10 @@ def _new_heading(text, year, *, covers_name):
             for qualifier in _TIME_QUALIFIER.finditer(text)
         ):
             return False
-    return window or bool(_CALENDAR_NUMBER.search(text) and not _compatible_group(text, year))
+    timed = _CALENDAR_NUMBER.search(text) or (
+        covers_name and (_YEAR_WORD.search(text) or _DATE_ROLE.search(text))
+    )
+    return window or bool(timed and not _compatible_group(text, year))
 
 
 def _repeated_ruler(value, text, label, unit, header, date1904):
@@ -272,9 +284,8 @@ def _repeated_ruler(value, text, label, unit, header, date1904):
     if _caption_role(label) == "label":
         return True
     category = (
-        (value.get("number_format") or "").casefold() in _YEAR_FORMATS
-        and _CATEGORY_FIELD.search(label.strip().casefold()) is not None
-    )
+        value.get("number_format") or ""
+    ).casefold() in _YEAR_FORMATS and _CATEGORY_FIELD.search(label.strip().casefold()) is not None
     if not value.get("formula_raw"):
         return category and _is_bare_year_text(text)
     # Custom stubs need no vocabulary when the formula derives the new
@@ -322,16 +333,16 @@ def _body_rows(by_row, rows, header, columns, evidence, date1904):
         text = _text(value, date1904) if value else None
         text = text or ""
         if not value or (not _formula(value) and not _is_number(text)):
-            # The anchor of a merged heading may be outside the stub.
-            # Check its coverage before treating it as a section or note.
-            headings = [
-                (col, c.get("merge_end_col") or col, _text(c, date1904))
-                for col, c in cells.items()
-            ]
+            # A standalone section heading can be off the name column.
+            # Do not reinterpret a note or unit beside a row label as a title.
             if any(
-                _new_heading(t, year, covers_name=start <= name <= end)
-                for start, end, t in headings
-                if start <= name <= end or start <= period <= end
+                _new_heading(
+                    _text(c, date1904),
+                    year,
+                    covers_name=col <= name <= (c.get("merge_end_col") or col),
+                )
+                for col, c in cells.items()
+                if len(cells) == 1 or col in (name, period) or c.get("merge_end_col")
             ):
                 break
             if not value or text in {"-", "–", "—"}:
@@ -339,8 +350,6 @@ def _body_rows(by_row, rows, header, columns, evidence, date1904):
             previous = row
             continue
         if _repeated_ruler(value, text, label_text, cells.get(unit), header, date1904):
-            if _columns(cells, date1904):
-                return None  # Two independently eligible reports are not standalone.
             ruler = (row, period)
             break
         local.add(row)
@@ -374,29 +383,39 @@ def _body_rows(by_row, rows, header, columns, evidence, date1904):
 
 def single_report_axis(sheet, by_row, date1904, hidden_cols):
     ordered = sorted(by_row)
-    for index, header in enumerate(ordered):
-        cells = _content(by_row[header])
-        columns = _columns(cells, date1904)
-        if not columns:
-            if not all(
-                _year_caption(c, date1904) or _label_piece(c, date1904) for c in cells.values()
-            ):
-                return None
-            continue
+    # A failed candidate is a local boundary. Do not let its amounts,
+    # headings or scenario flags qualify the next table.
+    candidates = [
+        (index, columns)
+        for index, row in enumerate(ordered)
+        if len(by_row[row]) >= 3 and (columns := _columns(_content(by_row[row]), date1904))
+    ]
+    start = 0
+    for i, (index, columns) in enumerate(candidates):
+        header = ordered[index]
+        ancestors = ordered[start:index]
+        start = index + 1
         name, unit, period, year = columns
         if {name, unit, period} & hidden_cols:
-            return None
-        evidence = _year_evidence(by_row, ordered, header, name, unit, period, year, date1904)
+            continue
+        evidence = _year_evidence(by_row, ancestors, header, name, unit, period, year, date1904)
         if evidence is None:
-            return None
-        body = _body_rows(by_row, ordered[index + 1 :], header, columns, evidence, date1904)
+            continue
+        end = candidates[i + 1][0] if i + 1 < len(candidates) else len(ordered)
+        body = _body_rows(by_row, ordered[start:end], header, columns, evidence, date1904)
         if body is None:
-            return None
+            continue
+        if end < len(ordered):
+            return None  # A proved report followed by a competing ruler is not standalone.
         rows, ruler = body
-        return rows, ruler, TimeAxis(
-            id=f"{sheet}!r{header}",
-            grain="year",
-            header_row=header,
-            periods=[AxisPeriod(col=period, text=year, period_key=year)],
+        return (
+            rows,
+            ruler,
+            TimeAxis(
+                id=f"{sheet}!r{header}",
+                grain="year",
+                header_row=header,
+                periods=[AxisPeriod(col=period, text=year, period_key=year)],
+            ),
         )
     return None
