@@ -492,7 +492,7 @@ def compile_schema_id(settings: Settings | None = None) -> str:
     node_min = settings.range_node_min_cells if settings else active_range_node_min_cells()
     cap = settings.range_expand_cap if settings else active_range_cap()
     payload = "\n".join([
-        *names, "name-edges-3", "range-nodes-2", "omitted-args-4",
+        *names, "name-edges-3", "range-nodes-2", "omitted-args-5",
         f"range-node-min={node_min}", f"range-expand-cap={cap}",
     ])
     return hashlib.sha256(payload.encode()).hexdigest()

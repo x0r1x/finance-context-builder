@@ -29,7 +29,7 @@ class _Parser:
     def __init__(self, tokens: list[Token]) -> None:
         self.tokens = tokens
         self.i = 0
-        self._omissions = 0
+        self._has_omissions = False
 
     def peek(self) -> Token | None:
         if self.i >= len(self.tokens):
@@ -44,7 +44,12 @@ class _Parser:
         return tok
 
     def parse_expr(self) -> dict[str, Any]:
-        return self._parse_concat()
+        root = self._parse_concat()
+        # A missing slot can be in a sibling or a later operand. Only formulas
+        # newly accepted because of omissions need the stricter arity checks.
+        if self._has_omissions:
+            _validate_calls(root)
+        return root
 
     def _parse_concat(self) -> dict[str, Any]:
         node = self._parse_compare()
@@ -122,7 +127,7 @@ class _Parser:
             return {"op": "name", "value": tok.value}
         if tok.kind == "LPAREN":
             self.eat()
-            node = self.parse_expr()
+            node = self._parse_concat()
             self.eat("RPAREN")
             return node
         if tok.kind == "LBRACE":
@@ -172,33 +177,20 @@ class _Parser:
     def _parse_call(self, name: str) -> dict[str, Any]:
         self.eat("LPAREN")
         args: list[dict[str, Any]] = []
-        before = self._omissions
-        omitted = False
         if self.peek() is not None and self.peek().kind != "RPAREN":
             while True:
                 token = self.peek()
                 if token is not None and token.kind in {"SEP", "RPAREN"}:
                     # A missing slot has a function-specific meaning in Excel.
-                    omitted = True
-                    self._omissions += 1
+                    self._has_omissions = True
                     args.append({"op": "missing"})
                 else:
-                    args.append(self.parse_expr())
+                    args.append(self._parse_concat())
                 if self.peek() is None or self.peek().kind != "SEP":
                     break
                 self.eat("SEP")
         self.eat("RPAREN")
-        name = _canonical_func_name(name)
-        if self._omissions != before:
-            # An omission anywhere in an argument makes this call newly parseable.
-            # Unknown functions may wrap such expressions but cannot omit their own slots.
-            key = name.upper()
-            bounds = _ARG_COUNTS.get(_ALIASES.get(key, key))
-            if bounds is None and omitted:
-                raise FormulaSyntaxError(f"invalid omitted argument for {name}")
-            if bounds is not None and not bounds[0] <= len(args) <= bounds[1]:
-                raise FormulaSyntaxError(f"invalid argument count for {name}")
-        return {"op": "func", "name": name, "args": args}
+        return {"op": "func", "name": _canonical_func_name(name), "args": args}
 
     def _parse_named_range(self, start: str) -> dict[str, Any]:
         self.eat("COLON")
@@ -211,6 +203,28 @@ class _Parser:
     def _op(self, value: str) -> bool:
         tok = self.peek()
         return tok is not None and tok.kind == "OP" and tok.value == value
+
+
+def _validate_calls(node: dict[str, Any]) -> None:
+    op = node["op"]
+    if op == "func":
+        name = node["name"]
+        args = node["args"]
+        key = name.upper()
+        bounds = _ARG_COUNTS.get(_ALIASES.get(key, key))
+        if bounds is None:
+            # Unknown wrappers are allowed only when their own slots are filled.
+            if any(arg["op"] == "missing" for arg in args):
+                raise FormulaSyntaxError(f"invalid omitted argument for {name}")
+        elif not bounds[0] <= len(args) <= bounds[1]:
+            raise FormulaSyntaxError(f"invalid argument count for {name}")
+        for arg in args:
+            _validate_calls(arg)
+    elif op == "bin":
+        _validate_calls(node["left"])
+        _validate_calls(node["right"])
+    elif op in {"unary", "percent"}:
+        _validate_calls(node["expr"])
 
 
 def _canonical_func_name(name: str) -> str:

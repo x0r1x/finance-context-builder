@@ -88,6 +88,44 @@ def test_extra_argument_is_not_an_omission(locale, text):
 
 
 @pytest.mark.parametrize(
+    "locale,text",
+    [
+        ("en", "=IF(A1,IF(A1,B1,C1,D1),)"),
+        ("ru", "=ЕСЛИ(A1;;ОКРУГЛ(B1;0;C1))"),
+        ("en", "=SUM(ROUND(B1),IF(A1,C1,))"),
+        ("ru", "=СУММ(ЕСЛИ(A1;C1;);ОКРУГЛ(B1))"),
+        ("en", "=ABS(B1,C1)+IF(A1,B1,)"),
+        ("en", "=IF(A1,B1,)+ABS(B1,C1)"),
+        ("en", "=IFERROR(-Custom(_xlfn.IFNA(B1))%,)"),
+        ("ru", "=ЕСЛИ(A1;B1;)+ВПР(C1;D1:E9;2;0;F1)"),
+    ],
+)
+def test_omission_requires_valid_calls_throughout_the_formula(locale, text):
+    parsed = FormulaEngine(locale).parse(text, sheet="Расчёт", addr="G8")
+    assert parsed.unparsed and parsed.ast is None and parsed.template is None
+    assert not parsed.edges
+
+
+@pytest.mark.parametrize(
+    "locale,text",
+    [
+        ("en", "=IF(A1,IF(B1,C1),)"),
+        ("ru", "=ЕСЛИ(A1;ЕСЛИ(B1;C1;0);)"),
+        ("en", "=IF(A1,Custom(B1,C1),)"),
+        ("ru", "=СУММ(ЕСЛИ(A1;B1;);ОКРУГЛ(C1;0))"),
+        ("en", "=ABS(C1)+IF(A1,B1,)"),
+        # Existing formulas without omissions keep their permissive parse.
+        ("en", "=IF(A1,ABS(B1,C1),0)"),
+        ("ru", '=ЕСЛИ(A1;ОКРУГЛ(B1);C1)&";;"'),
+    ],
+)
+def test_other_calls_keep_their_references(locale, text):
+    parsed = FormulaEngine(locale).parse(text, sheet="Расчёт", addr="G8")
+    assert not parsed.unparsed
+    assert {e.target for e in parsed.edges} == {"Расчёт!A1", "Расчёт!B1", "Расчёт!C1"}
+
+
+@pytest.mark.parametrize(
     "text",
     [
         "=IF(A1,B1,IF(A1,,B1))",
@@ -138,6 +176,8 @@ def test_compilation_preserves_excel_cache_and_real_precedents(tmp_path, dest, s
             CellSpec(addr="D1", value="37", formula="=IF(A1=TRUE,B1,)"),
             CellSpec(addr="E1", value="37", formula="=IF(A1,VLOOKUP(B1,C1:D1,2,FALSE),)"),
             CellSpec(addr="F1", value="37", formula="=IF(A1,B1,C1,)"),
+            CellSpec(addr="G1", value="37", formula="=IF(A1,IF(A1,B1,C1,D1),)"),
+            CellSpec(addr="H1", value="37", formula="=IF(A1,IF(A1,B1,C1),)"),
         ],
     )
     build_xlsx(source, sheets=[sheet])
@@ -149,9 +189,13 @@ def test_compilation_preserves_excel_cache_and_real_precedents(tmp_path, dest, s
     assert compiled["unparsed"] is False
     assert compiled["cached_value"] == "37"
     edges = load_parquet(dest / "ir" / "cell_edges.parquet")
-    invalid = next(c for c in cells if c["addr"] == "F1")
-    assert invalid["unparsed"] and invalid["cached_value"] == "37"
-    assert not any(e["source"] == "Plan!F1" for e in edges)
+    for addr in ("F1", "G1"):
+        invalid = next(c for c in cells if c["addr"] == addr)
+        assert invalid["unparsed"] and invalid["cached_value"] == "37"
+        assert not any(e["source"] == f"Plan!{addr}" for e in edges)
+    assert {e["target"] for e in edges if e["source"] == "Plan!H1"} == {
+        "Plan!A1", "Plan!B1", "Plan!C1"
+    }
     assert {e["target"] for e in edges if e["source"] == "Plan!C1"} == {"Plan!A1", "Plan!B1"}
     assert {e["target"] for e in edges if e["source"] == "Plan!D1"} == {"Plan!A1", "Plan!B1"}
     # Compilation expands the short lookup range into its two physical cells.

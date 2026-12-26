@@ -65,6 +65,24 @@ def _check_edges(book, dest, expected):
         assert [r["target"] for r in rows if r["source"] == "Budget!D5"] == ["Budget!D3"]
 
 
+def test_previous_omission_schema_replaces_finished_graph(tmp_path, ranges):
+    _, _, book = ranges
+    settings = Settings(data_dir=tmp_path, _env_file=None)
+    dest = _run(ranges, settings)
+    # Both stamps matched before whole-formula argument checks (omitted-args-4).
+    previous = "174c9d86ad534805b6ebb260264add97a5d98afe8768e7a9d8dc0deea801f287"
+    stamps = (book / "ir/compile.json", dest / "graph/inputs.json")
+    for path in stamps:
+        stamp = json.loads(path.read_bytes())
+        stamp["schema_id"] = previous
+        path.write_text(json.dumps(stamp), encoding="utf-8")
+    assert not stage.ir_is_current(book, settings)
+    _run(ranges, settings, generation=2)
+    for path in stamps:
+        assert json.loads(path.read_bytes())["schema_id"] == stage.compile_schema_id(settings)
+    _check_edges(book, dest, _MEMBERS)
+
+
 @pytest.mark.parametrize("first,last", [(2, 64), (64, 2)])
 def test_changed_cap_replaces_finished_snapshot(tmp_path, ranges, first, last):
     source, job, book = ranges
