@@ -540,7 +540,7 @@ def _stream_one_block(
                 if not conflict and not layout_row.unresolved_scale and not unmeasured:
                     hints, factors = _physical_measures(
                         hints, layout_row, sheet.name, hint_headers, block_cells,
-                        declarations, unit_text,
+                        declarations, None if header_banner else unit_text, formats,
                         banner=bool(not units and (report_unit or header_banner)),
                     )
                 allow_plain_text = not (hints.unit or hints.currency or hints.scale)
@@ -734,13 +734,21 @@ class _DeclaredMeasures:
 
 def _physical_measures(
     hints: RowHints, row: LayoutRow, sheet: str, headers: list, cells: dict,
-    declarations: _DeclaredMeasures, unit: str | None, *, banner: bool,
+    declarations: _DeclaredMeasures, unit: str | None,
+    formats: list[tuple[str | None, str | None]], *, banner: bool,
 ) -> tuple[RowHints, dict]:
     """Separate a local display scale from storage and a copied quote from a banner."""
     if hints.unit not in {None, "money", "price"}:
         return hints, {}
     mixed = hints.scale is None and bool(hints.currency)
     if mixed:
+        # An incompatible named scale also clears the row multiplier. Only
+        # actual display division permits per-cell storage reconstruction.
+        if not any(
+            _display_scales(section) for fmt, raw in formats if fmt
+            for section in _observed_numeric_formats(fmt, raw)
+        ):
+            return hints, {}
         nominal = parse_measure(unit, row.label)
         if nominal.scale in (None, "unit") or nominal.currency != hints.currency:
             return hints, {}
