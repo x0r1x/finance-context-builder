@@ -360,7 +360,6 @@ class Pipeline:
         workbook_meta = json.loads((book / "raw" / "workbook.json").read_text(encoding="utf-8"))
         status = _final_status()
         set_stage("graph", status="running")
-        copy_sources: dict[str, str] = {}
         # graph.json can outlive graph/edges.parquet (a publisher change drops the parquet).
         # Trace walks that file, so a missing parquet has to be rebuilt.
         if (
@@ -376,6 +375,7 @@ class Pipeline:
             # The layout model is on disk. Graph keeps only the row maps it copies.
             layout_holder: list[Layout] = [layout]
             layout = None
+            copy_sources: dict[str, str] = {}
             with _stage(
                 "graph",
                 root=dest_dir,
