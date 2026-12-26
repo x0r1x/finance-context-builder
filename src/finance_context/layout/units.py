@@ -65,8 +65,12 @@ _PERIOD_BANNER = re.compile(
     re.IGNORECASE,
 )
 _PERIOD_UNIT = re.compile(
-    r"yrs?|q(?:tr)?s?|mos?|wks?|annum|p\.?a|г|кв|полг|мес|нед|дн|сут|"
-    r"месяц|квартал|полугодие|недел[яю]|день|сутки",
+    r"yrs?|[fh]\.?y|q(?:tr)?s?|(?:mon?|mth|wk)s?|annum|p\.?a|fortnights?|semesters?|"
+    r"annual(?:ly)?|(?:year|quarter|month|week|fortnight)ly|daily|"
+    r"half[\s‐‑–—-]*year(?:s|ly)?|(?:fiscal|financial|calendar)\s+years?|"
+    r"г|кв(?:арт|-л)?|полг(?:ода)?|полуг(?:од)?|мес|нед|дн|сут|"
+    r"месяц(?:а|ев)?|квартал(?:а|ов)?|полугоди[еяй]|недел[яюиь]|"
+    r"день|дн(?:я|ей)|сут(?:ки|ок)|(?:фин\.?|финансовый|календарный)\s+год",
     re.I,
 )
 _UNIT_SEPARATOR = re.compile(r"/|(?<=\s)(?:за|per)(?=\s)", re.I)
@@ -75,11 +79,13 @@ _DENOMINATOR = re.compile(rf"{_RU_PER_UNIT}|[^\W\d_][\w·*^.-]*|[£$€₽]", re
 
 def is_period_unit(text: str) -> bool:
     """Только весь знаменатель. В «руб./кв. м» указана площадь."""
-    text = text.removesuffix(".")
+    text = text.strip().removesuffix(".")
     return bool(_PERIOD_BANNER.fullmatch(text) or _PERIOD_UNIT.fullmatch(text))
 
 
 def unit_parts(text: str) -> tuple[str, str] | None:
+    from finance_context.context.measure import is_physical_unit_caption
+
     parts = _UNIT_SEPARATOR.split(text, maxsplit=1)
     if len(parts) != 2:
         # «в месяц» задаёт период, «в рублях» не является ценой за рубль.
@@ -87,7 +93,11 @@ def unit_parts(text: str) -> tuple[str, str] | None:
         if len(parts) != 2 or not is_period_unit(parts[1].strip()):
             return None
     numerator, denominator = (part.strip() for part in parts)
-    if not numerator or not _DENOMINATOR.fullmatch(denominator):
+    if not numerator or not (
+        _DENOMINATOR.fullmatch(denominator)
+        or is_period_unit(denominator)
+        or is_physical_unit_caption(denominator)
+    ):
         return None
     return numerator, denominator
 

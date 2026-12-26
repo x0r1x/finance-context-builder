@@ -10,6 +10,7 @@ from finance_context.context.assemble import (
     _non_monetary_row_label,
 )
 from finance_context.context.measure import (
+    Measure,
     _format_has_dimension_marker,
     _has_percent_operator,
     _number_format_currencies,
@@ -22,6 +23,7 @@ from finance_context.context.measure import (
     parse_measure,
 )
 from finance_context.context.series import excludes_measure, normalize_value, scale_factor_for
+from finance_context.excel.dates import is_date_format
 from finance_context.graph.models import FormulaLink
 from finance_context.graph.value_sources import matching_numeric_caches, value_sources
 from finance_context.layout.units import annotated_unit_caption
@@ -105,6 +107,18 @@ def _format_conflicts(
         ):
             return True
     return False
+
+
+def accepts_quote(label: str, cache: dict) -> bool:
+    """A blank unit cell can pass a quote through a general monetary header."""
+    fmt = cache.get("number_format") or "General"
+    raw = str(cache.get("cached_value") or "")
+    return (
+        not excludes_measure(cache) and not _non_monetary_row_label(label)
+        and not has_currency_pair(label) and parse_measure(label=label) == Measure()
+        and not _format_conflicts(fmt, raw, "", None)
+        and not any(is_date_format(s) for s in _observed_numeric_formats(fmt, raw))
+    )
 
 
 def matches_display(fmt: str, raw: str, scale: str | None, factor: int | None) -> bool:
@@ -272,8 +286,7 @@ def inherit_copy_unit(
         if (
             target.unit.kind or target.unit.currency or target.scale_factor is not None
             or any(c.role == "unit" and c.cached_value for c in target_row.cells)
-            or _non_monetary_row_label(target_row.label)
-            or _format_conflicts(target_cache.get("number_format") or "General", raw, "", None)
+            or not accepts_quote(target_row.label, target_cache)
         ):
             return
         normalized = normalize_value(raw, factor)

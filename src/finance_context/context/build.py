@@ -16,7 +16,7 @@ from finance_context.context.assemble import (
     _resolved_hints,
     _row_for_layout,
 )
-from finance_context.context.copy_units import _format_conflicts, _proven_sources, matches_display
+from finance_context.context.copy_units import _format_conflicts, accepts_quote, matches_display
 from finance_context.context.measure import (
     Measure,
     _observed_numeric_formats,
@@ -659,7 +659,7 @@ class _CellSource:
 
 
 class _DeclaredMeasures:
-    """Find the explicit unit at a direct reference, in either row order."""
+    """Find the nearest declaration along verified, acyclic copy links."""
 
     def __init__(self, layout: Layout, source: _CellSource, copy_sources: dict[str, str]):
         self.source = source
@@ -667,6 +667,12 @@ class _DeclaredMeasures:
         self.sheets = {s.name: s for s in layout.sheets}
         self.rows: dict[str, dict] = {}
         self.extra: dict[str, dict] = {}
+        self._resolved: dict[str, tuple[str, Measure] | None] = {}
+        self._cyclic: set[str] = set()
+        self._wanted: dict[str, set[int]] = {}
+        for ref in copy_sources.values():
+            sheet, _, addr = ref.rpartition("!")
+            self._wanted.setdefault(sheet, set()).add(parse_addr(addr)[1])
 
     def _index(self, name: str) -> dict:
         sheet = self.sheets[name]
@@ -679,13 +685,31 @@ class _DeclaredMeasures:
         return index
 
     def lookup(self, cell: dict, cells: dict) -> Measure | None:
-        # Only the graph knows the selected IF branch and whether a leading
-        # sign belongs to the formula or a quoted sheet name.
+        # The graph chooses the IF branch. Check for cycles even beyond an
+        # explicit declaration, then resolve each suffix once, in source order.
         target = f"{cell['sheet']}!{format_addr(cell['col'], cell['row'])}"
-        chain = _proven_sources(target, self.copy_sources)
-        if not chain:
+        source = self.copy_sources.get(target)
+        if source is None:
             return None
-        sheet, _, addr = chain[0].rpartition("!")
+        pending: dict[str, None] = {}
+        while source is not None and source not in self._resolved:
+            if source in pending or source in self._cyclic:
+                self._cyclic.update(pending)
+                return None
+            pending[source] = None
+            source = self.copy_sources.get(source)
+        found = self._resolved[source] if source is not None else None
+        for ref in reversed(pending):
+            found = self._resolve(ref, cells, found)
+            self._resolved[ref] = found
+        if found and matching_numeric_caches(str(cell.get("cached_value") or ""), found[0]):
+            return found[1]
+        return None
+
+    def _resolve(
+        self, ref: str, cells: dict, inherited: tuple[str, Measure] | None,
+    ) -> tuple[str, Measure] | None:
+        sheet, _, addr = ref.rpartition("!")
         if sheet not in self.sheets:
             return None
         c, r = parse_addr(addr)
@@ -699,28 +723,36 @@ class _DeclaredMeasures:
             return None
         row = owners[0]
         units = [role.col for role in row.cells if role.role == "unit"]
-        if len(units) != 1:
+        if len(units) > 1:
             return None
-        if sheet != cell["sheet"] or (sheet, r, c) not in cells:
-            if sheet not in self.extra:
-                wanted = {
-                    n for n, rows in self.rows[sheet].items()
-                    if any(role.role == "unit" for _, line in rows for role in line.cells)
-                }
-                # Bound the extra cache to one source sheet during streaming.
-                self.extra = {sheet: self.source.load(sheet, wanted)}
-            cells = self.extra[sheet]
-        original = cells.get((sheet, r, c))
-        unit = cells.get((sheet, r, units[0]))
-        if (
-            not original or not unit or excludes_measure(original)
-            or not matching_numeric_caches(
-                str(cell.get("cached_value") or ""), str(original.get("cached_value") or ""),
-            )
+        label = parse_measure(label=row.label) if not units else None
+        if label and label.unit not in {"price", "ratio"} and (
+            not inherited or inherited[1].unit not in {"price", "ratio"}
         ):
             return None
-        text = unit.get("cached_value") or ""
-        measure = parse_measure(text)
+        if (sheet, r, c) not in cells:
+            if sheet not in self.extra:
+                # Bound the extra cache to one source sheet during streaming.
+                self.extra = {sheet: self.source.load(sheet, self._wanted[sheet])}
+            cells = self.extra[sheet]
+        original = cells.get((sheet, r, c))
+        if not original or excludes_measure(original):
+            return None
+        raw = str(original.get("cached_value") or "")
+        if not raw:
+            return None
+        if units:
+            text = cells.get((sheet, r, units[0]), {}).get("cached_value") or ""
+            measure = parse_measure(text)
+        elif label and label.unit in {"price", "ratio"}:
+            text, measure = row.label, label
+        elif (
+            inherited and matching_numeric_caches(raw, inherited[0])
+            and accepts_quote(row.label, original)
+        ):
+            return inherited
+        else:
+            return None
         if measure.scale not in (None, "unit") and any(
             _display_scales(f) for f in _observed_numeric_formats(
                 original.get("number_format") or "General", original.get("cached_value"),
@@ -729,7 +761,7 @@ class _DeclaredMeasures:
             return None
         if measure.unit == "ratio" and not has_currency_pair(annotated_unit_caption(text) or text):
             return None
-        return measure
+        return raw, measure
 
 
 def _physical_measures(
@@ -738,9 +770,12 @@ def _physical_measures(
     formats: list[tuple[str | None, str | None]], *, banner: bool,
 ) -> tuple[RowHints, dict]:
     """Separate a local display scale from storage and a copied quote from a banner."""
-    if hints.unit not in {None, "money", "price"}:
+    if hints.unit not in {None, "money", "price", "rate"}:
         return hints, {}
-    mixed = hints.scale is None and bool(hints.currency)
+    mixed = (
+        hints.scale is None and bool(hints.currency)
+        and (bool(unit) or parse_measure(label=row.label) != Measure())
+    )
     if mixed:
         # An incompatible named scale also clears the row multiplier. Only
         # actual display division permits per-cell storage reconstruction.
@@ -752,11 +787,16 @@ def _physical_measures(
         nominal = parse_measure(unit, row.label)
         if nominal.scale in (None, "unit") or nominal.currency != hints.currency:
             return hints, {}
-    elif not (
-        ((banner and hints.unit == "money") or (not unit and hints == RowHints()))
-        and not _non_monetary_row_label(row.label) and parse_measure(label=row.label) == Measure()
-    ):
-        return hints, {}
+    else:
+        # A format can describe just one sign or period in a row. Keep it
+        # as the fallback and test the active section of each copy.
+        if not (
+            (banner and hints.unit == "money")
+            or (not unit and hints.scale is None and hints.unit in (None, "money", "rate"))
+        ):
+            return hints, {}
+        if _non_monetary_row_label(row.label) or parse_measure(label=row.label) != Measure():
+            return hints, {}
     selected = {}
     for header in headers:
         cell = _value_cell(sheet, row, header, cells, row.row)
@@ -786,7 +826,7 @@ def _physical_measures(
                 selected[point] = nominal
         elif (
             source and source.unit in {"ratio", "price"}
-            and not _format_conflicts(fmt, raw, "", None)
+            and accepts_quote(row.label, cell)
         ):
             selected[point] = source
         else:

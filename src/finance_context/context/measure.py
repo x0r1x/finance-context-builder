@@ -69,7 +69,7 @@ _SCALED_ISO = _SAFE_ISO + "|TRY|ALL|PEN|COP|GEL|MAD|TOP|SOS|CUP"
 _PAIR_ISO = _SCALED_ISO + "|BYR"
 _PAIR_CODE = re.compile(_PAIR_ISO, re.I)
 # Без «стерлингов» слово может быть весом: цена за фунт верна в обоих чтениях.
-_WEIGHT_OR_CURRENCY = re.compile(r"фунт(?:ов|а|ы)?|pounds?", re.I)
+_WEIGHT_OR_CURRENCY = re.compile(r"\b(?:фунт(?:ов|а|ы)?|pounds?)$", re.I)
 _FX_PAIR = re.compile(rf"(?<!\w)(?:{_PAIR_ISO})\s*/\s*(?:{_PAIR_ISO})(?!\w)", re.I)
 # Bare `000` is a number (`1000 USD`), not a scale. The quoted form is `RUB'000`.
 _SCALE_TOKEN = r"mln|mn|mm|bn|k|m|'000"
@@ -302,7 +302,7 @@ def compound_measure(text: str) -> Measure | None:
     if is_period_unit(denominator):
         return Measure(unit="money", currency=currency, scale=_scale_from(numerator, currency))
     if _PAIR_CODE.fullmatch(denominator) or (
-        not _WEIGHT_OR_CURRENCY.fullmatch(denominator) and currency_code_from_text(denominator)
+        not _WEIGHT_OR_CURRENCY.search(denominator) and currency_code_from_text(denominator)
     ):
         _LOGGER.info("measure reason=currency_pair")
         return Measure(unit="ratio")

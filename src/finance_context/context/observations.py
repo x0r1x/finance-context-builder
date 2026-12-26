@@ -8,17 +8,18 @@ from pathlib import Path
 
 from finance_context.context.copy_units import (
     _proven_sources,
+    accepts_quote,
     apply_local_scale,
     cached_cells,
     copy_caches,
     copy_cell_accepts,
     inherit_copy_unit,
 )
-from finance_context.context.measure import has_currency_pair
+from finance_context.context.measure import has_currency_pair, parse_measure
 from finance_context.context.series import excludes_measure, scale_factor_for
 from finance_context.excel.a1 import format_addr, parse_addr, value_coord
 from finance_context.graph.models import FormulaLink
-from finance_context.graph.value_sources import populated_caches_agree
+from finance_context.graph.value_sources import matching_numeric_caches, populated_caches_agree
 from finance_context.labels import own_label_contains
 from finance_context.models.context import BlockRow, ContextDocument, ContextPeriod, FinancialBlock
 from finance_context.models.observation import (
@@ -235,10 +236,10 @@ def _money_context_origin(
         if unit == ():
             continue
         kind, currency, scale, factor = unit
-        # A direct copy can use its source's own quote or price. Never
-        # infer a denominator through an intervening monetary amount.
-        if cell == chain[0] and kind in {"ratio", "price"}:
-            return cell
+        # A mixed row has no common hints. Check the physical hops back
+        # to the declaration instead of borrowing a neighboring unit.
+        if kind in {"ratio", "price"}:
+            return _quote_origin(chain, views, cells)
         complete = (
             kind == "money" and currency is not None and scale is not None
             and factor is not None and scale_factor_for(scale) == factor
@@ -281,6 +282,34 @@ def _money_context_origin(
         if not copy_cell_accepts(rows, cache, currency, scale, factor):
             return None
     return candidate
+
+
+def _quote_origin(chain: Sequence[str], views: dict, cells: dict) -> str | None:
+    expected = None
+    for cell in chain:
+        sources = views.get(cell, ())
+        if len(sources) != 1:
+            return None
+        point, row = sources[0]
+        cache = cells.get(cell) or {}
+        raw = str(cache.get("cached_value") or "")
+        if not matching_numeric_caches(raw, point.value or ""):
+            return None
+        if point.unit.kind in {"ratio", "price"}:
+            spec = (point.unit, point.scale_factor, row.hints.unit_per)
+            if expected is not None and expected != spec:
+                return None
+            expected = spec
+            if (
+                any(c.role == "unit" and c.cached_value for c in row.cells)
+                or has_currency_pair(row.label) or parse_measure(label=row.label).unit == "price"
+            ):
+                return cell
+        elif point.unit.kind or point.unit.currency or point.scale_factor is not None:
+            return None
+        if any(c.role == "unit" for c in row.cells) or not accepts_quote(row.label, cache):
+            return None
+    return None
 
 
 def _copy_source_views(

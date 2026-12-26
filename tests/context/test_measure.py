@@ -152,6 +152,9 @@ def test_period_amount_keeps_scale(text, scale) -> None:
 @pytest.mark.parametrize("period", [
     "г", "г.", "кв", "кв.", "квартал", "полг.", "полугодие", "сут", "сут.",
     "q", "Qtr", "qtr.", "quarter", "yr.", "month", "год.", "quarter.", "p.a.",
+    "кварт.", "кварт", "полуг.", "полугод.", "неделю", "суток", "фин. год",
+    "FY", "f.y.", "fiscal year", "mth", "mths.", "half-year", "half‑year",
+    "half year", "fortnight", "quarterly", "monthly", "wk.",
 ])
 def test_period_is_not_a_price_denominator(period) -> None:
     from finance_context.layout.units import is_unit_text
@@ -164,6 +167,16 @@ def test_period_is_not_a_price_denominator(period) -> None:
         assert (measure.unit, measure.currency, measure.scale, measure.per) == (
             "money", currency, scale, None,
         )
+
+
+@pytest.mark.parametrize("text", [
+    "руб./кв. м", "руб./кВт·ч", "USD/sq. m", "EUR/m²", "USD/quarter-pound",
+    "тыс. руб./ед. продукции", "EUR per tonne",
+])
+def test_period_prefix_does_not_consume_a_physical_denominator(text) -> None:
+    assert unit_kind_from_text(text) == "price"
+    measure = parse_measure(text)
+    assert measure.unit == "price" and measure.per
 
 
 @pytest.mark.parametrize("text", ["руб./", "н/д", "Доход USD / расходы", "Продажи за год"])
