@@ -1,5 +1,6 @@
 """A graph must match this session's effective compile policy, even after a restart."""
 
+import json
 from pathlib import Path
 
 import pytest
@@ -8,8 +9,10 @@ from tests.api.conftest import _upload
 from tests.helpers.xlsx import CellSpec, SheetSpec, build_xlsx
 
 from finance_context.api.app import create_app
+from finance_context.app import pipeline
 from finance_context.app.ids import job_id_for, sha256_bytes
 from finance_context.app.pipeline import Pipeline
+from finance_context.formulas import stage
 from finance_context.settings import Settings
 from finance_context.store.fs import read_parquet
 from finance_context.store.paths import session_job_dir, shared_book_dir
@@ -123,3 +126,88 @@ def test_resume_after_another_session_recompiled_ir(tmp_path, ranges, first, las
     # A direct pipeline repeat must also check settings before returning a completed context.
     _run(ranges, alpha, generation=3)
     _check_edges(book, dest, ["C3:E4"] if first == 2 else _MEMBERS)
+
+
+def test_crash_before_graph_stamp_does_not_certify_old_files(tmp_path, ranges, monkeypatch):
+    _, job, book = ranges
+    settings = Settings(data_dir=tmp_path, range_expand_cap=2, _env_file=None)
+    dest = _run(ranges, settings)
+    changed = settings.model_copy(update={"range_expand_cap": 64})
+
+    def stop(*args):
+        raise RuntimeError("before stamp")
+
+    with monkeypatch.context() as patch:
+        patch.setattr(pipeline, "commit_graph_inputs", stop)
+        with pytest.raises(RuntimeError, match="before stamp"):
+            _run(ranges, changed, generation=2)
+    assert not (dest / "graph/inputs.json").exists()
+    assert not (dest / "context/context.json").exists()
+    (dest / "graph/graph.json").write_text("partial", encoding="utf-8")
+    _run(ranges, changed, generation=3)
+    _check_edges(book, dest, _MEMBERS)
+    inputs = json.loads((dest / "graph/inputs.json").read_bytes())
+    assert inputs["job_id"] == job
+    assert inputs["schema_id"] == json.loads((book / "ir/compile.json").read_bytes())["schema_id"]
+
+
+def test_crash_before_ir_stamp_cannot_reuse_partial_replacement(tmp_path, ranges, monkeypatch):
+    _, _, book = ranges
+    settings = Settings(data_dir=tmp_path, range_expand_cap=2, _env_file=None)
+    dest = _run(ranges, settings)
+
+    def stop(*args, **kwargs):
+        raise RuntimeError("before compile stamp")
+
+    with monkeypatch.context() as patch:
+        patch.setattr(stage, "write_json", stop)
+        with pytest.raises(RuntimeError, match="before compile stamp"):
+            _run(ranges, settings.model_copy(update={"range_expand_cap": 64}), generation=2)
+    assert not (book / "ir/compile.json").exists()
+    # Reverting to the old policy must not bless the replacement parquet.
+    _run(ranges, settings, generation=3)
+    _check_edges(book, dest, _MEMBERS[:2])
+
+
+def test_missing_if_branch_keeps_structural_refs_but_only_proven_units(tmp_path):
+    cells = [
+        CellSpec("A2", "Показатель", type="inlineStr"),
+        CellSpec("B2", "Ед. изм.", type="inlineStr"),
+        CellSpec("A3", "Взносы", type="inlineStr"),
+        CellSpec("B3", "тыс. руб.", type="inlineStr"),
+        CellSpec("A4", "Выбор тарифа", type="inlineStr"),
+        CellSpec("A5", "Компенсация", type="inlineStr"),
+        CellSpec("C5", "11", formula="IF(C4=D4,C3,)"),
+        CellSpec("D5", "11", formula="IF(C4=E4,C3,)"),
+        CellSpec("E5", "11", formula="IF(C4=F4,C3,)"),
+        CellSpec("F5", "99", formula="IF(C4=D4,C3,)"),
+    ]
+    for i, (col, choice) in enumerate(zip("CDEF", ["План", "ПЛАН", "Факт", "?"], strict=True)):
+        cells.extend(
+            [
+                CellSpec(col + "2", str(2023 + i)),
+                CellSpec(col + "3", str(11 + i)),
+                CellSpec(col + "4", choice, type="inlineStr"),
+            ]
+        )
+    source = build_xlsx(tmp_path / "if.xlsx", sheets=[SheetSpec("Смета", cells)])
+    job = job_id_for(sha256_bytes(source.read_bytes()))
+    book = shared_book_dir(tmp_path, job)
+    (book / "source").mkdir(parents=True)
+    (book / "source" / "source.xlsx").write_bytes(source.read_bytes())
+    settings = Settings(data_dir=tmp_path, embedded_worker=False, _env_file=None)
+    dest = _run((source, job, book), settings)
+    links = json.loads((dest / "graph/graph.json").read_bytes())["links"]
+    by_cell = {link["cell"]: link for link in links}
+    for col, condition in zip("CDEF", "DEFD", strict=True):
+        link = by_cell[f"Смета!{col}5"]
+        assert set(link["refs"]) == {"Смета!C4", f"Смета!{condition}4", "Смета!C3"}
+        assert link.get("value_source_cell") == ("Смета!C3" if col == "C" else None)
+    with TestClient(create_app(settings)) as client:
+        response = client.get(f"/v1/context-jobs/{job}/observations", params={"q": "Компенсация"})
+    rows = {item["source"]["cell"]: item for item in response.json()["observations"]}
+    assert rows["C5"]["value"] == "11"
+    assert rows["C5"]["normalized_value"] == "11000"
+    assert rows["C5"]["unit"] == {"kind": "money", "currency": "RUB", "scale": "k"}
+    for addr in ("D5", "E5", "F5"):
+        assert rows[addr]["normalized_value"] == rows[addr]["value"]
