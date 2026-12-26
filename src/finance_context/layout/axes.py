@@ -2427,7 +2427,15 @@ def _entity_list(
         cell = _cell_at(cells, col)
         if not cells or (cell and _index_value(cell, date1904)):
             continue
-        if not cell or cell.get("hidden") or not _is_index_header(_text(cell, date1904) or ""):
+        # Section names and scenario flags can precede the first numbered
+        # line. A new series header or a date field stops the lookup.
+        if not cell or not _text(cell, date1904):
+            if len(_names_right(cells, col, date1904)) > 1 or any(
+                _caption_role(_text(c, date1904) or "") == "label" for c in cells
+            ):
+                break
+            continue
+        if cell.get("hidden") or not _is_index_header(_text(cell, date1904) or ""):
             break
         labels = {
             c["col"] for c in cells

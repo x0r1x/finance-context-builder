@@ -71,6 +71,60 @@ def test_year_like_codes_are_not_a_vertical_ruler(tmp_path, en, col):
     ) == [("H6", "2025", "137"), ("H7", "2025", "59"), ("H8", "2025", "73")]
 
 
+@pytest.mark.parametrize("en", [False, True])
+@pytest.mark.parametrize("prefix", ["section", "flags"])
+def test_index_header_reaches_past_unnumbered_rows(tmp_path, en, prefix):
+    book = _report(en, "B", year_codes=True)
+    start = 7 if prefix == "section" else 8
+    for cell in book.cells:
+        _, row = col_row(cell.addr)
+        if row >= 6:
+            cell.addr = cell.addr[0] + str(row + start - 6)
+    if prefix == "section":
+        book.cells.append(_text("C6", "Operations" if en else "Операционная деятельность"))
+    else:
+        book.cells += [
+            _text("C6", "Actual" if en else "Факт"),
+            CellSpec("H6", "1"),
+            _text("C7", "Forecast" if en else "План"),
+            CellSpec("H7", "0"),
+        ]
+    rows = published_rows(tmp_path, book)
+    expected = [(f"H{r}", "2025", v) for r, v in enumerate(["137", "59", "73"], start)]
+    if prefix == "flags":
+        expected += [("H6", "2025", "1"), ("H7", "2025", "0")]
+    else:
+        expected.append(("H6", "2025", None))
+    assert sorted(
+        (o["source"]["cell"], o["period_id"], o["value"]) for _, obs in rows for o in obs
+    ) == sorted(expected)
+
+
+@pytest.mark.parametrize("en", [False, True])
+@pytest.mark.parametrize("index", [True, False])
+def test_title_over_the_code_field_does_not_make_codes_amounts(tmp_path, en, index):
+    book = _report(en, "B")
+    book.cells += [
+        _text("B2", "For Q2 2025" if en else "Итоги за 9 месяцев"),
+        CellSpec("B8", "2130"),
+        _text("C8", "Rent" if en else "Аренда"),
+        _text("D8", "USD" if en else "тыс. руб."),
+        CellSpec("H8", "73"),
+    ]
+    if not index:
+        next(c for c in book.cells if c.addr == "B5").value = "Amount" if en else "Сумма"
+    rows = published_rows(tmp_path, book)
+    facts = [o for _, obs in rows for o in obs if o["source"]["cell"][1:] in {"6", "7", "8"}]
+    assert all(o["period_id"] != "2025" for o in facts)
+    scale = 1 if en else 1000
+    expected = [(f"H{r}", v) for r, v in enumerate((137, 59, 73), 6)]
+    if not index:
+        expected.extend((f"B{r}", v) for r, v in enumerate((2110, 2120, 2130), 6))
+    assert sorted((o["source"]["cell"], o["normalized_value"]) for o in facts) == sorted(
+        (addr, str(v * scale)) for addr, v in expected
+    )
+
+
 def _axes(book, formats=None):
     cells = []
     for cell in book.cells:
@@ -149,6 +203,21 @@ def test_real_vertical_calendar_outside_report_keeps_its_periods():
     assert [(p.row, p.period_key) for p in axis.periods] == [
         (22, "2022"), (23, "2023"), (24, "2024")
     ]
+
+
+def test_new_series_names_end_the_index_field():
+    book = _report(True, "B", year_codes=True)
+    book.cells += [_text("B3", "Line code"), _text("C3", "Item")]
+    for cell in book.cells:
+        if cell.addr == "B5":
+            cell.value = ""
+        if cell.addr == "C5":
+            cell.value = "Revenue"
+        if cell.addr == "D5":
+            cell.value = "Expenses"
+    [axis] = _axes(book)
+    assert axis.transposed
+    assert [p.period_key for p in axis.periods] == ["2022", "2023", "2024"]
 
 
 def test_text_only_prior_table_cannot_supply_a_year():

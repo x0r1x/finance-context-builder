@@ -810,6 +810,7 @@ def _column_roles(
         caption = _column_caption(by_row, col, date1904)
         if caption and _is_index_header(caption):
             roles[col] = "index"
+    roles.update(dict.fromkeys(_local_indexes(by_row, date1904), "index"))
     for col, texts in _column_bodies(by_row, date1904).items():
         if roles.get(col) == "index":
             continue
@@ -960,6 +961,37 @@ def _index_value(cell: dict, date1904: bool) -> bool:
         and (fmt in {"", "general", "@"} or re.fullmatch("0+", fmt))
         and re.fullmatch(r"\d+(?:\.0+)?", (_text(cell, date1904) or "").strip()) is not None
     )
+
+
+def _local_indexes(by_row: dict[int, list[dict]], date1904: bool) -> set[int]:
+    """An explicit field beside the item header can sit below a report title."""
+    indexes: set[int] = set()
+    conflicts: set[int] = set()
+    for row in sorted(by_row):
+        cells = by_row[row]
+        for cell in cells:
+            col = int(cell["col"])
+            if cell.get("hidden") or col in conflicts:
+                continue
+            if cell.get("formula_raw") or cell.get("formula_template"):
+                conflicts.add(col)
+                continue
+            text = _text(cell, date1904) or ""
+            if not text:
+                continue
+            if _is_index_header(text) and any(
+                not c.get("hidden") and _header_role(_text(c, date1904) or "") == "label"
+                for c in cells
+            ):
+                indexes.add(col)
+            elif col in indexes:
+                if not _index_value(cell, date1904):
+                    conflicts.add(col)
+            elif _is_number(text):
+                conflicts.add(col)
+    # Parameter roles cover the whole block. Do not hide unrelated values
+    # above this header or in a subsequent table using the same column.
+    return indexes - conflicts
 
 
 def _column_caption(
