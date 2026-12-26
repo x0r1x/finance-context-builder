@@ -1,6 +1,6 @@
 from __future__ import annotations
 
-from finance_context.excel.a1 import format_addr, parse_addr
+from finance_context.excel.a1 import ColumnNames, format_addr, parse_addr
 from finance_context.formulas.models import Edge, ParsedFormula
 from finance_context.formulas.parse import _Parser
 from finance_context.formulas.render import _collect_edges, _render, _shift_ast
@@ -9,18 +9,21 @@ from finance_context.formulas.scan import _tokenize
 
 
 class FormulaEngine:
-    def __init__(self, locale_hint: str | None = None) -> None:
+    def __init__(
+        self, locale_hint: str | None = None, *, column_names: ColumnNames | None = None
+    ) -> None:
         hint = (locale_hint or "en").lower()
         self.locale = "ru" if hint.startswith("ru") else "en"
         self.decimal = "," if self.locale == "ru" else "."
         self.sep = ";" if self.locale == "ru" else ","
+        self.column_names = column_names or ColumnNames()
 
     def parse(self, formula: str, *, sheet: str, addr: str) -> ParsedFormula:
         text = formula[1:] if formula.startswith("=") else formula
         if not text.strip():
             return ParsedFormula(ast=None, template=None, unparsed=True, edges=[])
         try:
-            tokens = _tokenize(text, self.decimal, self.sep)
+            tokens = _tokenize(text, self.decimal, self.sep, self.column_names.on_sheet(sheet))
             parser = _Parser(tokens)
             ast = parser.parse_expr()
             if parser.peek() is not None:

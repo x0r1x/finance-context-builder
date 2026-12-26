@@ -10,7 +10,7 @@ from typing import Any, Protocol
 from lxml import etree
 
 from finance_context.errors import ContextError
-from finance_context.excel.a1 import format_addr, parse_addr, shift_formula
+from finance_context.excel.a1 import ColumnNames, format_addr, parse_addr, shift_formula
 from finance_context.excel.models import (
     BOOLEAN_CACHES,
     CellPresence,
@@ -249,8 +249,11 @@ def parse_ooxml(
     cells: list[RawCell] = []
     presence: list[CellPresence] = []
     order = _CellOrder()
+    columns = ColumnNames((item.name, item.sheet) for item in names)
     for sheet in sheets:
-        parsed, sheet_presence = _parse_sheet(zf, sheet, sst, formats, indents, order)
+        parsed, sheet_presence = _parse_sheet(
+            zf, sheet, sst, formats, indents, order, columns.on_sheet(sheet.info.name)
+        )
         cells.extend(parsed)
         presence.extend(sheet_presence)
 
@@ -449,6 +452,7 @@ def _parse_sheet(
     formats: list[str | None],
     indents: list[int],
     order: _CellOrder,
+    column_names: frozenset[str],
 ) -> tuple[list[RawCell], list[CellPresence]]:
     member = zip_member(zf, sheet.part)
     if member is None:
@@ -511,7 +515,7 @@ def _parse_sheet(
         is_master = item.shared_si is not None and formula is not None
         if item.shared_si is not None and not formula and item.shared_si in masters:
             mcol, mrow, mformula = masters[item.shared_si]
-            formula = shift_formula(mformula, mcol, mrow, item.col, item.row)
+            formula = shift_formula(mformula, mcol, mrow, item.col, item.row, names=column_names)
         cells.append(
             RawCell(
                 sheet=sheet.info.name,
@@ -920,8 +924,12 @@ def parse_ooxml_columns(
             )
     has_xlm = has_xlm or any("/macrosheets/" in path for path in nameset)
     order = _CellOrder()
+    columns = ColumnNames((item.name, item.sheet) for item in names)
     for sheet in sheets:
-        _parse_sheet_stream(zf, sheet, sst, formats, indents, cells, presence, order)
+        _parse_sheet_stream(
+            zf, sheet, sst, formats, indents, cells, presence, order,
+            columns.on_sheet(sheet.info.name),
+        )
     return WorkbookMeta(
         sheets=[sheet.info for sheet in sheets],
         has_vba=has_vba,
@@ -944,6 +952,7 @@ def _parse_sheet_stream(
     cells: _CellBatch,
     presence: _CellBatch,
     order: _CellOrder,
+    column_names: frozenset[str],
 ) -> None:
     member = zip_member(zf, sheet.part)
     if member is None:
@@ -1036,7 +1045,8 @@ def _parse_sheet_stream(
                         master_col, master_row, master_formula = masters[si]
                         formula = (
                             shift_formula(
-                                master_formula, master_col, master_row, built.col, built.row
+                                master_formula, master_col, master_row, built.col, built.row,
+                                names=column_names,
                             )
                             or None
                         )
@@ -1067,7 +1077,10 @@ def _parse_sheet_stream(
                         for index in unresolved.pop(si, []):
                             old = batch[index]
                             shifted = (
-                                shift_formula(formula, built.col, built.row, old[2], old[1])
+                                shift_formula(
+                                    formula, built.col, built.row, old[2], old[1],
+                                    names=column_names,
+                                )
                                 or None
                             )
                             batch[index] = (*old[:4], shifted, *old[5:])
@@ -1077,7 +1090,10 @@ def _parse_sheet_stream(
                                 name,
                                 [item[1] for item in flushed],
                                 [
-                                    shift_formula(formula, built.col, built.row, item[2], item[3])
+                                    shift_formula(
+                                        formula, built.col, built.row, item[2], item[3],
+                                        names=column_names,
+                                    )
                                     or None
                                     for item in flushed
                                 ],

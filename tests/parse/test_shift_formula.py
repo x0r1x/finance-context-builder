@@ -68,3 +68,16 @@ def test_shared_formula_moves_only_whole_axis_references(formula: str, shifted: 
 
 def test_shared_formula_moves_backwards_with_independent_anchors() -> None:
     assert shift_formula("SUM(AA:$AB,$2:5,D7)", 4, 5, 2, 2) == "SUM(Y:$AB,$2:2,B4)"
+
+
+@pytest.mark.parametrize("separator", [":", " :", ": ", " : "])
+@pytest.mark.parametrize(
+    ("endpoint", "shifted"),
+    [("C$2", "D$2"), ("$C$2", "$C$2"), ("$C2", "$C3"), ("C2", "D3"),
+     ("Long_Name", "Long_Name"), ("XFE", "XFE"), ("C.План", "C.План")],
+)
+def test_axis_match_does_not_consume_part_of_a_cell_or_name(
+    separator: str, endpoint: str, shifted: str
+) -> None:
+    formula = f"SUM(Net{separator}{endpoint})+SUM(План!C:C)"
+    assert shift_formula(formula, 2, 2, 3, 3) == f"SUM(Net{separator}{shifted})+SUM(План!D:D)"

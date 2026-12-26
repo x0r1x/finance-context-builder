@@ -58,3 +58,41 @@ def test_shared_formula_text_matches_graph_targets_and_caches(
         root = next(node for node in trace["nodes"] if node["depth"] == 0)
         assert root["formula"] == links[cell]["formula"]
         assert root["cached_value"] == cached
+
+
+def test_shared_axes_and_short_defined_names(client: TestClient, tmp_path: Path) -> None:
+    cases = [
+        ("SUM(Net:C$2)", "SUM(Net:D$2)", []),
+        ("SUM(Net:$C$2)+SUM(План!C:C)", "SUM(Net:$C$2)+SUM(План!D:D)", []),
+        ("SUM(B : C)", "SUM(C : D)", ["Report!C:D"]),
+        ("SUM(План!B :C)", "SUM(План!C :D)", ["План!C:D"]),
+        ("SUM(План!$B: C)", "SUM(План!$B: D)", ["План!B:D"]),
+        ("SUM(nET : Tax)", "SUM(nET : Tax)", ["nET:Tax"]),
+        ("SUM(Net:Tail)", "SUM(Net:Tail)", ["Net:Tail"]),
+    ]
+    cells = [CellSpec("B2", "1"), CellSpec("C2", "2"), CellSpec("D2", "3")]
+    report = cells.copy()
+    for n, (master, _, _) in enumerate(cases, 10):
+        report.extend([
+            CellSpec(f"P{n}", "0", master, shared_si=n, shared_ref=f"P{n}:Q{n}"),
+            CellSpec(f"Q{n}", "0", shared_si=n),
+        ])
+    report.extend([
+        CellSpec("N40", "6", "SUM(2 : 2)", shared_si=40, shared_ref="N40:N41"),
+        CellSpec("N41", "0", shared_si=40),
+    ])
+    source = build_xlsx(
+        tmp_path / "names.xlsx",
+        sheets=[SheetSpec("Report", report), SheetSpec("План", cells)],
+        defined_names=[("Net", "Report!$B$2"), ("Tax", "$C$2", 0), ("Tail", "Report!$D$2")],
+    )
+    job = _upload(client, source).json()["job_id"]
+    assert _wait_for_terminal(client, job)["status"] == "succeeded"
+    url = f"/v1/context-jobs/{job}/graph.json"
+    links = {link["cell"]: link for link in client.get(url).json()["links"]}
+    for n, (master, text, refs) in enumerate(cases, 10):
+        assert links[f"Report!P{n}"]["formula"] == master
+        child = links[f"Report!Q{n}"]
+        assert (child["formula"], child["refs"]) == (text, refs)
+    assert links["Report!N41"]["formula"] == "SUM(3 : 3)"
+    assert links["Report!N41"]["refs"] == ["Report!3:3"]
