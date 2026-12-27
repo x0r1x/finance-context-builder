@@ -105,6 +105,7 @@ class ObservationInputs:
     context: _TraceFile
     graph_json: _TraceFile
     copy_cells: _TraceFile
+    layout: _TraceFile
     trace: TraceInputs | None
 
     @classmethod
@@ -114,6 +115,12 @@ class ObservationInputs:
         if copy_cells.identity is None and dest != book:
             # Keep compatibility with a report whose IR is colocated with the report.
             copy_cells = _TraceFile.capture(dest / "ir" / "cells.parquet")
+        # Even without a trace, mixed display formats can require the report
+        # header. Use the layout paired with the selected IR, including legacy IR.
+        layout = (
+            trace.layout if trace and trace.cells == copy_cells
+            else _TraceFile.capture(copy_cells.path.parent.parent / "layout" / "layout.json")
+        )
         return cls(
             context=(
                 trace.context if trace else _TraceFile.capture(dest / "context" / "context.json")
@@ -122,6 +129,7 @@ class ObservationInputs:
                 trace.graph_json if trace else _TraceFile.capture(dest / "graph" / "graph.json")
             ),
             copy_cells=copy_cells,
+            layout=layout,
             trace=trace,
         )
 
@@ -130,6 +138,7 @@ class ObservationInputs:
             self.context.identity,
             self.graph_json.identity,
             self.copy_cells.identity,
+            self.layout.identity,
             self.trace.cache_key() if self.trace else None,
         )
 
