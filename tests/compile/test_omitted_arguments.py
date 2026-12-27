@@ -147,6 +147,92 @@ def test_omitted_position_counts_against_modern_variadic_limit():
         assert parsed.unparsed == (count > 255)
 
 
+@pytest.mark.parametrize(
+    "locale,text,targets",
+    [
+        ("en", "=IFERROR(VALUE(FIXED(D8)),)", ["D8"]),
+        ("en", "=VALUE(FIXED(D8,1))+IF(C7,0,)", ["D8", "C7"]),
+        ("en", "=IF(C7,0,)+VALUE(FIXED(D8,1,0))", ["C7", "D8"]),
+        ("ru", "=ЕСЛИОШИБКА(ЗНАЧЕН(ФИКСИРОВАННЫЙ(D8;;1));)", ["D8"]),
+        ("en", '=IF(C7,GETPIVOTDATA("Fees",D8),)', ["C7", "D8"]),
+        ("en", '=IF(C7,GETPIVOTDATA("Fees",D8,"Bank",E9),)', ["C7", "D8", "E9"]),
+        (
+            "ru",
+            '=ЕСЛИ(C7;;ПОЛУЧИТЬ.ДАННЫЕ.СВОДНОЙ.ТАБЛИЦЫ("Сборы";D8;"Банк";E9;"Год";F9))',
+            ["C7", "D8", "E9", "F9"],
+        ),
+        ("en", '=IFERROR(RTD("quotes","",D8),)', ["D8"]),
+        ("en", '=IFERROR(_xlfn.rtd("quotes",C7,D8),)', ["C7", "D8"]),
+        ("ru", '=ДРВ("Котировки";;D8;E9;"Курс";"Евро")', ["D8", "E9"]),
+        # An opaque wrapper can contain an omission in an argument, not its own slots.
+        ("en", '=Custom(RTD("quotes",,D8),E9)', ["D8", "E9"]),
+        # No omissions anywhere: retain the existing permissive path.
+        ("en", '=IF(C7,RTD("quotes",D8),0)', ["C7", "D8"]),
+    ],
+)
+def test_xlsx_call_shapes_with_omissions(locale, text, targets):
+    parsed = FormulaEngine(locale).parse(text, sheet="Платежи", addr="J14")
+    assert not parsed.unparsed
+    assert [edge.target for edge in parsed.edges] == [f"Платежи!{addr}" for addr in targets]
+
+
+@pytest.mark.parametrize(
+    "locale,text",
+    [
+        ("en", "=IF(C7,FIXED(),)"),
+        ("en", "=IF(C7,0,)+FIXED(,D8)"),
+        ("ru", "=ФИКСИРОВАННЫЙ(D8;1;0;E9)+ЕСЛИ(C7;0;)"),
+        ("en", '=IF(C7,GETPIVOTDATA("Fees"),)'),
+        ("en", '=GETPIVOTDATA(,D8)'),
+        ("en", '=GETPIVOTDATA("Fees",,"Bank",E9)'),
+        ("en", '=IF(C7,GETPIVOTDATA("Fees",D8,"Bank"),)'),
+        ("ru", '=ПОЛУЧИТЬ.ДАННЫЕ.СВОДНОЙ.ТАБЛИЦЫ("Сборы";D8;"Банк";)'),
+        ("en", '=RTD("quotes",D8)+IF(C7,0,)'),
+        ("en", '=IF(C7,0,)+Custom(RTD("quotes",D8))'),
+        ("en", '=Custom(RTD("quotes",,D8),)'),
+        ("ru", '=ЕСЛИ(C7;ДРВ("Котировки";);)'),
+        ("en", '=RTD(,"",D8)'),
+        ("en", '=RTD("quotes",D8,,E9)'),
+    ],
+)
+def test_invalid_xlsx_call_discards_the_entire_expression(locale, text):
+    parsed = FormulaEngine(locale).parse(text, sheet="Fees", addr="J14")
+    assert parsed.unparsed and parsed.ast is None and parsed.template is None
+    assert not parsed.edges
+
+
+@pytest.mark.parametrize(
+    "call,tail,limit",
+    [('GETPIVOTDATA("Fees",D8', ',"Bank",E9', 126), ('RTD("quotes",""', ",E9", 253)],
+)
+def test_xlsx_repeat_limits_are_in_pairs_or_topics(call, tail, limit):
+    engine = FormulaEngine()
+    for count in (limit, limit + 1):
+        text = f"=IFERROR({call}{tail * count}),)"
+        parsed = engine.parse(text, sheet="Fees", addr="J14")
+        assert parsed.unparsed == (count > limit)
+        assert bool(parsed.edges) == (count <= limit)
+
+
+def test_shared_rtd_keeps_the_server_slot_and_resolves_only_real_names():
+    engine = FormulaEngine()
+    text = '=IF(TRUE,RTD("quotes",,D8,$E$9,Rate),)'
+    master = engine.parse(text, sheet="Расчёты", addr="J14")
+    child = shift_parsed(
+        master, sheet="Расчёты", from_col=10, from_row=14, to_col=12, to_row=15,
+        sep=engine.sep, decimal=engine.decimal,
+    )
+    assert master.template == child.template
+    for parsed, addr in ((master, "D8"), (child, "F9")):
+        assert parsed.ast["args"][1]["args"][1]["op"] == "missing"
+        resolve_defined_name_edges(
+            parsed.edges, [{"name": "Rate", "sheet": "Расчёты", "formula": "$B$3"}]
+        )
+        assert [e.target for e in parsed.edges] == [
+            f"Расчёты!{addr}", "Расчёты!E9", "Расчёты!B3"
+        ]
+
+
 def test_boolean_literal_does_not_hide_a_declared_or_qualified_name():
     engine = FormulaEngine("ru")
     parsed = engine.parse("=ЕСЛИ(false;;Ставка)", sheet="План", addr="D1")

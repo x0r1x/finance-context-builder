@@ -65,12 +65,18 @@ def _check_edges(book, dest, expected):
         assert [r["target"] for r in rows if r["source"] == "Budget!D5"] == ["Budget!D3"]
 
 
-def test_previous_omission_schema_replaces_finished_graph(tmp_path, ranges):
+@pytest.mark.parametrize(
+    "previous",
+    [
+        # Both stamps matched before whole-formula checks and before XLSX signatures.
+        "174c9d86ad534805b6ebb260264add97a5d98afe8768e7a9d8dc0deea801f287",
+        "36e24300fce9275d48328e5875a5a8dfc9ebf52617e6860b7d292eb30294000b",
+    ],
+)
+def test_previous_omission_schema_replaces_finished_graph(tmp_path, ranges, previous):
     _, _, book = ranges
     settings = Settings(data_dir=tmp_path, _env_file=None)
     dest = _run(ranges, settings)
-    # Both stamps matched before whole-formula argument checks (omitted-args-4).
-    previous = "174c9d86ad534805b6ebb260264add97a5d98afe8768e7a9d8dc0deea801f287"
     stamps = (book / "ir/compile.json", dest / "graph/inputs.json")
     for path in stamps:
         stamp = json.loads(path.read_bytes())
@@ -308,7 +314,8 @@ def test_shared_edge_fallback_distinguishes_legacy_from_incomplete_stamps(tmp_pa
         assert status() == 200
 
 
-def test_missing_if_branch_keeps_structural_refs_but_only_proven_units(tmp_path):
+@pytest.mark.parametrize("streaming", [False, True])
+def test_missing_if_branch_keeps_structural_refs_but_only_proven_units(tmp_path, streaming):
     cells = [
         CellSpec("A2", "Показатель", type="inlineStr"),
         CellSpec("B2", "Ед. изм.", type="inlineStr"),
@@ -320,6 +327,10 @@ def test_missing_if_branch_keeps_structural_refs_but_only_proven_units(tmp_path)
         CellSpec("D5", "11", formula="IF(C4=E4,C3,)"),
         CellSpec("E5", "11", formula="IF(C4=F4,C3,)"),
         CellSpec("F5", "99", formula="IF(C4=D4,C3,)"),
+        # Matching caches do not prove a copy through a conversion.
+        CellSpec("G5", "11", formula="IFERROR(VALUE(FIXED(C3)),)", shared_si=0, shared_ref="G5:H5"),
+        CellSpec("H5", "12", shared_si=0),
+        CellSpec("I5", "13", formula="IFERROR(VALUE(FIXED(E3,2,0,1)),)"),
     ]
     for i, (col, choice) in enumerate(zip("CDEF", ["План", "ПЛАН", "Факт", "?"], strict=True)):
         cells.extend(
@@ -329,12 +340,20 @@ def test_missing_if_branch_keeps_structural_refs_but_only_proven_units(tmp_path)
                 CellSpec(col + "4", choice, type="inlineStr"),
             ]
         )
+    cells.extend([CellSpec("G2", "2027"), CellSpec("H2", "2028"), CellSpec("I2", "2029")])
     source = build_xlsx(tmp_path / "if.xlsx", sheets=[SheetSpec("Смета", cells)])
     job = job_id_for(sha256_bytes(source.read_bytes()))
     book = shared_book_dir(tmp_path, job)
     (book / "source").mkdir(parents=True)
     (book / "source" / "source.xlsx").write_bytes(source.read_bytes())
-    settings = Settings(data_dir=tmp_path, embedded_worker=False, _env_file=None)
+    settings = Settings(
+        data_dir=tmp_path,
+        embedded_worker=False,
+        parse_streaming=streaming,
+        graph_stream=streaming,
+        json_stream=streaming,
+        _env_file=None,
+    )
     dest = _run((source, job, book), settings)
     links = json.loads((dest / "graph/graph.json").read_bytes())["links"]
     by_cell = {link["cell"]: link for link in links}
@@ -342,11 +361,21 @@ def test_missing_if_branch_keeps_structural_refs_but_only_proven_units(tmp_path)
         link = by_cell[f"Смета!{col}5"]
         assert set(link["refs"]) == {"Смета!C4", f"Смета!{condition}4", "Смета!C3"}
         assert link.get("value_source_cell") == ("Смета!C3" if col == "C" else None)
+    for addr, refs in (("G5", ["Смета!C3"]), ("H5", ["Смета!D3"]), ("I5", [])):
+        link = by_cell[f"Смета!{addr}"]
+        assert link["refs"] == refs
+        assert link.get("value_source_cell") is None
     with TestClient(create_app(settings)) as client:
-        response = client.get(f"/v1/context-jobs/{job}/observations", params={"q": "Компенсация"})
+        url = f"/v1/context-jobs/{job}/observations"
+        response = client.get(url, params={"q": "Компенсация"})
+        traced = client.get(url, params={"q": "Компенсация", "precedent_depth": 1})
     rows = {item["source"]["cell"]: item for item in response.json()["observations"]}
     assert rows["C5"]["value"] == "11"
     assert rows["C5"]["normalized_value"] == "11000"
     assert rows["C5"]["unit"] == {"kind": "money", "currency": "RUB", "scale": "k"}
-    for addr in ("D5", "E5", "F5"):
+    traced_rows = {item["source"]["cell"]: item for item in traced.json()["observations"]}
+    for addr, value, refs in (("G5", "11", ["C3"]), ("H5", "12", ["D3"]), ("I5", "13", [])):
+        assert rows[addr]["value"] == traced_rows[addr]["value"] == value
+        assert [p["cell"] for p in traced_rows[addr]["formula"]["precedents"]] == refs
+    for addr in ("D5", "E5", "F5", "G5", "H5", "I5"):
         assert rows[addr]["normalized_value"] == rows[addr]["value"]

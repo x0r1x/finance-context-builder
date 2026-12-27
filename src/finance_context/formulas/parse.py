@@ -16,12 +16,18 @@ _ARG_COUNTS = {
 _ARG_COUNTS.update({
     "IFERROR": (2, 2), "IFNA": (2, 2), "XLOOKUP": (3, 6), "XMATCH": (2, 4),
     "XIRR": (2, 3), "XNPV": (3, 3), "AVERAGEIF": (2, 3),
+    # Excel worksheet signatures differ from BIFF even below its argument limit.
+    "FIXED": (1, 3),
+    "GETPIVOTDATA": (2, 2 + 2 * 126),  # data field, pivot table, field/item pairs
+    "RTD": (3, 2 + 253),  # ProgID, server, topics
 })
 _ALIASES = {
     "ЕСЛИ": "IF", "ЕСЛИОШИБКА": "IFERROR", "ЕСНД": "IFNA",
     "ВПР": "VLOOKUP", "ГПР": "HLOOKUP", "ИНДЕКС": "INDEX", "ПОИСКПОЗ": "MATCH",
     "ОКРУГЛ": "ROUND", "СУММ": "SUM", "СРЗНАЧ": "AVERAGE", "СМЕЩ": "OFFSET",
     "ПЛТ": "PMT", "БС": "FV", "ПС": "PV", "СТАВКА": "RATE",
+    "ФИКСИРОВАННЫЙ": "FIXED", "ЗНАЧЕН": "VALUE", "ДРВ": "RTD",
+    "ПОЛУЧИТЬ.ДАННЫЕ.СВОДНОЙ.ТАБЛИЦЫ": "GETPIVOTDATA",
 }
 
 
@@ -205,19 +211,34 @@ class _Parser:
         return tok is not None and tok.kind == "OP" and tok.value == value
 
 
+def _validate_arguments(name: str, args: list[dict[str, Any]]) -> None:
+    key = name.upper()
+    key = _ALIASES.get(key, key)
+    bounds = _ARG_COUNTS.get(key)
+    if bounds is None:
+        # Unknown wrappers are allowed only when their own slots are filled.
+        if any(arg["op"] == "missing" for arg in args):
+            raise FormulaSyntaxError(f"invalid omitted argument for {name}")
+        return
+    if not bounds[0] <= len(args) <= bounds[1]:
+        raise FormulaSyntaxError(f"invalid argument count for {name}")
+
+    # A missing slot is distinct from an empty string or a cell with a blank cache.
+    if key == "FIXED" and args[0]["op"] == "missing":
+        raise FormulaSyntaxError("FIXED requires a number")
+    if key == "GETPIVOTDATA":
+        if len(args) % 2 or any(arg["op"] == "missing" for arg in args):
+            raise FormulaSyntaxError("GETPIVOTDATA requires complete field/item pairs")
+    # A local RTD server may be omitted between the ProgID and the first topic.
+    if key == "RTD" and (args[0]["op"] == "missing" or args[2]["op"] == "missing"):
+        raise FormulaSyntaxError("RTD requires a ProgID and first topic")
+
+
 def _validate_calls(node: dict[str, Any]) -> None:
     op = node["op"]
     if op == "func":
-        name = node["name"]
         args = node["args"]
-        key = name.upper()
-        bounds = _ARG_COUNTS.get(_ALIASES.get(key, key))
-        if bounds is None:
-            # Unknown wrappers are allowed only when their own slots are filled.
-            if any(arg["op"] == "missing" for arg in args):
-                raise FormulaSyntaxError(f"invalid omitted argument for {name}")
-        elif not bounds[0] <= len(args) <= bounds[1]:
-            raise FormulaSyntaxError(f"invalid argument count for {name}")
+        _validate_arguments(node["name"], args)
         for arg in args:
             _validate_calls(arg)
     elif op == "bin":
