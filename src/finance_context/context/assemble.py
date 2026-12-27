@@ -24,7 +24,7 @@ from finance_context.layout.cells import parse_number
 from finance_context.layout.models import LayoutRow, published_row_key
 from finance_context.layout.periods import display_cell_text
 from finance_context.layout.relations import RowRelation
-from finance_context.layout.units import annotated_unit_caption
+from finance_context.layout.units import annotated_unit_caption, is_block_unit_caption
 from finance_context.models.context import (
     BlockRow,
     NumericSummary,
@@ -248,6 +248,13 @@ def _display_divisor(fmt: str) -> int:
     """Each trailing comma divides by 1000. Supported storage scales end at bn."""
     match = _DISPLAY_SCALE.search(_FORMAT_LITERAL.sub("", fmt))
     return 1000 ** min(len(match[0]) - 1, 4) if match else 1
+
+
+def _section_unit(row: LayoutRow, current: str | None) -> str | None:
+    """A unit inside a block applies only until the next section."""
+    if is_block_unit_caption(row.label) and not has_currency_pair(row.label):
+        return row.label.strip()
+    return None if row.kind == "abstract" else current
 
 
 def _mixed_display(samples) -> bool:

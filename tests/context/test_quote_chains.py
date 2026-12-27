@@ -232,3 +232,50 @@ def test_price_display_and_quote_caption_prove_each_successive_copy(tmp_path, st
             assert item["unit"]["kind"] == "price"
             assert item["scale_factor"] == 1000
         assert points[f"G{n}"]["unit"]["kind"] != "price"
+
+
+@pytest.mark.parametrize("stream", [False, True])
+def test_section_heading_cannot_override_a_copied_quote(tmp_path: Path, stream: bool):
+    cells = [_text("G2", "EUR millions"), *_ruler(5, "D", "FGH"), _text("E5", "Unit")]
+    for n, label, caption, ref in [
+        (6, "Turnover", None, None),
+        (7, "тыс. руб.", None, None),
+        (8, "Курс CHF/RUB", "руб.", None),
+        (9, "Биржевой курс", None, 8),
+        (10, "Закрытие", None, 9),
+        (11, "Платежи по договорам", None, None),
+        (12, "EUR thousands", None, None),
+        (13, "Quotation", "EUR/JPY", None),
+        (14, "Market value", None, 13),
+        (15, "Trade settlement", None, 14),
+        (16, "Receipts", None, None),
+    ]:
+        cells.append(_text(f"D{n}", label))
+        if caption:
+            cells.append(_text(f"E{n}", caption))
+        if n in (7, 12):
+            continue
+        for c, amount in zip("FGH", ("0", "74", "56"), strict=True):
+            cells.append(CellSpec(
+                f"{c}{n}", amount, formula=f"{c}{ref}" if ref else None,
+                style=1 if c == "G" and n in (11, 16) else None,
+            ))
+    source = build_xlsx(
+        tmp_path / "sections.xlsx", sheets=[SheetSpec("Transactions", cells)],
+        cell_xfs=[0, 164], num_formats={164: "0.0,"},
+    )
+    rows, points = _read_rows(tmp_path, source, stream, "Transactions", [
+        6, 8, 9, 10, 11, 13, 14, 15, 16,
+    ])
+    for n in (8, 9, 10, 13, 14, 15):
+        assert rows[n]["normalized_values"] == ["0", "74", "56"]
+        for c in "FGH":
+            item = points[f"{c}{n}"]
+            assert item["unit"] == {"kind": "ratio", "currency": None, "scale": None}
+            assert item["scale_factor"] is None
+    for n, currency in [(11, "RUB"), (16, "EUR")]:
+        assert rows[n]["normalized_values"] == ["0", "74", "56000"]
+        for c in "FGH":
+            item = points[f"{c}{n}"]
+            assert item["unit"]["currency"] == currency
+            assert item["scale_factor"] == (None if c == "G" else 1000)

@@ -15,6 +15,7 @@ from finance_context.context.assemble import (
     _relations_for_block,
     _resolved_hints,
     _row_for_layout,
+    _section_unit,
 )
 from finance_context.context.copy_units import (
     _format_conflicts,
@@ -451,8 +452,7 @@ def _stream_one_block(
     shared_rows = shared_horizontal_rows(sheet.blocks)
 
     def _rows() -> Iterator[dict]:
-        running_unit = block_unit
-        body_unit = False
+        section_unit = None
         try:
             for layout_row in block.rows:
                 parent = parent_by_row.get(layout_row.parent_row) if layout_row.parent_row else None
@@ -477,16 +477,9 @@ def _stream_one_block(
                     units.update(c.header for c in role_cells if c.role == "unit" and c.header)
                 own_unit = min(units, default=None)
                 pair = has_currency_pair(layout_row.label)
-                if not pair and is_block_unit_caption(layout_row.label):
-                    running_unit = layout_row.label.strip()
-                    body_unit = True
-                elif body_unit and layout_row.kind == "abstract":
-                    # A caption inside a section stops at the next section.
-                    # The header caption stays for the block.
-                    running_unit = block_unit
-                    body_unit = False
+                section_unit = _section_unit(layout_row, section_unit)
                 unit_text = own_unit or (
-                    None if is_block_unit_caption(layout_row.label) else running_unit
+                    None if is_block_unit_caption(layout_row.label) else section_unit or block_unit
                 )
                 # The named-scale check lives on report_unit. A fact row whose
                 # only caption is a money header must use that path. A later
@@ -496,7 +489,7 @@ def _stream_one_block(
                     money_header
                     and layout_row.kind == "fact"
                     and own_unit is None
-                    and not body_unit
+                    and not section_unit
                     and unit_text == block_unit
                 )
                 formats, unmeasured = _row_number_formats(
@@ -543,10 +536,17 @@ def _stream_one_block(
                     hints.scale = None
                 factors = {}
                 if not conflict and not layout_row.unresolved_scale and not unmeasured:
+                    # A section heading, like a report banner, is a default.
+                    # Only a local declaration can veto a proven quote.
+                    banner = None
+                    if not units:
+                        if unit_text and parse_measure(unit_text).unit == "money":
+                            banner = unit_text
+                        elif not unit_text:
+                            banner = report_unit
                     hints, factors = _physical_measures(
                         hints, layout_row, sheet.name, hint_headers, block_cells,
-                        declarations, None if header_banner else unit_text, formats,
-                        banner=None if units else block_unit if header_banner else report_unit,
+                        declarations, None if banner else unit_text, formats, banner=banner,
                     )
                 allow_plain_text = not (hints.unit or hints.currency or hints.scale)
                 series_unit = hints.unit

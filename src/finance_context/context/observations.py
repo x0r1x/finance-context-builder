@@ -6,7 +6,7 @@ import logging
 from collections.abc import Callable, Collection, Sequence
 from pathlib import Path
 
-from finance_context.context.assemble import _mixed_display, _resolved_hints
+from finance_context.context.assemble import _mixed_display, _resolved_hints, _section_unit
 from finance_context.context.copy_units import (
     _proven_sources,
     accepts_quote,
@@ -194,12 +194,18 @@ def _apply_report_scales(context, axes, selected, cell_cache: Path) -> None:
         if periods != [(a, p.col, p.row, p.period_key) for a in owner.axis_ids if a in axes
                        for p in axes[a].periods]:
             continue
-        units = block.report_units or [
+        section = None
+        for candidate in block.rows:
+            if candidate is local[0]:
+                break
+            section = _section_unit(candidate, section)
+        units = ([section] if section else block.report_units) or [
             text for ref in corners[key] if (text := caches.get(ref, {}).get("cached_value"))
             and is_block_unit_caption(text)
         ]
         if len(set(units)) == 1 and _resolved_hints(
-            local[0], report_unit=units[0], number_formats=formats[key],
+            local[0], section, report_unit=None if section else units[0],
+            number_formats=formats[key],
         ) == row.hints:
             captions[key] = units[0]
     for item, row in selected:
