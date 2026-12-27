@@ -93,7 +93,8 @@ def detect_params_block(
         body = {r: cells for r, cells in by_row.items() if r >= section}
         minimum = 1
     data_rows = _params_data_rows(
-        body, date1904, label_col, roles, header_rows, check_table, switches
+        body, date1904, label_col, roles, header_rows, check_table, switches,
+        indexed=bool(metadata),
     )
     content_rows = [row for row in data_rows if row.kind in {"fact", "helper"}]
     if len(content_rows) < minimum:
@@ -1131,6 +1132,8 @@ def _params_data_rows(
     header_rows: set[int],
     check_table: bool = False,
     switches: set[int] | None = None,
+    *,
+    indexed: bool = False,
 ) -> list[LayoutRow]:
     chosen = switches or set()
     out: list[LayoutRow] = []
@@ -1162,6 +1165,17 @@ def _params_data_rows(
         check_row = bool(_CHECK.search(label)) or check_table
         if row_n in chosen:
             kind = "flag"
+        elif (
+            indexed and not numeric_value
+            and any(roles.get(c["col"]) == "index" and _index_value(c, date1904) for c in cells)
+            and any(
+                roles.get(c["col"]) == "unit" and is_unit_text(_text(c, date1904))
+                for c in cells
+            )
+        ):
+            # A missing amount on a coded line must not turn its label
+            # into a section title for the following measures.
+            kind = "helper" if check_row else "fact"
         elif _is_section_label(label, numeric_value):
             kind = "abstract"
         elif not numeric_value:

@@ -517,3 +517,19 @@ def test_numeric_note_or_missing_label_cannot_reclassify_the_next_line(
         (f"H{r}", "2025", value) for r, value in enumerate(("137", "59", "73"), 6)
         if r != 7 or not missing_name
     ]
+
+
+@pytest.mark.parametrize("en", [False, True])
+def test_missing_amount_in_partial_report_is_not_a_section(tmp_path, en):
+    book = _report(en, "B", year_codes=True)
+    book.cells = [c for c in book.cells if c.addr != "H7"]
+    book.cells.append(_text("A2", "Q3 results" if en else "Итоги за 9 месяцев"))
+    rows = published_rows(tmp_path, book)
+    labels = ("Sales", "Expenses", "Rent") if en else ("Выручка", "Расходы", "Аренда")
+    facts = {row["label"]: row for row, _ in rows if row["label"] in labels}
+    assert facts[labels[1]]["kind"] == "fact"
+    assert facts[labels[2]]["label_path"] == facts[labels[0]]["label_path"]
+    assert sorted(
+        (o["source"]["cell"], o["period_id"], o["value"])
+        for _, series in rows for o in series if o["normalized_value"] is not None
+    ) == [("H6", "value", "137"), ("H8", "value", "73")]
