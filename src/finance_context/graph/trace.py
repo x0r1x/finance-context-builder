@@ -28,6 +28,32 @@ class TraceInputsChanged(RuntimeError):
     """A graph publication changed while the request was reading it."""
 
 
+def _stamp(path: Path) -> dict | None:
+    try:
+        payload = json.loads(path.read_text(encoding="utf-8"))
+    except FileNotFoundError:
+        return None
+    except (OSError, ValueError) as exc:
+        raise TraceInputsChanged from exc
+    if not isinstance(payload, dict):
+        raise TraceInputsChanged
+    return payload
+
+
+def _check_shared_edges(dest: Path, book: Path, available: bool) -> None:
+    """Check the published snapshot, not the settings of the current reader."""
+    graph = _stamp(dest / "graph" / "inputs.json")
+    ir = _stamp(book / "ir" / "compile.json")
+    if graph is None and (ir is None or "graph_inputs_required" not in ir):
+        # Reports predating per-session stamps can still use their legacy IR.
+        return
+    if not available or not graph or not ir:
+        raise TraceInputsChanged
+    schema = graph.get("schema_id")
+    if not isinstance(schema, str) or not schema or schema != ir.get("schema_id"):
+        raise TraceInputsChanged
+
+
 @dataclass(frozen=True, slots=True)
 class _TraceFile:
     path: Path
@@ -63,8 +89,10 @@ class TraceInputs:
     def capture(cls, dest: Path, book: Path) -> TraceInputs:
         edges = _TraceFile.capture(dest / "graph" / "edges.parquet")
         if edges.identity is None:
-            # Legacy reports can trace using the shared raw formula edges.
+            # Validate on capture and again on the consistent-read recheck,
+            # including conditional requests that skip the actual graph walk.
             edges = _TraceFile.capture(book / "ir" / "cell_edges.parquet")
+            _check_shared_edges(dest, book, edges.identity is not None)
         return cls(
             cells=_TraceFile.capture(book / "ir" / "cells.parquet"),
             index=_TraceFile.capture(dest / "graph" / "index.parquet"),
@@ -176,8 +204,8 @@ def trace_graph(
         )
 
     for _ in range(TRACE_READ_ATTEMPTS):
-        inputs = TraceInputs.capture(dest_dir, book)
         try:
+            inputs = TraceInputs.capture(dest_dir, book)
             return inputs.read_consistently(dest_dir, book, lambda inputs=inputs: walk(inputs))
         except TraceInputsChanged:
             continue

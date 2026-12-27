@@ -1,24 +1,62 @@
 from __future__ import annotations
 
+import json
 from pathlib import Path
 
-from finance_context.app.publisher import STAGE_ORDER
+from finance_context.app.publisher import STAGE_ORDER, stamped_stages
+from finance_context.formulas.stage import compile_schema_id, ir_is_current
+from finance_context.settings import Settings
+from finance_context.store.fs import write_json
 
 _PUBLISHED = (
     "context/context.json",
     "context/context.md",
     "context/context.md.renderer",
 )
-_GRAPH = (
+_GRAPH_INPUTS = "graph/inputs.json"
+GRAPH_FILES = (
     "graph/graph.json",
     "graph/graph.md",
+    "graph/index.parquet",
+    "graph/edges.parquet",
+)
+_GRAPH = (
+    _GRAPH_INPUTS,
+    *GRAPH_FILES,
     "graph-edges.json",
     "graph-dangling.json",
     "formulas.json",
 )
-_GRAPH_IR = ("graph/index.parquet", "graph/edges.parquet")
 _FORMULA_IR = ("cells.parquet", "edges.parquet", "cell_edges.parquet", "compile.json")
 _RAW = ("cells.parquet", "cell_presence.parquet", "workbook.json")
+
+
+def _graph_inputs(job_id: str, settings: Settings) -> dict[str, str]:
+    stages = stamped_stages()
+    return {
+        "job_id": job_id,
+        "schema_id": compile_schema_id(settings),
+        "compile": stages["compile"],
+        "layout": stages["layout"],
+    }
+
+
+def commit_graph_inputs(dest: Path, job_id: str, settings: Settings) -> None:
+    """Local to the session. Only commit after all graph files have been written."""
+    write_json(dest / _GRAPH_INPUTS, _graph_inputs(job_id, settings))
+
+
+def graph_is_current(dest: Path, book: Path, job_id: str, settings: Settings) -> bool:
+    """Another session can refresh shared IR while this session is interrupted."""
+    try:
+        inputs = json.loads((dest / _GRAPH_INPUTS).read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        return False
+    return (
+        inputs == _graph_inputs(job_id, settings)
+        and all((dest / name).is_file() for name in GRAPH_FILES)
+        and ir_is_current(book, settings)
+    )
 
 
 def clear_downstream_artifacts(
@@ -50,8 +88,6 @@ def clear_downstream_artifacts(
             (dest / name).unlink(missing_ok=True)
     if reached("graph"):
         for name in _GRAPH:
-            (dest / name).unlink(missing_ok=True)
-        for name in _GRAPH_IR:
             (dest / name).unlink(missing_ok=True)
     clear_shared_artifacts(book, normalized)
     if drop_meta:

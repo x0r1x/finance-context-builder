@@ -266,8 +266,8 @@ def _observations(
         return cached_json(read(inputs), etag)
 
     for _ in range(TRACE_READ_ATTEMPTS):
-        inputs = ObservationInputs.capture(dest, book, with_trace=bool(precedent_depth))
         try:
+            inputs = ObservationInputs.capture(dest, book, with_trace=bool(precedent_depth))
             return inputs.read_consistently(
                 dest, book, lambda inputs=inputs: respond(inputs)
             )

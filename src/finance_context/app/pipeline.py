@@ -10,6 +10,12 @@ from contextlib import contextmanager
 from pathlib import Path
 
 from finance_context.adapters.soffice import SofficeConverter
+from finance_context.app.artifacts import (
+    GRAPH_FILES,
+    clear_downstream_artifacts,
+    commit_graph_inputs,
+    graph_is_current,
+)
 from finance_context.app.job_clock import process_mono_start
 from finance_context.app.publisher import build_commit, publisher_stamp, stamped_stages
 from finance_context.app.shared_cache import (
@@ -86,12 +92,6 @@ _BUSY_TIMEOUT_MARGIN_SEC = 2.0
 _PARSE_SAVED = ("raw/cells.parquet", "raw/cell_presence.parquet", "raw/workbook.json")
 _COMPILE_SAVED = ("ir/cells.parquet", "ir/edges.parquet", "ir/cell_edges.parquet")
 _LAYOUT_SAVED = ("layout/layout.json",)
-_GRAPH_SAVED = (
-    "graph/graph.json",
-    "graph/graph.md",
-    "graph/index.parquet",
-    "graph/edges.parquet",
-)
 _BUILD_SAVED = ("context/context.json",)
 _RENDER_SAVED = ("context/context.md",)
 _REUSE_SAVED = (
@@ -191,6 +191,11 @@ class Pipeline:
         book.mkdir(parents=True, exist_ok=True)
         context_path = dest_dir / "context" / "context.json"
         markdown_path = dest_dir / "context" / "context.md"
+        # Decide before both the finished-document and the interrupted-graph fast paths.
+        if not graph_is_current(dest_dir, book, job_id, self.settings):
+            clear_downstream_artifacts(
+                dest_dir, stale_from="graph", shared=shared_dir, drop_meta=False
+            )
         if context_path.is_file() and markdown_path.is_file():
             if self.settings.minio_configured() and publish_generation_pending(dest_dir):
                 export_warning = export_succeeded_book(
@@ -303,6 +308,10 @@ class Pipeline:
             _stage_reused("parse", root=book, saved=_PARSE_SAVED)
         set_stage("compile")
         if not ir_is_current(book):
+            # Drop dependent files before the new IR stamp can survive an interrupted run.
+            clear_downstream_artifacts(
+                dest_dir, stale_from="layout", shared=shared_dir, drop_meta=False
+            )
             profile: dict[str, int] = {}
             with _stage(
                 "compile",
@@ -359,12 +368,7 @@ class Pipeline:
         workbook_meta = json.loads((book / "raw" / "workbook.json").read_text(encoding="utf-8"))
         status = _final_status()
         set_stage("graph", status="running")
-        # graph.json can outlive graph/edges.parquet (a publisher change drops the parquet).
-        # Trace walks that file, so a missing parquet has to be rebuilt.
-        if (
-            not (dest_dir / "graph" / "graph.json").is_file()
-            or not (dest_dir / "graph" / "edges.parquet").is_file()
-        ):
+        if not (dest_dir / "graph" / "graph.json").is_file():
             graph_profile = {
                 "cells": cell_count,
                 "edges": edge_count,
@@ -377,7 +381,7 @@ class Pipeline:
             with _stage(
                 "graph",
                 root=dest_dir,
-                saved=_GRAPH_SAVED,
+                saved=GRAPH_FILES,
                 counts=graph_profile,
                 settings=self.settings,
             ):
@@ -389,11 +393,12 @@ class Pipeline:
                     book_dir=book,
                     settings=self.settings,
                 )
+                commit_graph_inputs(dest_dir, job_id, self.settings)
             layout = Layout.model_validate_json(
                 (book / "layout" / "layout.json").read_text(encoding="utf-8")
             )
         else:
-            _stage_reused("graph", root=dest_dir, saved=_GRAPH_SAVED)
+            _stage_reused("graph", root=dest_dir, saved=GRAPH_FILES)
             payload = json.loads((dest_dir / "graph" / "graph.json").read_text(encoding="utf-8"))
             unexpected = sum(
                 1 for c in payload.get("cycles") or [] if c.get("class") == "unexpected"

@@ -8,6 +8,7 @@ from pathlib import Path
 from finance_context.excel.a1 import format_addr, parse_addr
 from finance_context.formulas.csr import (
     SheetUsage,
+    active_range_cap,
     active_range_node_min_cells,
     canonical_sheets,
     expand_cell_edges,
@@ -28,6 +29,7 @@ from finance_context.memory import load_presence, trim_process_heap, usage_from_
 from finance_context.settings import Settings
 from finance_context.store.fs import (
     RowGroupWriter,
+    atomic_write_bytes,
     read_parquet,
     write_json,
     write_parquet,
@@ -99,6 +101,10 @@ def compile_workbook(
     chosen = settings if isinstance(settings, Settings) else Settings()
     meta = json.loads((dest_dir / "raw" / "workbook.json").read_text(encoding="utf-8"))
     engine = FormulaEngine(locale_hint=meta.get("locale_hint"))
+    # An absent stamp is a valid legacy fallback. Publish an incomplete stamp
+    # before replacing any parquet so even a legacy reader path fails closed.
+    stamp = dest_dir / "ir" / "compile.json"
+    atomic_write_bytes(stamp, b'{"graph_inputs_required":true}\n')
     raw_path = dest_dir / "raw" / "cells.parquet"
     spill: Path | None = None
     if chosen.parse_streaming:
@@ -177,8 +183,12 @@ def compile_workbook(
         if spill is not None:
             spill.unlink(missing_ok=True)
     write_json(
-        dest_dir / "ir" / "compile.json",
-        {"schema_id": compile_schema_id(), "files": list(COMPILE_FILES)},
+        stamp,
+        {
+            "schema_id": compile_schema_id(),
+            "files": list(COMPILE_FILES),
+            "graph_inputs_required": True,
+        },
         stream=chosen.json_stream,
     )
     if spill is None:
@@ -472,21 +482,23 @@ def _release_parsed(
     return release
 
 
-def compile_schema_id() -> str:
+def compile_schema_id(settings: Settings | None = None) -> str:
     names = [
         name
         for columns in (IR_CELL_COLUMNS, IR_EDGE_COLUMNS, IR_CELL_EDGE_COLUMNS)
         for name, _dtype in columns
     ]
-    # RANGE_NODE_MIN_CELLS decides which ranges compile to one node edge, so IR
-    # compiled under another threshold is stale.
-    node_min = f"range-node-min={active_range_node_min_cells()}"
-    # Прежняя версия сохраняла разное написание цели в двух списках рёбер.
-    payload = "\n".join([*names, "name-edges-2", "range-nodes-2", node_min])
+    # POST checks freshness outside the compiler's job-local settings.
+    node_min = settings.range_node_min_cells if settings else active_range_node_min_cells()
+    cap = settings.range_expand_cap if settings else active_range_cap()
+    payload = "\n".join([
+        *names, "name-edges-3", "range-nodes-2", "omitted-args-4",
+        f"range-node-min={node_min}", f"range-expand-cap={cap}",
+    ])
     return hashlib.sha256(payload.encode()).hexdigest()
 
 
-def ir_is_current(dest_dir: Path) -> bool:
+def ir_is_current(dest_dir: Path, settings: Settings | None = None) -> bool:
     ir = dest_dir / "ir"
     if not all((ir / name).is_file() for name in COMPILE_FILES):
         return False
@@ -495,13 +507,14 @@ def ir_is_current(dest_dir: Path) -> bool:
         return False
     try:
         payload = json.loads(path.read_text(encoding="utf-8"))
-    except (OSError, json.JSONDecodeError):
+    except (OSError, ValueError):
         return False
     if not isinstance(payload, dict):
         return False
-    return payload.get("schema_id") == compile_schema_id() and list(
-        payload.get("files") or []
-    ) == list(COMPILE_FILES)
+    return (
+        payload.get("schema_id") == compile_schema_id(settings)
+        and payload.get("files") == list(COMPILE_FILES)
+    )
 
 
 class EdgeCount:
