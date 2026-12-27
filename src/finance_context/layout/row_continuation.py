@@ -36,21 +36,20 @@ _SCENARIO = searcher(
 _METHOD = searcher(
     (
         "метод", "методика", "способ", "подход", "методология", "формула", "правило",
-        "принцип", "база", "основа", "method", "methodology", "approach", "formula",
-        "rule", "basis",
+        "принцип", "база", "основа", "порядок", "процедура", "алгоритм", "механизм",
+        "method", "methodology", "approach", "formula", "rule", "basis", "procedure",
+        "algorithm", "technique",
     )
 )
 _CALCULATION = searcher(
     (
         # Singular расчёта describes a calculation. The plural расчётов
         # can describe settlements, a business dimension of its own.
-        "расчёта", "вычисления", "прогноз", "прогнозирование", "индексации", "оценка",
-        "оценке", "оценки", "forecast", "projection", "calculation", "estimation",
-        "valuation", "pricing", "indexation",
+        "расчёта", "расчётный", "вычисления", "прогноз", "прогнозирование", "планирование",
+        "индексации", "оценка", "оценке", "оценки", "forecast", "projection", "calculation",
+        "calculating", "estimation", "estimating", "valuation", "pricing", "indexation",
+        "planning",
     )
-)
-_SCENARIO_QUALIFIER = searcher(
-    ("базовый", "альтернативный", "основной", "base", "baseline", "alternative")
 )
 _PARTY = searcher(
     (
@@ -181,40 +180,42 @@ def needs_owner_check(label):
     )
 
 
-def _calculation_field(label):
-    """The field must describe *how* values are calculated, not what they measure.
+def _subject(words):
+    """Find the head of the first noun phrase in a field caption."""
+    if not words or "не" in words or "not" in words:
+        return ""
+    if words[0].isascii():
+        # In "A by B" and "A for B" the subject is the last word of A.
+        for i, word in enumerate(words):
+            if word in {"by", "of", "for", "to", "in", "on", "from", "with", "using"}:
+                return words[i - 1] if i else ""
+        return words[-1]
+    # Russian captions typically place the noun before its complements.
+    # Skip leading adjectival modifiers, e.g. «базовый сценарий».
+    for word in words[:-1]:
+        if not re.search(r"(?:ый|ой|ий|ая|яя|ое|ее|ые|ие)$", word):
+            return word
+    return words[-1]
 
-    Require both the kind of rule and its mathematical scope. An extra
-    subject, e.g. a measure broken down by method, names another table.
-    """
-    return bool(
-        _METHOD.search(label)
-        and _CALCULATION.search(label)
-        and all(
-            w in {"для", "к", "of", "for", "to", "the"}
-            or _METHOD.search(w)
-            or _CALCULATION.search(w)
-            for w in re.findall(r"[^\W_]+", label.casefold())
-        )
-    )
+
+def _calculation_field(label):
+    """A calculation rule may name its target. A breakdown by rule names a measure."""
+    subject = _subject(re.findall(r"[^\W_]+", label.casefold()))
+    return bool(_METHOD.search(subject) and _CALCULATION.search(label))
 
 
 def _scenario_title(title):
     """A scenario alone can span a forecast. A named report has its own scope."""
-    return bool(
-        _SCENARIO.search(title)
-        and all(
-            _SCENARIO.search(w) or _SCENARIO_QUALIFIER.search(w)
-            for w in re.findall(r"[^\W_]+", title)
-        )
-    )
+    words = re.findall(r"[^\W_]+", title.casefold())
+    subject = _subject(words)
+    return bool(subject and subject == words[-1] and _SCENARIO.search(subject))
 
 
 def _annotation_caption(header, band, rows, date1904):
     """An inferred field may be descriptive if the local measure fields are unused."""
     captions = _stub_captions(header, band, date1904)
     label = captions.get(header.label, "")
-    if not _calculation_field(label):
+    if not _calculation_field(label) or names_currency(label):
         return None
     fields = set(header.unit_cols) | {
         col for col, text in captions.items() if is_one_time_header(text)
@@ -264,12 +265,15 @@ def row_continuation(left, right, band, rows, date1904, *, previous=()):
     attributes = _contract_attributes(right, band, date1904, titles)
     # A neutral scenario banner may be merged across the stub and dates.
     # It neither names a measure nor proves that the amounts continue.
-    annotation = (
-        not right.declared
-        and not attributes
-        and all(_scenario_title(t) for t in titles)
-        and _annotation_caption(right, band, rows, date1904) is not None
-    )
+    annotation = None
+    if not right.declared and not attributes and all(_scenario_title(t) for t in titles):
+        annotation = _annotation_caption(right, band, rows, date1904)
+        if annotation:
+            # A period mentioned in the calculation instructions is not
+            # a unit declaration. A currency or a rate is material.
+            local = parse_measure(label=annotation)
+            if local.currency or local.scale or local.unit in {"ratio", "rate"}:
+                return False
     if not annotation and (right.unit_cols or not (right.declared or right.enclosed)):
         return False
     # For an ordinary repeated stub the evidence is in the body. A

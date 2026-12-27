@@ -325,6 +325,8 @@ def test_independent_calendar_keeps_its_local_names(en, shift, variant):
         ("Комиссии по способам оплаты", "Fees by payment method", False),
         ("Комиссии по каналам оплаты", "Fees by payment channel", False),
         ("Сборы по методам оценки", "Fees by valuation method", False),
+        ("Тарифы по формулам расчёта", "Tariffs by calculation formula", False),
+        ("Не формула прогноза", "Not a forecast formula", False),
         ("Метод расчётов", "Settlement method", False),
         ("Формула прогноза", "Forecast formula", True),
         ("Методика прогноза", "Forecast method", True),
@@ -415,3 +417,39 @@ def test_partial_breakdown_does_not_lend_the_source_unit_to_an_unnamed_row(
         name, obs = facts[addr(col, 5)]
         assert name == label and obs.row_key != facts[addr(3, 5)][1].row_key
         assert (obs.value, obs.normalized_value, obs.unit.currency) == (value, value, None)
+
+
+@pytest.mark.parametrize("en,shift", [(False, 8), (True, 2)])
+@pytest.mark.parametrize("filled", [False, True])
+@pytest.mark.parametrize(
+    "ru,english",
+    [
+        ("Формула расчета показателя", "Calculation formula for the metric"),
+        ("Порядок расчёта", "Calculation procedure"),
+        ("Алгоритм прогнозирования затрат", "Cost forecasting algorithm"),
+        ("Методика расчёта на следующий год", "Methodology for calculating next year's amount"),
+        ("Ежегодное правило индексации", "Annual indexation rule"),
+    ],
+)
+def test_calculation_field_can_describe_its_target_and_scenario(en, shift, filled, ru, english):
+    cells, names, addr = _linked_calendars(en, shift, "both", filled)
+    source = {c["addr"]: c for c in cells}
+    source[addr(7, 3)]["cached_value"] = english if en else ru
+    for title in (
+        None,
+        "Forecast scenario" if en else "Прогнозный сценарий",
+        "Downside case" if en else "Пессимистичный сценарий",
+    ):
+        banner = [_c("Model", addr(7, 1), title)] if title else []
+        facts, warnings = _observed([*banner, *cells])
+        assert not warnings and len(facts) == 8
+        for row, values in enumerate(((40, 44), (23, 27)), 5):
+            left = facts[addr(3, row)][1]
+            for offset, value in enumerate(values):
+                label, obs = facts[addr(11 + offset, row)]
+                assert (label, obs.row_key, obs.period_id) == (
+                    names[row - 5], left.row_key, str(2027 + offset),
+                )
+                assert (obs.value, obs.normalized_value, obs.unit.currency) == (
+                    str(value), str(1000 * value), "RUB",
+                )
