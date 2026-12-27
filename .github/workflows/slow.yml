@@ -2,9 +2,22 @@ name: slow
 
 on:
   workflow_dispatch:
+    inputs:
+      compatibility_shas:
+        description: 'Also test with these commits from this repository (full SHAs, space-separated)'
+        required: false
+        type: string
+
+permissions:
+  contents: read
 
 jobs:
   test:
+    name: ${{ matrix.combined && 'test (combined)' || 'test' }}
+    strategy:
+      fail-fast: false
+      matrix:
+        combined: ${{ fromJSON(inputs.compatibility_shas && '[false,true]' || '[false]') }}
     runs-on: ubuntu-latest
     services:
       redis:
@@ -20,6 +33,22 @@ jobs:
       REDIS_URL: redis://127.0.0.1:6379/0
     steps:
       - uses: actions/checkout@v4
+        with:
+          fetch-depth: ${{ matrix.combined && '0' || '1' }}
+          persist-credentials: false
+      - name: Combine published commits locally
+        if: matrix.combined
+        env:
+          COMMITS: ${{ inputs.compatibility_shas }}
+        run: |
+          [[ "$COMMITS" =~ ^[0-9a-f]{40}(\ [0-9a-f]{40})*$ ]]
+          read -ra commits <<< "$COMMITS"
+          for sha in "${commits[@]}"; do
+            test -n "$(git branch -r --contains "$sha" --list 'origin/*')"
+            git -c user.name=CI -c user.email=ci@example.invalid merge --no-edit --no-ff "$sha"
+          done
+          git diff --exit-code "$GITHUB_SHA" HEAD -- tests/synthetic tests/fixtures/synthetic
+          git rev-parse 'HEAD^{tree}'
       - uses: astral-sh/setup-uv@v5
       - run: uv python install 3.12
       - run: uv sync --frozen

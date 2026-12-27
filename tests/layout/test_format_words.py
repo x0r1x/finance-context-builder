@@ -23,6 +23,16 @@ def test_quarter_inflection_is_the_listed_ending() -> None:
     assert accepts(QUARTER_LABEL_WORDS, "квартального")
 
 
+def test_closed_forms_preserve_exact_entries_and_only_one_listed_ending() -> None:
+    words = ("Комментарий", "счёт", "rate", "план выплат", "тыс.", "...")
+    for word in ("комментариями", "Комментарию.", ".СЧЕТА", "rates", "план выплат", "тыс"):
+        assert accepts(words, word)
+    for word in ("комментариямиа", "расчёт", "rateses", "план выплаты", "тыса", "."):
+        assert not accepts(words, word)
+    assert not accepts(("квартир",), "квартира")
+    assert accepts(("квартир", "квартира"), "квартира")
+
+
 def test_month_cases_map_to_the_month_number() -> None:
     months = month_numbers()
     assert months["января"] == 1

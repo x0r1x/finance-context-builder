@@ -19,7 +19,6 @@ from finance_context.layout.format_words import (
     YEAR_WORDS,
     accepts,
     blocked_surface,
-    matches_entry,
     month_numbers,
     pattern,
     searcher,
@@ -186,18 +185,21 @@ def _collapse_header(text: str | None) -> str | None:
     if text is None:
         return None
     raw = unicodedata.normalize("NFKC", str(text))
-    raw = raw.replace("Ё", "Е").replace("ё", "е").replace("\xa0", " ")
-    raw = re.sub(r"\s+", " ", raw).strip()
+    raw = " ".join(raw.replace("Ё", "Е").replace("ё", "е").split())
     if not raw:
         return None
+    if " " not in raw:
+        return raw
     raw = _join_digits_inside_one_number(raw)
     return _MARKER_GLUE.sub(r"\1\2", raw)
 
 
 def normalize_header(text: str | None) -> str | None:
+    if isinstance(text, str) and text.isascii() and text.isdigit():
+        return text
     raw = _collapse_header(text)
-    if not raw:
-        return None
+    if not raw or _HAS_DIGIT.search(raw) is None:
+        return raw
     return " ".join(_fold_period_token(token) for token in raw.split(" "))
 
 
@@ -235,7 +237,7 @@ def _has_two_short_dates(text: str) -> bool:
 
 def _fold_period_token(token: str) -> str:
     """Fold Н/H, А/A, Р/P, Е/E and the other lookalike pairs on a period code."""
-    if _ORDINAL_TOKEN.match(token) or not re.search(r"\d", token):
+    if token.isdecimal() or _HAS_DIGIT.search(token) is None or _ORDINAL_TOKEN.match(token):
         return token
     letters = [char for char in token if char.isalpha()]
     if not letters:
@@ -261,14 +263,12 @@ _CLASSIFY_CACHE = 1 << 16
 _CLASSIFY_CACHED_LEN = 40
 
 
+_UNSTABLE_LETTER = re.compile(r"[^\x00-\x7f\u0400-\u04ff]")
+
+
 def _stable_letters(text: str) -> bool:
     """ASCII plus Cyrillic. NFKC does not change those, so the word split is final."""
-    for char in text:
-        code = ord(char)
-        if code < 128 or 0x0400 <= code <= 0x04FF:
-            continue
-        return False
-    return True
+    return _UNSTABLE_LETTER.search(text) is None
 
 
 def _too_many_outside_words(text: str) -> bool:
@@ -391,7 +391,7 @@ def classify_header(text: str | None) -> PeriodHit | None:
 
 def _match_header(raw: str) -> PeriodHit | None:
     """One normalized header. ``_classify`` stores the short ones."""
-    if any(matches_entry(raw, entry) for entry in STUB_WORDS):
+    if accepts(STUB_WORDS, raw):
         return PeriodHit(kind="stub", period_key="stub", explicit_role=True)
     return _one_calendar(raw)
 
