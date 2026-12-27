@@ -316,3 +316,102 @@ def test_independent_calendar_keeps_its_local_names(en, shift, variant):
             assert o.unit.currency == ("EUR" if variant == "unit" else None)
     if variant == "payment":
         assert facts[addr(9, 8)][1].period_id == "value"
+
+
+@pytest.mark.parametrize("en,shift", [(False, 1), (True, 7)])
+@pytest.mark.parametrize(
+    "ru,english,continues",
+    [
+        ("Комиссии по способам оплаты", "Fees by payment method", False),
+        ("Комиссии по каналам оплаты", "Fees by payment channel", False),
+        ("Сборы по методам оценки", "Fees by valuation method", False),
+        ("Метод расчётов", "Settlement method", False),
+        ("Формула прогноза", "Forecast formula", True),
+        ("Методика прогноза", "Forecast method", True),
+        ("Правило расчета", "Calculation rule", True),
+        ("Подход к оценке", "Valuation approach", True),
+    ],
+)
+def test_field_subject_separates_dimensions_from_calculations(en, shift, ru, english, continues):
+    # Keep both the formula and the populated fields identical when changing
+    # the heading. A dependency alone does not carry the unit across the gap.
+    cells, names, addr = _linked_calendars(en, shift, "none", True)
+    right_names = ("Fixed", "Variable") if en else ("Фиксированный", "Переменный")
+    source = {c["addr"]: c for c in cells}
+    source[addr(7, 3)]["cached_value"] = english if en else ru
+    for row, name in enumerate(right_names, 5):
+        source[addr(7, row)]["cached_value"] = name
+    facts, warnings = _observed(cells)
+    assert not warnings
+    assert set(facts) == {addr(c, r) for c in (3, 4, 11, 12) for r in (5, 6)}
+    for row, values in enumerate(((35, 38, 40, 44), (18, 21, 23, 27)), 5):
+        first = facts[addr(3, row)][1]
+        right = facts[addr(11, row)][1]
+        assert (first.row_key == right.row_key) is continues
+        for i, col in enumerate((3, 4, 11, 12)):
+            label, obs = facts[addr(col, row)]
+            original = i < 2 or continues
+            assert label == (names if original else right_names)[row - 5]
+            assert obs.row_key == (first if original else right).row_key
+            assert obs.timeline.axis_id == f"Model!r{3 + shift}c{(3 if i < 2 else 11) + shift}"
+            assert (obs.period_id, obs.value, obs.value_status) == (
+                str(2025 + i), str(values[i]), "cached",
+            )
+            assert (obs.unit.currency, obs.scale_factor, obs.normalized_value) == (
+                ("RUB", 1000, str(1000 * values[i])) if original else (None, None, str(values[i]))
+            )
+
+
+@pytest.mark.parametrize("en,shift", [(False, 0), (True, 5)])
+@pytest.mark.parametrize("merged", [False, True])
+@pytest.mark.parametrize("separate", [False, True])
+def test_title_scope_over_partly_filled_calculation_field(en, shift, merged, separate):
+    cells, names, addr = _linked_calendars(en, shift, "both", False)
+    title = "Forecast" if en else "Прогноз"
+    if separate:
+        title += " of provisions" if en else " резервов"
+    banner = _c("Model", addr(7, 1), title)
+    if merged:
+        banner["merge_end_col"] = 12 + shift
+    facts, warnings = _observed([banner, *cells])
+    expected = {addr(c, r) for c in (3, 4, 11, 12) for r in (5, 6)}
+    if separate:
+        # No row name in the second line of the separate report.
+        expected -= {addr(11, 6), addr(12, 6)}
+        assert any("Model!" + addr(11, 6) in warning for warning in warnings)
+    else:
+        assert not warnings
+    assert set(facts) == expected
+    for row in (5,) if separate else (5, 6):
+        for col, year in ((11, 2027), (12, 2028)):
+            label, obs = facts[addr(col, row)]
+            assert (obs.row_key == facts[addr(3, row)][1].row_key) is not separate
+            assert obs.period_id == str(year)
+            if separate:
+                assert label == ("Indexation" if en else "Индексация")
+                assert obs.unit.currency is None
+            else:
+                assert label == names[row - 5] and obs.scale_factor == 1000
+
+
+@pytest.mark.parametrize("en,shift", [(False, 3), (True, 0)])
+@pytest.mark.parametrize("fields", ["none", "both"])
+@pytest.mark.parametrize("method", [False, True])
+def test_partial_breakdown_does_not_lend_the_source_unit_to_an_unnamed_row(
+    en, shift, fields, method
+):
+    cells, _, addr = _linked_calendars(en, shift, fields, False)
+    source = {c["addr"]: c for c in cells}
+    field = "Collections by channel" if en else "Сборы по каналам"
+    if method:
+        field = "Collections by settlement method" if en else "Сборы по способам расчётов"
+    label = "Online transfers" if en else "Онлайн-переводы"
+    source[addr(7, 3)]["cached_value"] = field
+    source[addr(7, 5)]["cached_value"] = label
+    facts, warnings = _observed(cells)
+    assert set(facts) == {addr(c, r) for c in (3, 4) for r in (5, 6)} | {addr(11, 5), addr(12, 5)}
+    assert any("Model!" + addr(11, 6) in warning for warning in warnings)
+    for col, value in ((11, "40"), (12, "44")):
+        name, obs = facts[addr(col, 5)]
+        assert name == label and obs.row_key != facts[addr(3, 5)][1].row_key
+        assert (obs.value, obs.normalized_value, obs.unit.currency) == (value, value, None)

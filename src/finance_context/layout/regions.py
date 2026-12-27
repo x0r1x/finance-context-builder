@@ -16,11 +16,15 @@ from typing import NamedTuple
 from finance_context.layout.cells import _is_number, _populated, _text
 from finance_context.layout.one_time import is_one_time_header
 from finance_context.layout.periods import classify_header
-from finance_context.layout.row_continuation import _forward_calendar, body_name, row_continuation
+from finance_context.layout.row_continuation import (
+    _forward_calendar,
+    body_name,
+    needs_owner_check,
+    row_continuation,
+)
 from finance_context.layout.rows import (
     _DEFAULT_NAME_HEADERS,
     _caption_role,
-    _is_category_field,
     _is_name_header,
     _label_piece,
 )
@@ -322,8 +326,11 @@ def _calendar_stubs(head, captioned, by_row, rows, end, date1904):
         # its rows. If periods restart, missing names must not cause a
         # second amount to be silently attached to the original period.
         prior = head._replace(values=tuple(left))
-        category = _is_category_field(_text(cell, date1904) or "")
-        if category or not _forward_calendar(prior, probe, by_row, date1904):
+        # A named dimension and a possible calculation field both need
+        # the same ownership check for a sparse or a complete body.
+        if needs_owner_check(_text(cell, date1904) or "") or not _forward_calendar(
+            prior, probe, by_row, date1904
+        ):
             if _body(probe, by_row, rows, end, date1904):
                 yield right[0], col
             continue

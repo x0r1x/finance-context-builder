@@ -34,7 +34,23 @@ _SCENARIO = searcher(
     )
 )
 _METHOD = searcher(
-    ("метод", "методика", "способ", "подход", "методология", "method", "methodology", "approach")
+    (
+        "метод", "методика", "способ", "подход", "методология", "формула", "правило",
+        "принцип", "база", "основа", "method", "methodology", "approach", "formula",
+        "rule", "basis",
+    )
+)
+_CALCULATION = searcher(
+    (
+        # Singular расчёта describes a calculation. The plural расчётов
+        # can describe settlements, a business dimension of its own.
+        "расчёта", "вычисления", "прогноз", "прогнозирование", "индексации", "оценка",
+        "оценке", "оценки", "forecast", "projection", "calculation", "estimation",
+        "valuation", "pricing", "indexation",
+    )
+)
+_SCENARIO_QUALIFIER = searcher(
+    ("базовый", "альтернативный", "основной", "base", "baseline", "alternative")
 )
 _PARTY = searcher(
     (
@@ -156,11 +172,49 @@ def _header_band(left, right, band, rows):
     )
 
 
+def needs_owner_check(label):
+    """Even a partly filled dimension can own amounts between two calendars."""
+    return bool(
+        _is_category_field(label)
+        or _METHOD.search(label)
+        or re.search(r"\w\s+(?:по|by)\s+\w", label.casefold())
+    )
+
+
+def _calculation_field(label):
+    """The field must describe *how* values are calculated, not what they measure.
+
+    Require both the kind of rule and its mathematical scope. An extra
+    subject, e.g. a measure broken down by method, names another table.
+    """
+    return bool(
+        _METHOD.search(label)
+        and _CALCULATION.search(label)
+        and all(
+            w in {"для", "к", "of", "for", "to", "the"}
+            or _METHOD.search(w)
+            or _CALCULATION.search(w)
+            for w in re.findall(r"[^\W_]+", label.casefold())
+        )
+    )
+
+
+def _scenario_title(title):
+    """A scenario alone can span a forecast. A named report has its own scope."""
+    return bool(
+        _SCENARIO.search(title)
+        and all(
+            _SCENARIO.search(w) or _SCENARIO_QUALIFIER.search(w)
+            for w in re.findall(r"[^\W_]+", title)
+        )
+    )
+
+
 def _annotation_caption(header, band, rows, date1904):
     """An inferred field may be descriptive if the local measure fields are unused."""
     captions = _stub_captions(header, band, date1904)
     label = captions.get(header.label, "")
-    if not label or _is_category_field(label) or is_one_time_header(label):
+    if not _calculation_field(label):
         return None
     fields = set(header.unit_cols) | {
         col for col, text in captions.items() if is_one_time_header(text)
@@ -187,8 +241,7 @@ def row_continuation(left, right, band, rows, date1904, *, previous=()):
     # The immediate neighbour establishes adjacency and calendar order.
     # The first band retains the row name and unit across repeated stubs.
     owner = previous[0] if previous else left
-    inferred = not (right.declared or right.enclosed)
-    if not left.declared or (right.unit_cols and not inferred):
+    if not left.declared:
         return False
     if not _header_band(left, right, band, rows) or not _forward_calendar(
         left, right, band, date1904
@@ -209,18 +262,22 @@ def row_continuation(left, right, band, rows, date1904, *, previous=()):
                 if isinstance(title, str) and not c.get("hidden"):
                     titles.append(title)
     attributes = _contract_attributes(right, band, date1904, titles)
-    # An unscoped attribute before empty payment/unit fields has no
-    # schema of its own. Still require the stronger, multi-row formula
-    # proof below. An explicit name, category or local title takes priority.
-    caption = _annotation_caption(right, band, rows, date1904) if inferred else None
-    if inferred and (titles or not caption):
+    # A neutral scenario banner may be merged across the stub and dates.
+    # It neither names a measure nor proves that the amounts continue.
+    annotation = (
+        not right.declared
+        and not attributes
+        and all(_scenario_title(t) for t in titles)
+        and _annotation_caption(right, band, rows, date1904) is not None
+    )
+    if not annotation and (right.unit_cols or not (right.declared or right.enclosed)):
         return False
     # For an ordinary repeated stub the evidence is in the body. A
     # separate local title or a bespoke field needs the stronger proof.
     aligned = right.declared and not attributes and (
         not right.enclosed or any(_SCENARIO.search(t) for t in titles)
     )
-    if not aligned and not inferred and not any(
+    if not aligned and not annotation and not any(
         not c.get("hidden")
         and isinstance(c.get("cached_value"), str)
         and int(c["col"]) <= owner.label
@@ -234,7 +291,6 @@ def row_continuation(left, right, band, rows, date1904, *, previous=()):
     if not attributes and any(m.unit for m in measures):
         return False
     seen_names = set()
-    fully_named = True
     for r in rows:
         if r <= max(left.row, right.row):
             continue
@@ -255,9 +311,7 @@ def row_continuation(left, right, band, rows, date1904, *, previous=()):
         # Once it names a measured row, even a direct same-row reference
         # expresses a dependency between two independently named measures.
         local_name = body_name(right, band[r], date1904)
-        if not local_name:
-            fully_named = False
-        if local_name and not attributes and not inferred:
+        if local_name and not attributes and not annotation:
             return False
         # A caption does not turn currency or scale into neutral metadata.
         # Only a scoped contract currency can belong to the counterparty.
@@ -332,9 +386,4 @@ def row_continuation(left, right, band, rows, date1904, *, previous=()):
                 return False
             rooted.add(int(c["col"]))
         seen_names.add(name)
-    # Complete local names normally indicate another table, even when
-    # every amount references the same row. A calculation method describes
-    # the formula instead, and can be filled in on every forecast row.
-    if caption and fully_named and not _METHOD.search(caption):
-        return False
     return bool(seen_names) if aligned else len(seen_names) > 1
