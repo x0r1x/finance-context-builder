@@ -2448,14 +2448,20 @@ def test_pair_publication(tmp_path: Path, stream: bool, monkeypatch: pytest.Monk
         key = rows["Копия котировки"]["row_key"]
         uri = f"/v1/context-jobs/{_JOB}/observations"
         params = {"row_key": key}
-        with monkeypatch.context() as old:
-            old.setattr(slices, "_OBSERVATION_REPRESENTATION_VERSION", 15)
-            previous = client.get(uri, params=params).headers["etag"]
-        response = client.get(uri, params=params, headers={"If-None-Match": previous})
-        assert response.status_code == 200
-        current = response.headers["etag"]
-        assert current != previous
-        assert client.get(uri, params=params, headers={"If-None-Match": current}).status_code == 304
+        for version in (15, 17, 18):
+            with monkeypatch.context() as old:
+                old.setattr(slices, "_OBSERVATION_REPRESENTATION_VERSION", version)
+                previous = client.get(uri, params=params).headers["etag"]
+            stale = {"If-None-Match": previous}
+            response = client.get(uri, params=params, headers=stale)
+            assert response.status_code == 200
+            current = response.headers["etag"]
+            assert current != previous
+            head = client.head(uri, params=params, headers=stale)
+            assert (head.status_code, head.headers["etag"], head.content) == (200, current, b"")
+            for method in (client.get, client.head):
+                repeat = method(uri, params=params, headers={"If-None-Match": current})
+                assert repeat.status_code == 304
         copies = response.json()["observations"]
         assert len(copies) == 3
         for item in copies:
@@ -2584,6 +2590,63 @@ def test_local_display_denomination_does_not_rescale_copy(
         assert points[f"{col}22"]["normalized_value"] == "123000"
         assert points[f"{col}22"]["scale_factor"] == 1000
         assert rows[22]["normalized_values"]["DEF".index(col)] == "123000"
+
+
+@pytest.mark.parametrize("stream", [False, True])
+def test_report_display_is_local_even_for_zero_or_filtered_periods(tmp_path: Path, stream: bool):
+    cells = [_text("G2", "тыс. руб."), *_ruler(5, "D", "FGHI"), _text("E5", "Ед. изм.")]
+    raw = ["0", "0.002", "83000", "-83"]
+    for n, label in [(6, "Арендные платежи"), (7, "Взносы"), (8, "Чистые поступления")]:
+        cells.append(_text(f"D{n}", label))
+        for col, amount in zip("FGHI", raw, strict=True):
+            style = 1 if col == "H" and n == 6 else 2 if n == 7 else None
+            cells.append(CellSpec(f"{col}{n}", amount, style=style))
+    source = build_xlsx(
+        tmp_path / "presentation.xlsx", sheets=[SheetSpec("Accounts", cells)],
+        cell_xfs=[0, 164, 165], num_formats={164: "#,##0,", 165: "0.00;0.00,;0.00"},
+    )
+    settings, dest = _publish_copy_chain(tmp_path, source, stream)
+    document = json.loads((dest / "context/context.json").read_bytes())
+    rows = {row["row"]: row for block in document["blocks"] for row in block["rows"]}
+    expected = {6: ["0", "2", "83000", "-83000"], 7: ["0", "2", "83000000", "-83"],
+                8: ["0", "2", "83000000", "-83000"]}
+    uri = f"/v1/context-jobs/{_JOB}/observations"
+    params = {"row_key": [rows[n]["row_key"] for n in expected]}
+    with TestClient(create_app(settings)) as client:
+        data = client.get(uri, params=params).json()
+        assert not data["truncated"] and len(data["observations"]) == 12
+        points = {o["source"]["cell"]: o for o in data["observations"]}
+        assert set(points) == {f"{c}{n}" for n in expected for c in "FGHI"}
+        for n, values in expected.items():
+            assert rows[n]["values"] == raw
+            assert rows[n]["normalized_values"] == values
+            assert rows[n]["series"][0]["normalized_values"] == values
+            assert rows[n]["scale_factor"] == (1000 if n == 8 else None)
+            assert rows[n]["hints"]["scale"] == ("k" if n == 8 else None)
+            for i, c in enumerate("FGHI"):
+                addr = f"{c}{n}"
+                item = points[addr]
+                assert item["unit"]["currency"] == "RUB"
+                assert item["value_status"] == ("zero_explicit" if i == 0 else "cached")
+                assert item["normalized_value"] == values[i]
+                assert item["scale_factor"] == (None if addr in {"H6", "I7"} else 1000)
+
+        query = {"row_key": rows[6]["row_key"], "period_id": "2023"}
+        first = client.get(uri, params=query)
+        assert first.json()["observations"] == [points["F6"]]
+        layout = shared_book_dir(tmp_path, _JOB) / "layout/layout.json"
+        original = json.loads(layout.read_bytes())
+        original["sheets"][0]["axes"][0]["periods"][0]["col"] += 1
+        layout.write_text(json.dumps(original), encoding="utf-8")
+        for invalid in ("axis", "old", "absent"):
+            if invalid == "old":
+                layout.write_text("{}", encoding="utf-8")
+            if invalid == "absent":
+                layout.unlink()
+            headers = {"If-None-Match": first.headers["etag"]}
+            changed = client.get(uri, params=query, headers=headers)
+            assert changed.status_code == 200
+            assert changed.json()["observations"][0]["scale_factor"] is None
 
 
 @pytest.mark.parametrize("stream", [False, True])

@@ -99,6 +99,12 @@ _FIELD_CURRENCY = (
     r"pounds?|dollars?|euros?)"
 )
 _FIELD_SCALE = rf"(?:{_LOCAL_MULTIPLIER}|{_SCALE_TOKEN}|(?:тысяч|миллион|миллиард)ах)\.?"
+# A count in the description has its own magnitude. Leave monetary
+# denominations and standalone scale captions available to the row.
+_SCALED_QUANTITY = re.compile(
+    rf"(?<=\d)\s*{_LOCAL_MULTIPLIER}(?!\w)(?!\s*{_FIELD_CURRENCY}(?!\w))(?=\s+[^\W\d_])",
+    re.I,
+)
 _NEGATED_SCALE = re.compile(
     rf"\b(?:не\s+(?:в\s+)?|not\s+(?:in\s+)?)(?:{_FIELD_CURRENCY}\s+)?"
     rf"{_FIELD_SCALE}(?:\s*{_FIELD_CURRENCY})?(?!\w)",
@@ -590,6 +596,8 @@ def _named_scales(
     text: str, currency: str | None, *, is_amount_format: bool = False,
 ) -> tuple[str, ...]:
     text = _NEGATED_SCALE.sub(" ", text)
+    if not is_amount_format:
+        text = _SCALED_QUANTITY.sub(" ", text)
     blob = text.casefold().strip()
     # The row *is* the multiplier (`Thousand` = 1000), not a scaled amount.
     if not is_amount_format and _MULTIPLIER_WORD.fullmatch(blob):

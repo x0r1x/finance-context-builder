@@ -25,6 +25,7 @@ def _read_rows(tmp_path: Path, source: Path, stream: bool, sheet: str, numbers: 
             response.raise_for_status()
             assert not response.json()["truncated"]
             for item in response.json()["observations"]:
+                assert item["source"]["cell"] not in points
                 points[item["source"]["cell"]] = item
     return rows, points
 
@@ -158,3 +159,76 @@ def test_copy_checks_each_hop_and_each_physical_period(tmp_path: Path, stream: b
     assert rows[25]["normalized_values"] == ["83", "-87", "83000"]
     assert [points[f"{col}25"]["unit"]["kind"] for col in "CDE"] == ["ratio", None, "price"]
     assert points["E25"]["normalized_value"] == "83000"
+
+
+@pytest.mark.parametrize("stream", [False, True])
+def test_price_display_and_quote_caption_prove_each_successive_copy(tmp_path, stream):
+    cells = [_text("F2", "GBP millions"), *_ruler(6, "C", "FGH"), _text("B6", "Unit")]
+    specs = [
+        ("Quoted close", None, "@8", None),
+        ("Котировка сделки", None, "@9", None),
+        ("Средний курс CHF / EUR за месяц", "EUR", None, None),
+        ("Steel price", "USD thousands/kg", None, None),
+        ("Displayed price", "USD millions/kg", "@10", 1),
+        ("Warehouse price", None, "@11", None),
+        ("Monthly shipments", "USD millions/tonne", "@10", 1),
+        ("Перенос поставки", None, "@13", None),
+        ("Расчёт", "EUR millions/kg", "@10", 1),
+        ("К оплате", None, "@15", None),
+        ("Quote on record", None, "@9", 2),
+        ("Closing reference", None, "@17", None),
+        ("Расходы за период", "руб./декаду", None, None),
+        ("Overhead expense", "USD/bi-week", None, None),
+        ("Плата за 8 тыс. комплектов", "руб.", None, None),
+        ("Freight for 9 million packages", "USD", None, None),
+        ("Поставка сырья", "USD millions/kg", "@10", 1),
+        ("Shipment cost", None, "@23", None),
+        ("Медная заготовка", "USD thousands/tonne", None, None),
+        ("Тариф по сценарию", "USD millions/kg", "IF(Mode!@1=Mode!@2,@10,@25)", 1),
+        ("Unit cost", None, "@26", None),
+    ]
+    for n, (label, unit, formula, style) in enumerate(specs, 7):
+        cells.append(_text(f"C{n}", label))
+        if unit:
+            cells.append(_text(f"B{n}", unit))
+        for col, value in zip("FGH", ("67", "-94", "0"), strict=True):
+            if n in {23, 24} and col == "G":
+                value = "-91"  # Only the second link agrees.
+            cells.append(CellSpec(f"{col}{n}", value, style=style,
+                                  formula=formula.replace("@", col) if formula else None))
+    mode = [_text(f"{c}1", "План") for c in "FGH"]
+    mode.extend([_text("F2", "ПЛАН"), _text("G2", "Факт"), _text("H2", "План")])
+    source = build_xlsx(
+        tmp_path / "ledger.xlsx", sheets=[SheetSpec("Entries", cells), SheetSpec("Mode", mode)],
+        cell_xfs=[0, 164, 165], num_formats={164: "0.00,", 165: "[>100]0;[<-100]0"},
+    )
+    rows, points = _read_rows(tmp_path, source, stream, "Entries", list(range(7, 28)))
+    assert set(points) == {f"{c}{n}" for n in range(7, 28) for c in "FGH"}
+    for n, (label, *_) in enumerate(specs, 7):
+        assert rows[n]["label"] == label
+    for n in (7, 8, 9):
+        assert rows[n]["hints"]["unit"] == "ratio"
+        for c, value in zip("FGH", ("67", "-94", "0"), strict=True):
+            item = points[f"{c}{n}"]
+            assert item["normalized_value"] == item["value"] == value
+            assert item["unit"] == {"kind": "ratio", "currency": None, "scale": None}
+            assert item["scale_factor"] is None
+    for n in (10, 11, 12):
+        assert rows[n]["hints"]["unit_per"] == "kg"
+        assert rows[n]["series"][0]["normalized_values"] == ["67000", "-94000", "0"]
+        for c in "FGH":
+            item = points[f"{c}{n}"]
+            assert item["unit"] == {"kind": "price", "currency": "USD", "scale": "k"}
+            assert item["scale_factor"] == 1000
+    for n in (14, 16, 17, 18):
+        assert all(points[f"{c}{n}"]["unit"]["kind"] not in ("price", "ratio") for c in "FGH")
+    for n, currency in [(19, "RUB"), (20, "USD"), (21, "RUB"), (22, "USD")]:
+        assert rows[n]["hints"]["unit_per"] is None
+        assert rows[n]["normalized_values"] == ["67", "-94", "0"]
+        assert points[f"F{n}"]["unit"] == {"kind": "money", "currency": currency, "scale": "unit"}
+    for n in (24, 27):
+        for c in "FH":
+            item = points[f"{c}{n}"]
+            assert item["unit"]["kind"] == "price"
+            assert item["scale_factor"] == 1000
+        assert points[f"G{n}"]["unit"]["kind"] != "price"

@@ -6,6 +6,7 @@ import logging
 from collections.abc import Callable, Collection, Sequence
 from pathlib import Path
 
+from finance_context.context.assemble import _mixed_display, _resolved_hints
 from finance_context.context.copy_units import (
     _proven_sources,
     accepts_quote,
@@ -13,14 +14,18 @@ from finance_context.context.copy_units import (
     cached_cells,
     copy_caches,
     copy_cell_accepts,
+    declared_storage,
     inherit_copy_unit,
 )
 from finance_context.context.measure import has_currency_pair, parse_measure
-from finance_context.context.series import excludes_measure, scale_factor_for
+from finance_context.context.series import excludes_measure, normalize_value, scale_factor_for
 from finance_context.excel.a1 import format_addr, parse_addr, value_coord
 from finance_context.graph.models import FormulaLink
 from finance_context.graph.value_sources import matching_numeric_caches, populated_caches_agree
 from finance_context.labels import own_label_contains
+from finance_context.layout.models import Layout, is_series_column
+from finance_context.layout.resolve import axes_for
+from finance_context.layout.units import is_block_unit_caption
 from finance_context.models.context import BlockRow, ContextDocument, ContextPeriod, FinancialBlock
 from finance_context.models.observation import (
     Observation,
@@ -66,19 +71,21 @@ def build_observations(
                 )
     selected = found[:limit]
     if cell_cache is not None:
+        _apply_report_scales(context, axes, selected, cell_cache)
         _inherit_copy_units(context, axes, selected, by_cell.values(), cell_cache)
         local = [
-            (item, row) for item, row in selected
+            (item, units[0]) for item, row in selected
             if item.scale_factor is None and item.normalized_value is not None
             and item.unit.kind in {"money", "price"} and item.unit.currency
-            and sum(1 for c in row.cells if c.role == "unit" and c.cached_value) == 1
+            and len(units := [c.cached_value for c in row.cells if c.role == "unit"
+                              and c.cached_value]) == 1
         ]
         if local:
             caches = cached_cells(cell_cache, [_cell_id(item) for item, _ in local])
             by_addr = {f"{c['sheet']}!{c['addr']}": c for c in caches}
-            for item, row in local:
+            for item, caption in local:
                 if cache := by_addr.get(_cell_id(item)):
-                    apply_local_scale(item, row, cache)
+                    apply_local_scale(item, caption, cache)
         # В смешанном ряду единица строки относится только к числовым соседям.
         ambiguous = [
             item for item, _ in selected
@@ -126,6 +133,78 @@ def _row_observations(
 
 def _cell_id(item: Observation) -> str:
     return f"{item.source.sheet}!{item.source.cell}"
+
+
+def _apply_report_scales(context, axes, selected, cell_cache: Path) -> None:
+    """A mixed display has no row-wide factor. Recover the physical banner.
+
+    Check the whole local axis even for a one-period request. Equal numbers
+    (including zeros) cannot tell us which denomination was declared.
+    """
+    wanted = {
+        row.row_key for item, row in selected
+        if item.unit.kind == "money" and item.unit.currency and row.kind == "fact"
+        and item.scale_factor is None and item.normalized_value is not None and item.timeline
+        and not any(c.role == "unit" and c.cached_value for c in row.cells)
+    }
+    if not wanted:
+        return
+    rows = {
+        row.row_key: (block, row) for block in context.blocks for row in block.rows
+        if row.row_key in wanted
+    }
+    points = {
+        key: [_cell_id(o) for o in _row_observations(block, row, axes, {}, set())]
+        for key, (block, row) in rows.items()
+    }
+    corners = {
+        key: [f"{row.sheet}!{format_addr(block.label_col, axes[a].header_row)}"
+              for a in block.axis_ids if a in axes]
+        for key, (block, row) in rows.items()
+    }
+    refs = [ref for key in rows for ref in (*points[key], *corners[key])]
+    caches = {f"{c['sheet']}!{c['addr']}": c for c in cached_cells(cell_cache, refs)}
+    formats = {
+        key: [(c.get("number_format"), c.get("cached_value")) for ref in addresses
+              if (c := caches.get(ref)) and not excludes_measure(c)]
+        for key, addresses in points.items()
+    }
+    mixed = {key for key in rows if _mixed_display(formats[key])}
+    if not mixed:
+        return
+    try:
+        layout = Layout.model_validate_json(
+            (cell_cache.parent.parent / "layout" / "layout.json").read_bytes()
+        )
+    except (OSError, ValueError):
+        return  # An older or partial publication may lack layout evidence.
+    blocks = {(s.name, b.block_id): (s, b) for s in layout.sheets for b in s.blocks}
+    captions = {}
+    for key in mixed:
+        owner, row = rows[key]
+        match = blocks.get((row.sheet, owner.block_id))
+        if not match:
+            continue
+        sheet, block = match
+        local = [r for r in block.rows if (r.row, r.value_col) == (row.row, row.value_col)]
+        if len(local) != 1 or local[0].label != row.label or local[0].unresolved_scale:
+            continue
+        periods = [(a.id, p.col, p.row, p.period_key) for a in axes_for(sheet, block)
+                   for p in a.periods if is_series_column(p.kind, p.period_key)]
+        if periods != [(a, p.col, p.row, p.period_key) for a in owner.axis_ids if a in axes
+                       for p in axes[a].periods]:
+            continue
+        units = block.report_units or [
+            text for ref in corners[key] if (text := caches.get(ref, {}).get("cached_value"))
+            and is_block_unit_caption(text)
+        ]
+        if len(set(units)) == 1 and _resolved_hints(
+            local[0], report_unit=units[0], number_formats=formats[key],
+        ) == row.hints:
+            captions[key] = units[0]
+    for item, row in selected:
+        if (caption := captions.get(row.row_key)) and (cache := caches.get(_cell_id(item))):
+            apply_local_scale(item, caption, cache)
 
 
 def _inherit_copy_units(
@@ -286,6 +365,7 @@ def _money_context_origin(
 
 def _quote_origin(chain: Sequence[str], views: dict, cells: dict) -> str | None:
     expected = None
+    displays = []
     for cell in chain:
         sources = views.get(cell, ())
         if len(sources) != 1:
@@ -296,15 +376,35 @@ def _quote_origin(chain: Sequence[str], views: dict, cells: dict) -> str | None:
         if not matching_numeric_caches(raw, point.value or ""):
             return None
         if point.unit.kind in {"ratio", "price"}:
+            units = [c.cached_value for c in row.cells if c.role == "unit" and c.cached_value]
+            if len(units) > 1:
+                return None
+            if (
+                units or has_currency_pair(row.label)
+                or parse_measure(label=row.label).unit == "price"
+            ):
+                text = units[0] if units else None
+                measure = declared_storage(row, text, cache, None)
+                if not measure and point.unit.kind == "price":
+                    # A mixed display has no common factor. Verify each
+                    # declared hop against the actual origin, including zeros.
+                    displays.append((row, text, cache, point.normalized_value))
+                    continue
+                if not measure or measure.unit != point.unit.kind:
+                    return None
+                if any(
+                    declared_storage(hop, caption, saved, measure) != measure
+                    or normalized != normalize_value(raw, point.scale_factor)
+                    for hop, caption, saved, normalized in displays
+                ):
+                    return None
+                if expected and expected != (point.unit, point.scale_factor, row.hints.unit_per):
+                    return None
+                return cell
             spec = (point.unit, point.scale_factor, row.hints.unit_per)
             if expected is not None and expected != spec:
                 return None
             expected = spec
-            if (
-                any(c.role == "unit" and c.cached_value for c in row.cells)
-                or has_currency_pair(row.label) or parse_measure(label=row.label).unit == "price"
-            ):
-                return cell
         elif point.unit.kind or point.unit.currency or point.scale_factor is not None:
             return None
         if any(c.role == "unit" for c in row.cells) or not accepts_quote(row.label, cache):

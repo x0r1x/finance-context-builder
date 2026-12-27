@@ -154,7 +154,8 @@ def test_period_amount_keeps_scale(text, scale) -> None:
     "q", "Qtr", "qtr.", "quarter", "yr.", "month", "год.", "quarter.", "p.a.",
     "кварт.", "кварт", "полуг.", "полугод.", "неделю", "суток", "фин. год",
     "FY", "f.y.", "fiscal year", "mth", "mths.", "half-year", "half‑year",
-    "half year", "fortnight", "quarterly", "monthly", "wk.",
+    "half year", "fortnight", "quarterly", "monthly", "wk.", "декаду", "декады",
+    "biweek", "bi-week", "biweekly", "fortnights", "bi‑monthly",
 ])
 def test_period_is_not_a_price_denominator(period) -> None:
     from finance_context.layout.units import is_unit_text
@@ -177,6 +178,20 @@ def test_period_prefix_does_not_consume_a_physical_denominator(text) -> None:
     assert unit_kind_from_text(text) == "price"
     measure = parse_measure(text)
     assert measure.unit == "price" and measure.per
+
+
+@pytest.mark.parametrize(("unit", "label", "scale"), [
+    ("руб.", "Оплата за 13 тыс. упаковок", "unit"),
+    ("USD", "Settlement for 4 million shares", "unit"),
+    ("млн руб.", "Взнос за 6 тыс. ед.", "m"),
+    ("EUR thousands", "Delivery of 3 billion parts", "k"),
+    (None, "Расходы на 7 млн изделий, тыс. руб.", "k"),
+    (None, "Orders for 3 billion pieces, USD millions", "m"),
+    (None, "Баланс на 2027 тыс. руб.", "k"),
+    (None, "Cost allocation, thousands", "k"),
+])
+def test_quantity_in_label_does_not_set_the_amount_scale(unit, label, scale):
+    assert parse_measure(unit, label).scale == scale
 
 
 @pytest.mark.parametrize("text", ["руб./", "н/д", "Доход USD / расходы", "Продажи за год"])

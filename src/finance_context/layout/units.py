@@ -67,9 +67,10 @@ _PERIOD_BANNER = re.compile(
 _PERIOD_UNIT = re.compile(
     r"yrs?|[fh]\.?y|q(?:tr)?s?|(?:mon?|mth|wk)s?|annum|p\.?a|fortnights?|semesters?|"
     r"annual(?:ly)?|(?:year|quarter|month|week|fortnight)ly|daily|"
+    r"bi[\s‐‑–—-]?(?:week|month)(?:s|ly)?|"
     r"half[\s‐‑–—-]*year(?:s|ly)?|(?:fiscal|financial|calendar)\s+years?|"
     r"г|кв(?:арт|-л)?|полг(?:ода)?|полуг(?:од)?|мес|нед|дн|сут|"
-    r"месяц(?:а|ев)?|квартал(?:а|ов)?|полугоди[еяй]|недел[яюиь]|"
+    r"месяц(?:а|ев)?|квартал(?:а|ов)?|полугоди[еяй]|недел[яюиь]|декад(?:[ауые]|ой)?|"
     r"день|дн(?:я|ей)|сут(?:ки|ок)|(?:фин\.?|финансовый|календарный)\s+год",
     re.I,
 )

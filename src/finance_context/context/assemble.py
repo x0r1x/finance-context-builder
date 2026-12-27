@@ -250,6 +250,18 @@ def _display_divisor(fmt: str) -> int:
     return 1000 ** min(len(match[0]) - 1, 4) if match else 1
 
 
+def _mixed_display(samples) -> bool:
+    """An unstyled numeric cell uses General. Blanks are not evidence."""
+    divisions = set()
+    for fmt, cached in samples:
+        sections = _observed_numeric_formats(fmt or "General", cached)
+        if len(sections) == 1:
+            divisions.add(_display_scales(sections[0]))
+        if len(divisions) == 2:
+            return True
+    return False
+
+
 def _storage_hints(hints: RowHints, formats: list[str]) -> RowHints:
     # A caption can describe the displayed thousands. It cannot by itself
     # prove that the stored numbers need another multiplier.
@@ -262,7 +274,7 @@ def _storage_hints(hints: RowHints, formats: list[str]) -> RowHints:
 
 
 def _resolved_hints(
-    layout_row: LayoutRow,
+    layout_row: LayoutRow | BlockRow,
     unit_text: str | None = None,
     *,
     unit_from_cell: str | None = None,
@@ -357,9 +369,9 @@ def _resolved_hints(
             and (not currencies or currencies == {report.currency})
             # Excel display-only thousands may explain the banner without
             # changing the stored numbers. Do not apply the scale twice.
-            and not any(
-                _display_scales(fmt) for fmt in formats
-            )
+            # Mixed displays retain the currency only. Resolve each
+            # storage multiplier against its own active section below.
+            and (not any(map(_display_scales, formats)) or _mixed_display(samples))
         ):
             hinted = (
                 Measure(unit="money", currency=report.currency, per=hinted.per)

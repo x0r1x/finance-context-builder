@@ -16,7 +16,12 @@ from finance_context.context.assemble import (
     _resolved_hints,
     _row_for_layout,
 )
-from finance_context.context.copy_units import _format_conflicts, accepts_quote, matches_display
+from finance_context.context.copy_units import (
+    _format_conflicts,
+    accepts_quote,
+    confirmed_storage,
+    declared_storage,
+)
 from finance_context.context.measure import (
     Measure,
     _observed_numeric_formats,
@@ -60,7 +65,7 @@ from finance_context.layout.periods import (
 )
 from finance_context.layout.relations import RowRelation
 from finance_context.layout.resolve import axes_for
-from finance_context.layout.units import annotated_unit_caption, is_block_unit_caption
+from finance_context.layout.units import is_block_unit_caption
 from finance_context.models.context import (
     BLOCK_ROW_ADAPTER,
     SCHEMA_VERSION,
@@ -541,7 +546,7 @@ def _stream_one_block(
                     hints, factors = _physical_measures(
                         hints, layout_row, sheet.name, hint_headers, block_cells,
                         declarations, None if header_banner else unit_text, formats,
-                        banner=bool(not units and (report_unit or header_banner)),
+                        banner=None if units else block_unit if header_banner else report_unit,
                     )
                 allow_plain_text = not (hints.unit or hints.currency or hints.scale)
                 series_unit = hints.unit
@@ -741,40 +746,25 @@ class _DeclaredMeasures:
         raw = str(original.get("cached_value") or "")
         if not raw:
             return None
-        if units:
-            text = cells.get((sheet, r, units[0]), {}).get("cached_value") or ""
-            measure = parse_measure(text)
-        elif label and label.unit in {"price", "ratio"}:
-            text, measure = row.label, label
-        elif (
-            inherited and matching_numeric_caches(raw, inherited[0])
-            and accepts_quote(row.label, original)
-        ):
-            return inherited
-        else:
-            return None
-        if measure.scale not in (None, "unit") and any(
-            _display_scales(f) for f in _observed_numeric_formats(
-                original.get("number_format") or "General", original.get("cached_value"),
-            )
-        ):
-            return None
-        if measure.unit == "ratio" and not has_currency_pair(annotated_unit_caption(text) or text):
-            return None
-        return raw, measure
+        text = cells.get((sheet, r, units[0]), {}).get("cached_value") if units else None
+        source = inherited[1] if inherited and matching_numeric_caches(raw, inherited[0]) else None
+        if not text and source and accepts_quote(row.label, original):
+            return raw, source
+        storage = declared_storage(row, text, original, source)
+        return (raw, storage) if storage else None
 
 
 def _physical_measures(
     hints: RowHints, row: LayoutRow, sheet: str, headers: list, cells: dict,
     declarations: _DeclaredMeasures, unit: str | None,
-    formats: list[tuple[str | None, str | None]], *, banner: bool,
+    formats: list[tuple[str | None, str | None]], *, banner: str | None,
 ) -> tuple[RowHints, dict]:
     """Separate a local display scale from storage and a copied quote from a banner."""
     if hints.unit not in {None, "money", "price", "rate"}:
         return hints, {}
     mixed = (
         hints.scale is None and bool(hints.currency)
-        and (bool(unit) or parse_measure(label=row.label) != Measure())
+        and (bool(unit or banner) or parse_measure(label=row.label) != Measure())
     )
     if mixed:
         # An incompatible named scale also clears the row multiplier. Only
@@ -785,6 +775,8 @@ def _physical_measures(
         ):
             return hints, {}
         nominal = parse_measure(unit, row.label)
+        if nominal == Measure() and banner:
+            nominal = parse_measure(banner)
         if nominal.scale in (None, "unit") or nominal.currency != hints.currency:
             return hints, {}
     else:
@@ -808,30 +800,30 @@ def _physical_measures(
         fmt = cell.get("number_format") or "General"
         point = _value_coord(row, header, row.row)
         source = declarations.lookup(cell, cells)
-        if mixed:
-            displayed = any(_display_scales(f) for f in _observed_numeric_formats(fmt, raw))
-            if (
-                source and source.unit == nominal.unit and source.currency == nominal.currency
-                and source.per == nominal.per
-                and (
-                    (not displayed and source.scale in ("unit", nominal.scale))
-                    or matches_display(fmt, raw, nominal.scale, scale_factor_for(source.scale))
-                )
-                and not _format_conflicts(
-                    fmt, raw, nominal.currency or "", nominal.scale, display_only=displayed,
-                )
-            ):
-                selected[point] = source
-            elif not displayed:
-                selected[point] = nominal
-        elif (
-            source and source.unit in {"ratio", "price"}
+        if (
+            not unit and source and source.unit in {"ratio", "price"}
             and accepts_quote(row.label, cell)
         ):
             selected[point] = source
+        elif mixed:
+            displayed = any(_display_scales(f) for f in _observed_numeric_formats(fmt, raw))
+            if displayed:
+                selected[point] = confirmed_storage(nominal, source, cell)
+            elif (
+                source and source.unit == nominal.unit and source.currency == nominal.currency
+                and source.per == nominal.per and source.scale in ("unit", nominal.scale)
+                and not _format_conflicts(fmt, raw, nominal.currency or "", nominal.scale)
+            ):
+                selected[point] = source
+            elif not _format_conflicts(fmt, raw, nominal.currency or "", nominal.scale):
+                selected[point] = nominal
+            else:
+                selected[point] = None
         else:
             selected[point] = None
-    if not mixed:
+    if not mixed or (not unit and any(
+        m and m.unit in {"ratio", "price"} for m in selected.values()
+    )):
         if not any(selected.values()):
             return hints, {}
         measures = set(selected.values())
@@ -843,7 +835,11 @@ def _physical_measures(
             for pt, m in selected.items()
         }
         hints = RowHints()
-    return hints, {pt: scale_factor_for(m.scale) for pt, m in selected.items()}
+    if hints.unit == "price" and selected and None not in selected.values():
+        measures = set(selected.values())
+        if len(measures) == 1:
+            return _measure_hints(measures.pop()), {}
+    return hints, {pt: scale_factor_for(m.scale) for pt, m in selected.items() if m}
 
 
 def _axis_cell_rows(layout: Layout) -> dict[str, set[int]]:

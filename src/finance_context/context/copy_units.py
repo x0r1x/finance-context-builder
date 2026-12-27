@@ -8,6 +8,7 @@ from finance_context.context.assemble import (
     _display_divisor,
     _display_scales,
     _non_monetary_row_label,
+    _resolved_hints,
 )
 from finance_context.context.measure import (
     Measure,
@@ -26,6 +27,7 @@ from finance_context.context.series import excludes_measure, normalize_value, sc
 from finance_context.excel.dates import is_date_format
 from finance_context.graph.models import FormulaLink
 from finance_context.graph.value_sources import matching_numeric_caches, value_sources
+from finance_context.layout.models import LayoutRow
 from finance_context.layout.units import annotated_unit_caption
 from finance_context.models.context import BlockRow
 from finance_context.models.observation import Observation, ObservationUnit
@@ -90,7 +92,10 @@ def copy_caches(path: Path, links: Sequence[FormulaLink]) -> tuple[dict, dict[st
 def _format_conflicts(
     fmt: str, cached: str, currency: str, scale: str | None, *, display_only: bool = False,
 ) -> bool:
-    for section in _observed_numeric_formats(fmt, cached):
+    sections = _observed_numeric_formats(fmt, cached)
+    if len(sections) != 1:
+        return True  # No applicable section, or no proof of which one is active.
+    for section in sections:
         if _parse_format(section).unit in {"ratio", "price"}:
             _LOGGER.info(
                 "copy_unit_skip reason=non_monetary_format"
@@ -102,6 +107,7 @@ def _format_conflicts(
             (codes and codes != {currency})
             or (scales and scales != {scale})
             or _has_percent_operator(section)
+            or is_date_format(section)
             or _format_has_dimension_marker(section)
             or (_display_scales(section) and not display_only)
         ):
@@ -117,7 +123,6 @@ def accepts_quote(label: str, cache: dict) -> bool:
         not excludes_measure(cache) and not _non_monetary_row_label(label)
         and not has_currency_pair(label) and parse_measure(label=label) == Measure()
         and not _format_conflicts(fmt, raw, "", None)
-        and not any(is_date_format(s) for s in _observed_numeric_formats(fmt, raw))
     )
 
 
@@ -130,6 +135,59 @@ def matches_display(fmt: str, raw: str, scale: str | None, factor: int | None) -
     return len(divisors) == 1 and 1 not in divisors and nominal in (
         factor, factor * divisors.pop(),
     )
+
+
+def confirmed_storage(nominal: Measure, source: Measure | None, cache: dict) -> Measure | None:
+    """Only a checked incoming edge can explain the divisor in a display caption."""
+    if not (
+        source and source.unit == nominal.unit and source.currency == nominal.currency
+        and source.per == nominal.per and nominal.currency
+    ):
+        return None
+    fmt = cache.get("number_format") or "General"
+    raw = str(cache.get("cached_value") or "")
+    if matches_display(fmt, raw, nominal.scale, scale_factor_for(source.scale)) and not (
+        _format_conflicts(fmt, raw, nominal.currency, nominal.scale, display_only=True)
+    ):
+        return source
+    return None
+
+
+def declared_storage(
+    row: LayoutRow | BlockRow, text: str | None, cache: dict, source: Measure | None,
+) -> Measure | None:
+    """Local evidence that can be transmitted to another physical cell.
+
+    Resolve the caption as for publication, without report defaults. A display
+    section can veto the transfer but cannot declare a storage unit by itself.
+    """
+    if excludes_measure(cache):
+        return None
+    hints = _resolved_hints(row, text, unit_from_cell=text)
+    measure = Measure(hints.unit, hints.currency, hints.scale, hints.unit_per)
+    fmt = cache.get("number_format") or "General"
+    raw = str(cache.get("cached_value") or "")
+    if measure.unit == "ratio":
+        caption = annotated_unit_caption(text) or text
+        pair = caption if has_currency_pair(caption) else row.label
+        sections = _observed_numeric_formats(fmt, raw)
+        if not has_currency_pair(pair) or len(sections) != 1:
+            return None
+        active = sections[0]
+        if (
+            _display_scales(active) or _has_percent_operator(active) or is_date_format(active)
+            or _format_has_dimension_marker(active)
+            or _parse_format(active).unit == "price"
+            or (_number_format_currencies(active) | _number_format_currencies(caption or ""))
+            - _number_format_currencies(pair)
+        ):
+            return None
+        return measure
+    if measure.unit not in {"money", "price"} or not measure.currency:
+        return None
+    if _format_conflicts(fmt, raw, measure.currency, measure.scale):
+        return confirmed_storage(measure, source, cache)
+    return measure
 
 
 def _compatible(
@@ -183,11 +241,12 @@ def copy_cell_accepts(
     )
 
 
-def apply_local_scale(item: Observation, row: BlockRow, cache: dict) -> None:
+def apply_local_scale(item: Observation, unit: str, cache: dict) -> None:
     """A local denomination can apply in just the unscaled display sections."""
-    if excludes_measure(cache):
+    if excludes_measure(cache) or not matching_numeric_caches(
+        str(cache.get("cached_value") or ""), item.value or "",
+    ):
         return
-    unit, = [c.cached_value for c in row.cells if c.role == "unit" and c.cached_value]
     measure = parse_measure(unit)
     factor = scale_factor_for(measure.scale)
     if (
@@ -247,16 +306,14 @@ def inherit_copy_unit(
         and not _non_monetary_row_label(target_row.label)
     ):
         captions = [c.cached_value for c in target_row.cells if c.role == "unit" and c.cached_value]
-        fmt = target_cache.get("number_format") or "General"
         if len(captions) <= 1 and not any(negated_unit(text) for text in captions):
             nominal = parse_measure(captions[0] if captions else None, target_row.label)
+            source = Measure(kind, currency, scale, nominal.per)
             if (
-                nominal.unit == kind and nominal.currency == currency
+                confirmed_storage(nominal, source, target_cache)
                 and (kind != "price" or (
                     nominal.per and all(row.hints.unit_per == nominal.per for _, row in viewed)
                 ))
-                and matches_display(fmt, raw, nominal.scale, factor)
-                and not _format_conflicts(fmt, raw, currency, nominal.scale, display_only=True)
                 and target.normalized_value == normalize_value(raw, factor)
                 and all(o.normalized_value == target.normalized_value for o, _ in viewed)
             ):
