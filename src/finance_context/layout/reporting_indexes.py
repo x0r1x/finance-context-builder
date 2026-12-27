@@ -1,4 +1,4 @@
-"""Locate literal line codes within one explicitly headed table."""
+"""Locate codes and date fields within one explicitly headed table."""
 
 from __future__ import annotations
 
@@ -48,12 +48,19 @@ def _field_role(text: str) -> str | None:
     return _caption_role(text)
 
 
+def _may_declare_metadata(raw: str) -> bool:
+    if _is_index_header(raw):
+        return True
+    folded = raw.casefold()
+    return ("дат" in folded or "date" in folded) and _date_field(raw)
+
+
 def _fields(cells, date1904):
     # Avoid decoding dates and classifying every number on wide sheets.
     if not any(
         isinstance(raw := c.get("cached_value"), str)
         and not raw.lstrip()[:1].isdigit()
-        and _is_index_header(raw)
+        and _may_declare_metadata(raw)
         for c in cells
     ):
         return None
@@ -66,7 +73,7 @@ def _fields(cells, date1904):
     indexes = {col for col, role in roles.items() if role == "index"}
     names = {col for col, role in roles.items() if role == "label"}
     values = {col for col, role in roles.items() if role in {None, "value"}}
-    if indexes and len(names) == 1 and values:
+    if (indexes or "stub" in roles.values()) and len(names) == 1 and values:
         return indexes, names.pop(), values, roles
     return None
 
@@ -107,7 +114,7 @@ def indexed_tables(by_row: dict[int, list[dict]], date1904: bool) -> list[Indexe
             or ((c.get("formula_raw") or c.get("formula_template"))
                 and not c.get("cached_value"))
         }
-        if not numeric:
+        if not numeric and not dates.intersection(content):
             # A replacement stub or a new series header ends this table.
             captions = [
                 text for col, c in content.items()
@@ -133,7 +140,7 @@ def indexed_tables(by_row: dict[int, list[dict]], date1904: bool) -> list[Indexe
             # or currency-formatted number in its place is a competing value.
             unit_fields = units.intersection(content)
             if (
-                not codes
+                not (codes or (named and dates.intersection(content)))
                 or numeric - (indexes | notes | dates | values)
                 or any((row, col) not in codes for col in numeric & indexes)
                 or any(not is_unit_text(_text(content[c], date1904)) for c in unit_fields)
@@ -155,7 +162,12 @@ def indexed_tables(by_row: dict[int, list[dict]], date1904: bool) -> list[Indexe
         active.codes.update(codes)
         active.measures.update(amounts)
         active.last = row
-    return [table for table in tables if table.codes]
+    # A date is a neighbouring field only when the table has an independent
+    # measure. A schedule whose sole value is a date keeps that value.
+    return [
+        table for table in tables
+        if table.codes or (table.measures and "stub" in table.metadata.values())
+    ]
 
 
 def _prior_field(cell, protected):

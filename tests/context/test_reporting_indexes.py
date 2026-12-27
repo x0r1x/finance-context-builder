@@ -533,3 +533,43 @@ def test_missing_amount_in_partial_report_is_not_a_section(tmp_path, en):
         (o["source"]["cell"], o["period_id"], o["value"])
         for _, series in rows for o in series if o["normalized_value"] is not None
     ) == [("H6", "value", "137"), ("H8", "value", "73")]
+
+
+@pytest.mark.parametrize("en", [False, True])
+@pytest.mark.parametrize("amount", [False, True])
+def test_competing_field_role_is_independent_of_the_index(tmp_path, en, amount):
+    book = _report(en, year_codes=True)
+    field = "Payment date" if en else "Дата платежа"
+    if amount:
+        field = "Amount to date" if en else "Сумма на дату"
+    book.cells.append(_text("J5", field))
+    for r in range(6, 9):
+        book.cells.append(CellSpec(f"J{r}", str(2017 + r)))
+    next(c for c in book.cells if c.addr == "H6").value = "2023"
+    rows = published_rows(tmp_path, book)
+    scale = 1 if en else 1000
+    expected = [(f"H{r}", str(value * scale)) for r, value in enumerate((2023, 59, 73), 6)]
+    if amount:
+        expected.extend((f"J{r}", str((2017 + r) * scale)) for r in range(6, 9))
+    assert sorted(
+        (o["source"]["cell"], o["normalized_value"])
+        for _, series in rows for o in series if o["normalized_value"] is not None
+    ) == expected
+
+
+@pytest.mark.parametrize("en", [False, True])
+def test_dates_can_be_the_only_value_of_a_separate_table(en):
+    name, date = ("Item", "Date") if en else ("Статья", "Дата")
+    header = [name, date]
+    rows = [header, ["A", "2022"], ["B", "2023"], ["C", "2024"]]
+    by_row = {
+        r: [dict(col=c, row=r, cached_value=v) for c, v in enumerate(items, 1)]
+        for r, items in enumerate(rows, 1)
+    }
+    assert not indexed_tables(by_row, False)
+    # A generic metric and a date can coexist without an index or unit field.
+    by_row[1].append(dict(col=5, row=1, cached_value="Value" if en else "Значение"))
+    for r in range(2, 5):
+        by_row[r].append(dict(col=5, row=r, cached_value=str(r * 15)))
+    [table] = indexed_tables(by_row, False)
+    assert table.metadata[2] == "stub" and table.measures == {5}
