@@ -467,21 +467,35 @@ def test_incomplete_line_does_not_end_a_report_or_extend_it_to_new_amounts(
 
 
 @pytest.mark.parametrize("en", [False, True])
-def test_competing_date_is_metadata_and_year_like_amount_is_money(tmp_path, en):
+@pytest.mark.parametrize(
+    "ru,english,amount",
+    [
+        ("Дата", "Date", False),
+        ("Дата погашения", "Repayment date", False),
+        ("Ожидаемая дата расчёта", "Invoice due date", False),
+        ("Дата выдачи", "Date of disbursement", False),
+        ("Сумма на дату", "Amount as of date", True),
+        ("Начислено с даты оплаты", "Accrued since the payment date", True),
+    ],
+)
+def test_competing_date_is_metadata_and_year_like_amount_is_money(
+    tmp_path, en, ru, english, amount,
+):
     book = _report(en, "E", year_codes=True)
-    book.cells.append(_text("J5", "Date" if en else "Дата"))
+    book.cells.append(_text("J5", english if en else ru))
     for r in range(6, 9):
         book.cells.append(CellSpec(f"J{r}", str(2017 + r)))
     next(c for c in book.cells if c.addr == "H6").value = "2023"
     rows = published_rows(tmp_path, book)
     scale = 1 if en else 1000
-    expected = [
-        (f"H{r}", "value", str(value * scale)) for r, value in enumerate((2023, 59, 73), 6)
-    ]
+    obs = [o for _, series in rows for o in series]
+    expected = [(f"H{r}", str(value * scale)) for r, value in enumerate((2023, 59, 73), 6)]
+    if amount:
+        expected.extend((f"J{r}", str((2017 + r) * scale)) for r in range(6, 9))
     assert sorted(
-        (o["source"]["cell"], o["period_id"], o["normalized_value"])
-        for _, series in rows for o in series
-    ) == [("G4", "G4", None), *expected]
+        (o["source"]["cell"], o["normalized_value"]) for o in obs
+    ) == [("G4", None), *expected]
+    assert all(o["period_id"] == "value" for o in obs if o["source"]["cell"].startswith("H"))
 
 
 @pytest.mark.parametrize("en", [False, True])

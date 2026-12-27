@@ -22,10 +22,28 @@ class IndexedTable:
     metadata: dict[int, str] = field(default_factory=dict)
 
 
+def _date_field(text: str) -> bool:
+    """A date is the head of the caption, not a qualifier of a measure."""
+    words = re.findall(r"[^\W_]+", text.casefold())
+    if not words:
+        return False
+    # Russian dates take a following genitive and may have an adjective.
+    # «Ожидаемая дата оплаты» names a date, «Сумма на дату» does not.
+    for word in words:
+        if word in {"дата", "даты"}:
+            return True
+        if not word.endswith(("ая", "яя", "ые", "ие")):
+            break
+    if words[0] in {"date", "dates"} and words[1:2] == ["of"]:
+        return True
+    # "Invoice due date" versus "balance as of the due date".
+    prepositions = {"as", "at", "by", "for", "from", "of", "on", "since", "through", "to", "until"}
+    return words[-1] in {"date", "dates"} and prepositions.isdisjoint(words)
+
+
 def _field_role(text: str) -> str | None:
-    # An explicit date field is part of the record, even when Excel stores
-    # simple numbers there. It still competes with the report's single year.
-    if re.fullmatch(r"(?:dates?|дат[аы])", text.strip(" .:"), re.IGNORECASE):
+    # The date still competes with the report's single year.
+    if _date_field(text):
         return "stub"
     return _caption_role(text)
 
