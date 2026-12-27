@@ -487,6 +487,7 @@ def _blocks_indexed(
         blocks = [*blocks, *year_blocks]
     if not blocks or (tables and single_body is not None):
         timeline_header = axes[0].header_row if axes and single_body is not None else None
+        metadata = {table.header: table.metadata for table in tables}
         for region in parameter_regions(by_row, tables):
             section = None
             if timeline_header in region:
@@ -496,6 +497,7 @@ def _blocks_indexed(
             extra = detect_params_block(
                 sheet, region, date1904, edges, defined_names,
                 bounded=bool(tables), section=section,
+                metadata=next((metadata[r] for r in region if r in metadata), None),
             )
             if extra is not None:
                 blocks.append(extra)

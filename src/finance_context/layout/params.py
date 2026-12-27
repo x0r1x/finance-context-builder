@@ -48,10 +48,15 @@ def detect_params_block(
     *,
     bounded: bool = False,
     section: int | None = None,
+    metadata: dict[int, str] | None = None,
 ) -> Block | None:
     if _looks_like_grid(by_row, date1904):
         return _grid_title_block(sheet, by_row, date1904)
     roles = _column_roles(by_row, date1904, sheet, edges or [])
+    if metadata:
+        # The table header already identified these fields. A numeric
+        # majority in a date or index column cannot make it a measure.
+        roles.update(metadata)
     if bounded and "label" not in roles.values():
         _amount_fields(by_row, date1904, roles)
     label_col = _label_column(by_row, date1904, roles)
@@ -1242,6 +1247,7 @@ def _axis_headers(
                 "note",
                 "unknown",
                 "index",
+                "stub",
             }:
                 continue
             names[col] = text

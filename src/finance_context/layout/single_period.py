@@ -328,6 +328,7 @@ def _body_rows(by_row, rows, header, columns, evidence, date1904, indexed_end):
         value = cells.get(period)
         text = (_text(value, date1904) or "") if value else ""
         measure = bool(value and (_formula(value) or _is_number(text)))
+        indexed = False
         # Textual section titles and footnotes are not extra measures.
         # A numeric neighbour or even an uncached formula is a rival source.
         for col, cell in cells.items():
@@ -336,8 +337,16 @@ def _body_rows(by_row, rows, header, columns, evidence, date1904, indexed_end):
             if roles.get(col) == "index":
                 if _index_section(cell, cells.values(), roles, date1904):
                     continue
-                if name not in cells or not _index_value(cell, date1904):
+                if not _index_value(cell, date1904):
                     return None
+                indexed = indexed_end is not None
+                if name not in cells and not indexed:
+                    return None
+                continue
+            if (
+                indexed_end is not None and roles.get(col) == "note"
+                and _index_value(cell, date1904)
+            ):
                 continue
             other = _text(cell, date1904) or ""
             if _formula(cell) or _is_number(other):
@@ -345,6 +354,11 @@ def _body_rows(by_row, rows, header, columns, evidence, date1904, indexed_end):
             if measure and not roles.get(col) and _calendar_caption(other):
                 return None
         label_text = _text(cells.get(name, {}), date1904) or ""
+        if indexed and name not in cells:
+            # Keep a gap in the published series. Neither a unit nor a
+            # code supplies the missing name of this particular measure.
+            previous = row
+            continue
         if not measure:
             # Section headings can be indented independently of the row
             # label, with a unit or note beside them. Numbered inline text

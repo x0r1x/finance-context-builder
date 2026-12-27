@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import re
 from bisect import bisect_right
 from dataclasses import dataclass, field
 from itertools import groupby
@@ -18,6 +19,15 @@ class IndexedTable:
     last: int
     codes: set[tuple[int, int]]
     measures: set[int] = field(default_factory=set)
+    metadata: dict[int, str] = field(default_factory=dict)
+
+
+def _field_role(text: str) -> str | None:
+    # An explicit date field is part of the record, even when Excel stores
+    # simple numbers there. It still competes with the report's single year.
+    if re.fullmatch(r"(?:dates?|дат[аы])", text.strip(" .:"), re.IGNORECASE):
+        return "stub"
+    return _caption_role(text)
 
 
 def _fields(cells, date1904):
@@ -30,7 +40,7 @@ def _fields(cells, date1904):
     ):
         return None
     roles = {
-        c["col"]: _caption_role(text)
+        c["col"]: _field_role(text)
         for c in cells
         if not (c.get("hidden") or c.get("formula_raw") or c.get("formula_template"))
         and (text := _text(c, date1904))
@@ -38,26 +48,32 @@ def _fields(cells, date1904):
     indexes = {col for col, role in roles.items() if role == "index"}
     names = {col for col, role in roles.items() if role == "label"}
     values = {col for col, role in roles.items() if role in {None, "value"}}
-    notes = {col for col, role in roles.items() if role == "note"}
     if indexes and len(names) == 1 and values:
-        return indexes, names.pop(), values, notes
+        return indexes, names.pop(), values, roles
     return None
 
 
 def indexed_tables(by_row: dict[int, list[dict]], date1904: bool) -> list[IndexedTable]:
     """A gap or a section does not change the fields of a continuing report.
 
-    Use the occupied name and measure slots to prove continuation. A number
-    in the former code slot alone is not evidence that it is still a code.
+    An incomplete line may precede the first amount. Keep its codes tentative
+    until the declared fields resume. Otherwise a later list of amounts in
+    the old index column would be lost.
     """
     tables = []
     active = None
+    pending: set[tuple[int, int]] = set()
     for row in sorted(by_row):
         cells = by_row[row]
         fields = _fields(cells, date1904)
         if fields:
-            indexes, name, values, notes = fields
-            active = IndexedTable(row, row, set())
+            indexes, name, values, roles = fields
+            notes = {col for col, role in roles.items() if role == "note"}
+            units = {col for col, role in roles.items() if role == "unit"}
+            dates = {col for col, role in roles.items() if role == "stub"}
+            metadata = {col: roles[col] for col in indexes | units | dates | notes | {name}}
+            active = IndexedTable(row, row, set(), metadata=metadata)
+            pending.clear()
             tables.append(active)
             continue
         if active is None:
@@ -83,26 +99,44 @@ def indexed_tables(by_row: dict[int, list[dict]], date1904: bool) -> list[Indexe
             if len(captions) > 1 or any(_caption_role(t) == "label" for t in captions):
                 active = None
             continue
-        if name not in content or not _label_piece(content[name], date1904):
-            active = None
-            continue
         amounts = values.intersection(numeric)
-        # A parameter table can end in textual choices or statuses. A
-        # populated description or note alone cannot prove continuation:
-        # look for text in the very fields that carried measures above.
-        if not amounts and not (
-            numeric <= indexes
-            and all(_index_value(content[col], date1904) for col in numeric)
-            and active.measures.intersection(content)
-        ):
-            active = None
-            continue
-        active.measures.update(amounts)
-        active.last = row
-        active.codes.update(
+        for col in notes & numeric:
+            if not _index_value(content[col], date1904):
+                # A computed or formatted amount under a note caption
+                # still needs the ordinary content-based classification.
+                active.metadata.pop(col, None)
+        codes = {
             (row, col) for col in indexes.intersection(content)
             if _index_value(content[col], date1904)
-        )
+        }
+        named = name in content and bool(_label_piece(content[name], date1904))
+        if not named or not amounts:
+            # A literal code and the surviving fields must agree. A formula
+            # or currency-formatted number in its place is a competing value.
+            unit_fields = units.intersection(content)
+            if (
+                not codes
+                or numeric - (indexes | notes | dates | values)
+                or any((row, col) not in codes for col in numeric & indexes)
+                or any(not is_unit_text(_text(content[c], date1904)) for c in unit_fields)
+                or (not named and (name in content or not amounts or not unit_fields))
+            ):
+                active = None
+                continue
+            # A trailing blank in a contiguous set of labelled, unit-bearing
+            # lines still has a confirmed field layout. Beyond a break, only
+            # a later matching measure can establish continuity.
+            if not named or not (
+                active.measures.intersection(content)
+                or (active.measures and row == active.last + 1 and unit_fields)
+            ):
+                pending.update(codes)
+                continue
+        active.codes.update(pending)
+        pending.clear()
+        active.codes.update(codes)
+        active.measures.update(amounts)
+        active.last = row
     return [table for table in tables if table.codes]
 
 

@@ -405,3 +405,101 @@ def test_previous_formula_or_amount_keeps_its_own_region(prior):
         by_row[r] = [dict(col=c, cached_value=v) for c, v in enumerate(fields, start=1)]
     regions = parameter_regions(by_row, indexed_tables(by_row, False))
     assert [sorted(region) for region in regions] == [[1], [3, 4]]
+
+
+@pytest.mark.parametrize("en", [False, True])
+@pytest.mark.parametrize("missing,marker", [(13, None), (13, "–"), (14, None), (17, None)])
+def test_incomplete_line_does_not_end_a_report_or_extend_it_to_new_amounts(
+    tmp_path, en, missing, marker,
+):
+    code, unit = ("G", "C") if en else ("C", "G")
+    currency, scale = ("USD", 1) if en else ("RUB", 1000)
+    money = "USD" if en else "тыс. руб."
+    cells = [
+        _text("L11", "Fiscal year" if en else "Отчетный год"),
+        _text(code + "12", "Indicator code" if en else "Код статьи"),
+        _text("E12", "Item" if en else "Показатель"),
+        _text(unit + "12", "Unit" if en else "Ед. изм."),
+        _text("I12", "Note" if en else "Примечание"),
+        CellSpec("L12", "2037"),
+    ]
+    labels = (
+        ["Receipts", "VAT refunds", "Insurance", "Land rent", "Property tax"]
+        if en else ["Поступления", "Возмещение НДС", "Страхование", "Аренда", "Налог на имущество"]
+    )
+    expected = []
+    for r, label in enumerate(labels, 13):
+        cells.extend([
+            CellSpec(code + str(r), str(1990 + r)), _text(f"E{r}", label),
+            _text(unit + str(r), money),
+        ])
+        if r == missing:
+            cells.append(_text(f"I{r}", "See appendix" if en else "См. расчёт"))
+            if marker:
+                cells.append(_text(f"L{r}", marker))
+            continue
+        value = 2023 if r == 15 else r * 2
+        cells.append(CellSpec(f"L{r}", str(value), formula="2000+23" if r == 15 else None))
+        expected.append((f"L{r}", label, "2037", str(value), str(value * scale), currency))
+    # The former index contains amounts. Its unit and label still line up.
+    for r, value in enumerate((2023, 117, 508), 24):
+        label = ("Rent payment " if en else "Арендный платёж ") + str(r)
+        cells.extend([
+            CellSpec(code + str(r), str(value)), _text(f"E{r}", label),
+            _text(unit + str(r), money),
+        ])
+        expected.append((code + str(r), label, "value", str(value), str(value * scale), currency))
+    rows = published_rows(tmp_path, SheetSpec("Schedule", cells))
+    obs = [o for _, series in rows for o in series]
+    assert len({o["source"]["cell"] for o in obs}) == len(obs)
+    assert sorted(
+        (
+            o["source"]["cell"], o["label"], o["period_id"], o["value"],
+            o["normalized_value"], o["unit"]["currency"],
+        )
+        for o in obs if o["normalized_value"] is not None
+    ) == sorted(expected)
+    for o in obs:
+        if o["source"]["cell"] == f"L{missing}":
+            assert o["value"] == marker and o["normalized_value"] is None
+        else:
+            assert o["value_status"] == "cached"
+
+
+@pytest.mark.parametrize("en", [False, True])
+def test_competing_date_is_metadata_and_year_like_amount_is_money(tmp_path, en):
+    book = _report(en, "E", year_codes=True)
+    book.cells.append(_text("J5", "Date" if en else "Дата"))
+    for r in range(6, 9):
+        book.cells.append(CellSpec(f"J{r}", str(2017 + r)))
+    next(c for c in book.cells if c.addr == "H6").value = "2023"
+    rows = published_rows(tmp_path, book)
+    scale = 1 if en else 1000
+    expected = [
+        (f"H{r}", "value", str(value * scale)) for r, value in enumerate((2023, 59, 73), 6)
+    ]
+    assert sorted(
+        (o["source"]["cell"], o["period_id"], o["normalized_value"])
+        for _, series in rows for o in series
+    ) == [("G4", "G4", None), *expected]
+
+
+@pytest.mark.parametrize("en", [False, True])
+@pytest.mark.parametrize("missing_name", [False, True])
+def test_numeric_note_or_missing_label_cannot_reclassify_the_next_line(
+    tmp_path, en, missing_name,
+):
+    book = _report(en, "E", year_codes=True)
+    book.cells.append(_text("F5", "Note" if en else "Примечание"))
+    if missing_name:
+        book.cells = [c for c in book.cells if c.addr != "C7"]
+    else:
+        book.cells.append(CellSpec("F7", "7"))
+    rows = published_rows(tmp_path, book)
+    assert sorted(
+        (o["source"]["cell"], o["period_id"], o["value"])
+        for _, series in rows for o in series
+    ) == [
+        (f"H{r}", "2025", value) for r, value in enumerate(("137", "59", "73"), 6)
+        if r != 7 or not missing_name
+    ]
