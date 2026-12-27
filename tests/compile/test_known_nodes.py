@@ -19,7 +19,7 @@ from finance_context.models.context import SCHEMA_VERSION
 from finance_context.settings import Settings
 from finance_context.store.fs import read_parquet
 
-_SCHEMA_ID = "36e24300fce9275d48328e5875a5a8dfc9ebf52617e6860b7d292eb30294000b"
+_SCHEMA_ID = "db00f6f617db53f525f26cef8d1d3c61abab429f8c89d875890f01e53ce5e79a"
 
 
 def test_compile_schema_id_includes_range_policy_and_omitted_args() -> None:
