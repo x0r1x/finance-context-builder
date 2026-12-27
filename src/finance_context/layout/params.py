@@ -86,8 +86,7 @@ def attach_stub_cells(
     label_span: list[int],
     period_cols: set[int],
     date1904: bool,
-    by_row: dict[int, list[dict]] | None = None,
-    floor_row: int | None = None,
+    headers: ColumnHeaders | None = None,
     name_cols: set[int] | None = None,
     note_cols: set[int] | None = None,
     index_cols: set[int] | None = None,
@@ -118,11 +117,7 @@ def attach_stub_cells(
             and is_measure_value(_text(cell, date1904))
         ):
             role = "unit"
-        header = None
-        if by_row is not None and floor_row is not None:
-            header = column_header_text(
-                by_row, col, row.row, floor_row, date1904, label_col=row.label_col
-            )
+        header = headers.above(col, row.row, row.label_col) if headers else None
         if col in indexes or (header and _is_index_header(header)):
             if role is None and not _text(cell, date1904) and not cell.get("formula_template"):
                 continue
@@ -148,6 +143,8 @@ def column_header_text(
     floor_row: int,
     date1904: bool,
     label_col: int | None = None,
+    *,
+    previous: str | None = None,
 ) -> str | None:
     """Nearest short caption above `row` in the same column, not a number, unit, or date.
 
@@ -163,14 +160,40 @@ def column_header_text(
             return caption
         if label_col is not None and _opens_section(cells, label_col, date1904):
             return None
-    return None
+    return previous
+
+
+class ColumnHeaders:
+    """Incremental caption lookups for one band, including columns with no caption."""
+
+    def __init__(self, by_row: dict[int, list[dict]], floor_row: int, date1904: bool):
+        self.by_row = by_row
+        self.floor_row = floor_row
+        self.date1904 = date1904
+        self._last: dict[tuple[int, int | None], tuple[int, str | None]] = {}
+
+    def above(self, col: int, row: int, label_col: int | None) -> str | None:
+        if row <= self.floor_row:
+            return None
+        # An abstract-row probe has no label boundary. The final row can have
+        # one, so its search may stop at a different section in the same column.
+        key = col, label_col
+        start, previous = self._last.get(key, (self.floor_row, None))
+        if row < start:
+            start, previous = self.floor_row, None
+        # The previous query excluded its own row. Include it this time.
+        value = column_header_text(
+            self.by_row, col, row, start, self.date1904, label_col, previous=previous
+        )
+        self._last[key] = row, value
+        return value
 
 
 def _caption(cell: dict | None, text: str | None) -> str | None:
     if not text:
         return None
     stripped = text.strip()
-    if _is_number(stripped) or _unit_text_hides_title(stripped) or len(stripped) > 24:
+    if len(stripped) > 24 or _is_number(stripped) or _unit_text_hides_title(stripped):
         return None
     if cell is not None and cell.get("formula_raw"):
         return None
@@ -180,10 +203,12 @@ def _caption(cell: dict | None, text: str | None) -> str | None:
 
 
 def _opens_section(cells: list[dict], label_col: int, date1904: bool) -> bool:
-    for cell in sorted(cells, key=lambda item: int(item["col"])):
+    for cell in cells:
+        if int(cell["col"]) >= label_col:
+            continue
         text = _text(cell, date1904)
         if text and not _is_number(text):
-            return int(cell["col"]) < label_col
+            return True
     return False
 
 

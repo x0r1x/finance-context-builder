@@ -24,7 +24,7 @@ from finance_context.layout.format_words import (
     is_entry_instruction,
 )
 from finance_context.layout.models import LayoutRow
-from finance_context.layout.params import _is_index_header, attach_stub_cells
+from finance_context.layout.params import ColumnHeaders, _is_index_header, attach_stub_cells
 from finance_context.layout.periods import (
     _YEAR_KEY,
     LAYER_BOUNDS,
@@ -176,6 +176,8 @@ def _is_starter_row(row_cells: list[dict], date1904: bool) -> bool:
     # A row of "4Q" / "1 кв." is a header even when no year sits in the same cells.
     # Two tokens are a note. CFS keeps a run only from three periods.
     if calendar < 2:
+        if len(texts) < 3:
+            return False
         quarters = 0
         for text in texts:
             atom = classify_atom(text)
@@ -740,6 +742,7 @@ def _data_rows(
     previous_name_template: str | None = None
     trailing_col = max(period_cols) + 1 if period_cols else None
     segment_starts = [0]
+    headers = ColumnHeaders(by_row, band_rows[0], date1904) if band_rows else None
     for row_n in band_rows:
         if row_n in header_rows:
             continue
@@ -799,22 +802,23 @@ def _data_rows(
             label=label,
             check_row=check_row,
         )
-        probe = attach_stub_cells(
-            LayoutRow(row=row_n, label=label),
-            by_row[row_n],
-            label_span=label_span,
-            period_cols=period_cols,
-            date1904=date1904,
-            name_cols=name_cols,
-            note_cols=note_cols,
-            index_cols=index_cols,
-            unit_cols=unit_cols,
-            by_row=by_row,
-            floor_row=band_rows[0] if band_rows else None,
-        )
+        probe = None
+        if kind == "abstract":
+            probe = attach_stub_cells(
+                LayoutRow(row=row_n, label=label),
+                by_row[row_n],
+                label_span=label_span,
+                period_cols=period_cols,
+                date1904=date1904,
+                name_cols=name_cols,
+                note_cols=note_cols,
+                index_cols=index_cols,
+                unit_cols=unit_cols,
+                headers=headers,
+            )
         # Repeated label formulas also name unfilled inputs in the same list.
         # Use the preceding fact at this level as evidence for that run.
-        if kind == "abstract" and (
+        if probe is not None and (
             _has_data_stub(probe, by_row[row_n], date1904)
             or (
                 out
@@ -878,8 +882,7 @@ def _data_rows(
             label_span=label_span,
             period_cols=period_cols,
             date1904=date1904,
-            by_row=by_row,
-            floor_row=band_rows[0] if band_rows else None,
+            headers=headers,
             name_cols=name_cols,
             note_cols=note_cols,
             index_cols=index_cols,
@@ -894,7 +897,7 @@ def _data_rows(
             while parent_stack and parent_stack[-1].indent >= indent:
                 parent_stack.pop()
             parent_stack.append(item)
-        if kind == "abstract" and not is_unit_text(label):
+        if kind == "abstract" and not unit_caption:
             section_stack.append(item)
     segment_starts.append(len(out))
     for lo, hi in pairwise(segment_starts):
@@ -1017,9 +1020,10 @@ def _rewire_parents(
     ]
     section_stack: list[int] = []
     seed_on = seed is not None
+    unit_rows = units if units is not None else [is_unit_text(row.label) for row in rows]
     for index, row in enumerate(rows):
         indent = row.indent
-        if is_unit_text(row.label):
+        if unit_rows[index]:
             row.section_path = [
                 *( [seed.label] if seed_on and seed is not None else [] ),
                 *[rows[item].label for item in section_stack],
@@ -1557,23 +1561,25 @@ def _extra_name_columns(
     left = min(period_cols)
     start = max(label_span) + 1
     limit = max(label_span) + 4
-    found: dict[int, list[str]] = defaultdict(list)
+    candidates = {
+        col for col in range(start, min(left, limit + 1)) if column_roles.get(col) == "label"
+    }
+    found: set[int] = set()
     for row_n in band_rows:
+        if not candidates:
+            break
         if row_n in header_rows:
             continue
-        seen: set[int] = set()
         for cell in by_row[row_n]:
             col = int(cell["col"])
-            if col < start or col > limit or col >= left or col in period_cols or col in seen:
-                continue
-            if cell.get("hidden") or column_roles.get(col) in _NAME_COLUMN_SKIP:
+            if col not in candidates or cell.get("hidden"):
                 continue
             text = _label_piece(cell, date1904)
             if text is None or is_entry_instruction(text) or _calendar_caption(text):
                 continue
-            seen.add(col)
-            found[col].append(text.strip().casefold())
-    return {col for col in found if column_roles.get(col) == "label"}
+            found.add(col)
+            candidates.remove(col)
+    return found
 
 
 def _calendar_caption(text: str) -> bool:
@@ -1767,6 +1773,19 @@ def _composed_label(
         pieces.append((text, cell, depth))
     if not pieces:
         return None, 0, None, set()
+    chosen = pieces if len(pieces) == 1 else _choose_label_pieces(pieces)
+    anchor_text, cell, depth = chosen[0]
+    lead = anchor_text[: len(anchor_text) - len(anchor_text.lstrip(" \t"))]
+    body = " ".join(text.strip() for text, _cell, _depth in chosen)
+    anchor = int(cell["col"])
+    if span and anchor in span:
+        depth = span.index(anchor)
+    name_cols = {col for text, _cell, _depth in chosen for col in piece_cols[text.casefold()]}
+    return lead + body, depth, cell, name_cols
+
+
+def _choose_label_pieces(pieces: list[tuple[str, dict, int]]) -> list[tuple[str, dict, int]]:
+    """Prefer names over marks or units only when there are distinct alternatives."""
     content = [
         item
         for item in pieces
@@ -1777,18 +1796,7 @@ def _composed_label(
         # A basis caption can introduce several lines or sit beside one of
         # them. When the same row has a name to its right, use that name.
         names = [item for item in names if not _PER_BASIS_CAPTION.search(item[0])]
-    units = [item for item in pieces if is_unit_text(item[0])]
-    chosen = names or content or units or pieces
-    anchor_text = chosen[0][0]
-    lead = anchor_text[: len(anchor_text) - len(anchor_text.lstrip(" \t"))]
-    body = " ".join(text.strip() for text, _cell, _depth in chosen)
-    label = f"{lead}{body}"
-    _text0, cell, depth = chosen[0]
-    anchor = int(cell["col"])
-    if span and anchor in span:
-        depth = span.index(anchor)
-    name_cols = {col for text, _cell, _depth in chosen for col in piece_cols[text.casefold()]}
-    return label, depth, cell, name_cols
+    return names or content or [item for item in pieces if is_unit_text(item[0])] or pieces
 
 
 def _label_piece(cell: dict, date1904: bool) -> str | None:

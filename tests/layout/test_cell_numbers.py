@@ -11,6 +11,9 @@ def test_parse_number_accepts_grouped_and_decimal_text() -> None:
     assert parse_number("1\xa0230,5") == 1230.5
     assert parse_number("1\u202f230") == 1230
     assert parse_number("-12,5") == -12.5
+    assert parse_number("１\u202f２,５e-1") == 1.25
+    assert parse_number("Revenue 125") is None
+    assert parse_number("Объём 1 250") is None
     assert parse_int("2024") == 2024
     assert parse_int("1 230") == 1230
 

@@ -370,6 +370,75 @@ def test_index_names_a_value_column_and_stays_a_unit_cell() -> None:
     assert column_header_text(currency, 5, 6, 5, False) is None
 
 
+@pytest.mark.parametrize("title", [None, "Базовый сценарий", "Credit limit"])
+def test_stub_search_visits_each_previous_row_once_per_column(title: str | None) -> None:
+    from finance_context.layout.rows import _data_rows
+
+    class Rows(dict):
+        reads = 0
+
+        def get(self, key, default=None):
+            self.reads += 1
+            return super().get(key, default)
+
+    rows = Rows({4: [_c("Debt", "C4", title)]})
+    for n in range(5, 105):
+        rows[n] = [
+            _c("Debt", f"B{n}", f"Лизинговый платёж {n}"),
+            _c("Debt", f"C{n}", str(n * 10)),
+            _c("Debt", f"E{n}", "31,5"),
+            _c("Debt", f"F{n}", "33"),
+        ]
+    result = _data_rows(rows, list(rows), {4}, [2], False, {5, 6})
+    assert len(result) == 100
+    for row in result:
+        assert [(c.col, c.role, c.header) for c in row.cells] == [(3, "value", title)]
+    # Allow other linear lookups, but catch a backwards scan per fact even
+    # when the column has no eligible caption anywhere in the band.
+    assert rows.reads <= 4 * len(rows)
+
+
+@pytest.mark.parametrize("date1904", [True, False])
+def test_incremental_titles_respect_sections_gaps_and_label_columns(date1904: bool) -> None:
+    from finance_context.layout.params import ColumnHeaders, column_header_text
+
+    rows = {
+        1: [_c("Plan", "D1", "Previous band")],
+        3: [_c("Plan", "D3", "Index"), _c("Plan", "E3", "Rate")],
+        4: [_c("Plan", "D4", "EUR'000")],
+        5: [_c("Plan", "D5", "31.12.2026")],
+        6: [_c("Plan", "D6", "Forecast", formula="=A1")],
+        7: [_c("Plan", "D7", "Не является заголовком столбца")],
+        9: [_c("Plan", "D9", "1,25"), _c("Plan", "B9", "Расчёт долга")],
+        12: [_c("Plan", "A12", "New loan"), _c("Plan", "D12", "Ставка")],
+    }
+    headers = ColumnHeaders(rows, 2, date1904)
+    for col, row, label_col, expected in [
+        (4, 1, 3, None),
+        (4, 3, 3, None),
+        (4, 9, 3, "Index"),
+        (5, 9, 3, "Rate"),
+        (4, 10, None, "Index"),
+        (4, 10, 3, None),
+        (4, 10, 2, "Index"),
+        (4, 12, 3, None),
+        (4, 13, 3, "Ставка"),
+        (4, 13, 3, "Ставка"),
+        (4, 8, 3, "Index"),
+        (4, 14, 3, "Ставка"),
+    ]:
+        assert column_header_text(rows, col, row, 2, date1904, label_col) == expected
+        assert headers.above(col, row, label_col) == expected
+
+
+def test_single_distinct_label_preserves_indent_anchor_and_all_name_columns() -> None:
+    from finance_context.layout.rows import _composed_label
+
+    cells = [_c("Cash", "C4", "  Приток "), _c("Cash", "E4", "  ПРИТОК ")]
+    result = _composed_label(cells, [3, 5], False, include_hidden=False, span=[1, 3, 5])
+    assert result == ("  Приток", 1, cells[0], {3, 5})
+
+
 def test_prose_and_shortcut_sheets_are_rejected() -> None:
     cells = [
         _c("Cover", "A1", "Strictly confidential educational material for modelling."),

@@ -195,8 +195,7 @@ _NOT_PERIOD = frozenset(
 
 def is_total_word(text: str | None) -> bool:
     """A total hint. Arithmetic, not this word, decides the column."""
-    folded = _fold(text or "").strip(".")
-    return bool(folded) and any(matches_entry(folded, entry) for entry in TOTAL_WORDS)
+    return accepts(TOTAL_WORDS, text or "")
 
 
 def blocked_surface(surface: str) -> bool:
@@ -211,22 +210,29 @@ def _fold(text: str) -> str:
 
 def matches_entry(surface: str, entry: str) -> bool:
     """True when ``surface`` is ``entry``, or ``entry`` plus one listed ending."""
-    token = _fold(surface).strip(".")
-    root = _fold(entry).strip(".")
-    if not token or not root:
-        return False
-    if token == root:
-        return True
-    if token in _NOT_PERIOD or " " in root or len(root) <= _SHORT:
-        return False
-    if token.startswith(root) and token[len(root) :] in _INFLECTIONS:
-        return True
-    return _same_paradigm(token, root)
+    return accepts((entry,), surface)
 
 
 def accepts(entries: tuple[str, ...], surface: str) -> bool:
     """True when ``surface`` matches one word in ``entries``."""
-    return any(matches_entry(surface, entry) for entry in entries)
+    return _fold(surface).strip(".") in _accepted_forms(entries)
+
+
+@cache
+def _accepted_forms(entries: tuple[str, ...]) -> frozenset[str]:
+    """Expand a closed vocabulary once. Never cache the sheet's labels."""
+    roots = {_fold(entry).strip(".") for entry in entries}
+    roots.discard("")
+    forms: set[str] = set()
+    for root in roots:
+        if " " in root or len(root) <= _SHORT:
+            continue
+        forms.update(root + suffix for suffix in _INFLECTIONS)
+        if paradigm := _paradigm(root):
+            stem, endings = paradigm
+            forms.update(stem + ending for ending in endings)
+    # A blocked lookalike can still be an explicit entry in its own list.
+    return frozenset(roots | (forms - _NOT_PERIOD))
 
 
 def _paradigm(root: str) -> tuple[str, frozenset[str]] | None:
@@ -238,13 +244,6 @@ def _paradigm(root: str) -> tuple[str, frozenset[str]] | None:
             return root[:-1], forms
         return root[: -len(ending)], forms
     return None
-
-
-def _same_paradigm(token: str, root: str) -> bool:
-    found = _paradigm(root)
-    if found is None or not token.startswith(found[0]):
-        return False
-    return token[len(found[0]) :] in found[1]
 
 
 def _candidate(entry: str) -> str:

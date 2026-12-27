@@ -214,7 +214,9 @@ def parse_number(text: str) -> float | None:
     ``inf``, ``nan`` and an underscore are not numbers: ``float`` accepts
     them, and ``int`` of infinity or NaN aborts the whole workbook.
     """
-    if "_" in text:
+    # No finite decimal starts with a letter. Avoid translating entire captions
+    # and throwing ValueError for each numeric probe of a text column.
+    if (text and text[0].isalpha()) or "_" in text:
         return None
     cleaned = text.translate(_IGNORED_SPACE).replace(",", ".")
     if not cleaned:
