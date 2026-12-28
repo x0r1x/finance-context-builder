@@ -7,6 +7,8 @@ from collections.abc import Callable, Collection, Sequence
 from pathlib import Path
 
 from finance_context.context.copy_units import (
+    _proven_sources,
+    apply_local_scale,
     cached_cells,
     copy_caches,
     copy_cell_accepts,
@@ -64,6 +66,18 @@ def build_observations(
     selected = found[:limit]
     if cell_cache is not None:
         _inherit_copy_units(context, axes, selected, by_cell.values(), cell_cache)
+        local = [
+            (item, row) for item, row in selected
+            if item.scale_factor is None and item.normalized_value is not None
+            and item.unit.kind in {"money", "price"} and item.unit.currency
+            and sum(1 for c in row.cells if c.role == "unit" and c.cached_value) == 1
+        ]
+        if local:
+            caches = cached_cells(cell_cache, [_cell_id(item) for item, _ in local])
+            by_addr = {f"{c['sheet']}!{c['addr']}": c for c in caches}
+            for item, row in local:
+                if cache := by_addr.get(_cell_id(item)):
+                    apply_local_scale(item, row, cache)
         # В смешанном ряду единица строки относится только к числовым соседям.
         ambiguous = [
             item for item, _ in selected
@@ -122,7 +136,7 @@ def _inherit_copy_units(
 ) -> None:
     targets = {
         _cell_id(item) for item, _row in selected
-        if item.value is not None and item.unit.kind in (None, "money")
+        if item.value is not None and item.unit.kind in (None, "money", "price")
         and (item.scale_factor is None or item.unit.currency is None)
     }
     if not targets:
@@ -178,20 +192,6 @@ def _inherit_copy_units(
             )
 
 
-def _proven_sources(start: str, proven: dict[str, str]) -> list[str] | None:
-    """Return the full confirmed path, or None if it enters a cycle."""
-    seen = {start}
-    chain: list[str] = []
-    current = proven.get(start)
-    while current is not None:
-        if current in seen:
-            return None
-        seen.add(current)
-        chain.append(current)
-        current = proven.get(current)
-    return chain
-
-
 def _published_unit(
     views: dict[str, list[tuple[Observation, BlockRow]]], cell: str,
 ) -> tuple | None:
@@ -235,6 +235,10 @@ def _money_context_origin(
         if unit == ():
             continue
         kind, currency, scale, factor = unit
+        # A direct copy can use its source's own quote or price. Never
+        # infer a denominator through an intervening monetary amount.
+        if cell == chain[0] and kind in {"ratio", "price"}:
+            return cell
         complete = (
             kind == "money" and currency is not None and scale is not None
             and factor is not None and scale_factor_for(scale) == factor
