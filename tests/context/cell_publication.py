@@ -1,13 +1,14 @@
 """Observe a fresh pipeline publication through storage and the actual ASGI routes."""
 
 import json
+import os
 from dataclasses import dataclass
 from hashlib import sha256
 from pathlib import Path
 
 import pyarrow.parquet as pq
 from fastapi.testclient import TestClient
-from tests.context.cell_oracle import ROWS, Binding, Point, expected_points, read_cells, workbook
+from tests.context.cell_oracle import Point, expected_points, read_cells, sample
 
 from finance_context.api.app import create_app
 from finance_context.app.pipeline import Pipeline
@@ -39,21 +40,26 @@ class Publication:
     limited: dict
     full: dict
     traces: dict
+    batches: list[tuple[list[str], dict]]
 
 
-def publish(root: Path, stream: bool) -> Publication:
-    data = workbook()
+def publish(
+    root: Path, stream: bool, name: str = "original", session: str | None = None,
+) -> Publication:
+    data, rows = sample(name)
     source = read_cells(data)
-    expected = list(expected_points(source))
+    expected = list(expected_points(source, rows))
     job = sha256(data).hexdigest()
     print(f"XLSX sha256={job} stream={stream}")
+    session = session if session is not None else os.getenv("SESSION_ID", "local")
     settings = Settings(
+        session_id=session,
         data_dir=root, _env_file=None, embedded_worker=False, redis_url=f"unix://{root}/unused.sock",
         minio_endpoint="", minio_bucket="", minio_access_key="", minio_secret_key=None,
         parse_streaming=stream, graph_stream=stream,
         json_stream=stream, layout_columnar_facts=stream,
     )
-    dest = session_job_dir(root, job)
+    dest = session_job_dir(root, job, settings.session_id)
     shared = shared_book_dir(root, job)
     path = shared / "source/source.xlsx"
     path.parent.mkdir(parents=True)
@@ -64,12 +70,6 @@ def publish(root: Path, stream: bool) -> Publication:
     )
     context = json.loads((dest / "context/context.json").read_bytes())
     graph = json.loads((dest / "graph/graph.json").read_bytes())
-    keys = sorted({p.owner for p in expected})
-    direct = build_observations(
-        ContextDocument.model_validate(context),
-        [FormulaLink.model_validate(link) for link in graph["links"]],
-        row_keys=keys, limit=48, cell_cache=shared / "ir/cells.parquet",
-    )
     with TestClient(create_app(settings)) as client:
         def get(route, **params):
             response = client.get(f"/v1/context-jobs/{job}/{route}", params=params)
@@ -78,46 +78,33 @@ def publish(root: Path, stream: bool) -> Publication:
 
         assert get("context.json") == context
         catalog = get("catalog")
+        # Use opaque keys only as selectors. Expectations predate the pipeline run.
+        keys = [r["row_key"] for r in catalog["rows"]]
         limited = get("observations", row_key=keys)
         full = get("observations", row_key=keys, limit=48)
+        batches = []
+        if len(expected) > 48:
+            # The endpoint has no observation offset. Each selected row has three years.
+            for start in range(0, len(keys), 16):
+                selected = keys[start:start + 16]
+                batches.append((selected, get("observations", row_key=selected, limit=48)))
         traces = {}
-        for axis, row in ROWS:
-            addr = f"{axis.unit_col}{row}"
-            traces[axis.sheet, addr] = get(
-                "graph/trace", **{"from": f"{axis.sheet}!{addr}", "depth": 1}
-            )["nodes"]
+        for axis, row in rows:
+            for col in (axis.label_col, axis.unit_col):
+                addr = f"{col}{row}"
+                traces[axis.sheet, addr] = get(
+                    "graph/trace", **{"from": f"{axis.sheet}!{addr}", "depth": 1}
+                )["nodes"]
 
+    direct = build_observations(
+        ContextDocument.model_validate(context),
+        [FormulaLink.model_validate(link) for link in graph["links"]],
+        row_keys=keys, limit=len(expected), cell_cache=shared / "ir/cells.parquet",
+    )
     return Publication(
         source, expected, by_address(shared / "raw/cells.parquet"),
         by_address(shared / "ir/cells.parquet"),
         json.loads((shared / "layout/layout.json").read_bytes()),
         by_address(dest / "graph/index.parquet"), context,
-        direct.model_dump(mode="json", by_alias=True), catalog, limited, full, traces,
+        direct.model_dump(mode="json", by_alias=True), catalog, limited, full, traces, batches,
     )
-
-
-def observation(item):
-    source = item["source"]
-    unit = item["unit"]
-    return Point(
-        source["sheet"], source["cell"], item["timeline"]["axis_id"], item["row_key"],
-        item["label"], item["period_id"], item["value"], item["value_status"],
-        item["formula"]["text"], unit["kind"],
-    )
-
-
-def unit_evidence(book, axis, row):
-    sheet, addr = axis.sheet, f"{axis.unit_col}{row}"
-    layout, = (
-        r for s in book.layout["sheets"] if s["name"] == sheet
-        for b in s["blocks"] if axis.id in b["axis_ids"]
-        for r in b["rows"] if r["row"] == row
-    )
-    context, = (
-        r for b in book.context["blocks"] if b["sheet"] == sheet and axis.id in b["axis_ids"]
-        for r in b["rows"] if r["row"] == row
-    )
-    roles = tuple((c["col"], c["role"]) for c in layout["cells"])
-    units = tuple((c["addr"], c["role"], c["cached_value"]) for c in context["cells"])
-    owner = book.index.get((sheet, addr), {}).get("row_key")
-    return Binding(roles, units, owner)

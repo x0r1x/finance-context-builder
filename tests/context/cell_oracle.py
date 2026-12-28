@@ -7,6 +7,7 @@ from xml.etree import ElementTree as ET
 from zipfile import ZipFile
 
 import xlsxwriter
+from xlsxwriter.utility import xl_cell_to_rowcol, xl_col_to_name
 
 
 def workbook() -> bytes:
@@ -89,26 +90,30 @@ class Measure:
     currency: str | None = None
     per: str | None = None
 
-    @property
-    def physical(self):
-        return self.caption is not None and self.kind is None
-
 
 @dataclass(frozen=True)
 class Axis:
+    """Physical table coordinates, independent of row, block and timeline identifiers."""
+
     sheet: str
     header: int
+    label_col: str
     unit_col: str
-    columns: str
-
-    @property
-    def id(self):
-        return f"{self.sheet}!r{self.header}"
+    columns: tuple[str, ...]
 
 
-PLAN = Axis("План", 2, "B", "CDE")
-LATER = Axis("План", 14, "D", "EFG")
-DEPOT = Axis("Depot", 2, "B", "CDE")
+def column(name: str) -> int:
+    return xl_cell_to_rowcol(name + "1")[1] + 1
+
+
+def address(col: int, row: int) -> str:
+    assert col > 0 and row > 0
+    return f"{xl_col_to_name(col - 1)}{row}"
+
+
+PLAN = Axis("План", 2, "A", "B", ("C", "D", "E"))
+LATER = Axis("План", 14, "A", "D", ("E", "F", "G"))
+DEPOT = Axis("Depot", 2, "A", "B", ("C", "D", "E"))
 
 # Manual annotations by local table and physical row. Never infer from another row,
 # a matching number, the builder's hints, or the appearance of a number format.
@@ -130,24 +135,80 @@ ROWS = {
 }
 
 
+def adjacent_workbook(wide: bool) -> bytes:
+    """Two calendars on one header row. The English variant exceeds the HTTP cap."""
+    data = BytesIO()
+    with xlsxwriter.Workbook(data, {"in_memory": True}) as book:
+        book.set_properties({"created": datetime(2024, 1, 1)})
+        if wide:
+            sheet = book.add_worksheet("Warehouse")
+            for start, year in (("D", 2032), ("Y", 2022)):
+                sheet.write_row(f"{start}7", ["Metric", "Unit", year, year + 1, year + 2])
+                for i, zone in enumerate(("North", "South", "Central")):
+                    row = 8 + 3 * i
+                    sheet.write_row(f"{start}{row}", [f"{zone} power use", "MWh", 7, 7, 7])
+                    sheet.write_row(f"{start}{row+1}", [f"{zone} fee", "USD per crate", 7, 7, 7])
+                    sheet.write_row(f"{start}{row+2}", [f"{zone} return share", "%", .2, .2, .2])
+        else:
+            sheet = book.add_worksheet("Склад")
+            for start, year in (("A", 2024), ("H", 2034)):
+                sheet.write_row(f"{start}2", ["Показатель", "Ед. изм.", year, year + 1, year + 2])
+                sheet.write_row(f"{start}3", ["Потребление", "MWh", 12, 12, 12])
+                sheet.write_row(f"{start}4", ["Цена обработки", "EUR per pallet", 12, 12, 12])
+                sheet.write_row(f"{start}5", ["Доля брака", "%", 12, 12, 12])
+    return data.getvalue()
+
+
+def sample(name):
+    if name == "original":
+        return workbook(), ROWS
+    if name == "adjacent":
+        axes = (
+            Axis("Склад", 2, "A", "B", ("C", "D", "E")),
+            Axis("Склад", 2, "H", "I", ("J", "K", "L")),
+        )
+        first_rows = [3]
+        price = Measure("EUR per pallet", "handling price", "price", "EUR", "pallet")
+    else:
+        assert name == "wide"
+        axes = (
+            Axis("Warehouse", 7, "D", "E", ("F", "G", "H")),
+            Axis("Warehouse", 7, "Y", "Z", ("AA", "AB", "AC")),
+        )
+        first_rows = [8, 11, 14]
+        price = Measure("USD per crate", "crate price", "price", "USD", "crate")
+    rows = {}
+    for axis in axes:
+        for n in first_rows:
+            rows[axis, n] = Measure("MWh", "megawatt hours", "count")
+            rows[axis, n + 1] = price
+            rows[axis, n + 2] = Measure("%", "share", "rate")
+    return adjacent_workbook(name == "wide"), rows
+
+
 @dataclass(frozen=True)
 class Point:
-    sheet: str
+    axis: Axis
+    row: int
     addr: str
-    axis: str
-    owner: str
     label: str
     year: str
     value: str | None
     status: str
     formula: str | None
-    kind: str | None
+    measure: Measure
+
+    @property
+    def normalized(self):
+        # All amounts use their stored denomination. Rates are already fractions.
+        # The explicit unit caption is separate from the cached numeric value.
+        return self.value
 
 
-def expected_points(cells):
-    for (axis, row), measure in ROWS.items():
+def expected_points(cells, rows):
+    for (axis, row), measure in rows.items():
         sheet = axis.sheet
-        label = cells[sheet, f"A{row}"]
+        label = cells[sheet, f"{axis.label_col}{row}"]
         assert label.type == "s"
         caption = cells.get((sheet, f"{axis.unit_col}{row}"))
         assert caption == (Cell("s", measure.caption) if measure.caption else None)
@@ -158,24 +219,6 @@ def expected_points(cells):
             assert header.type == source.type == "n"
             status = {None: "empty", "0": "zero_explicit"}.get(source.value, "cached")
             yield Point(
-                sheet, addr, axis.id, f"{sheet}|{row}|{axis.id}", label.value, header.value,
-                source.value, status, source.formula, measure.kind,
+                axis, row, addr, label.value, header.value,
+                source.value, status, source.formula, measure,
             )
-
-
-@dataclass(frozen=True)
-class Binding:
-    roles: tuple[tuple[int, str], ...]
-    units: tuple[tuple[str, str, str], ...]
-    owner: str | None
-
-
-def expected_binding(axis, row):
-    measure = ROWS[axis, row]
-    if measure.caption is None:
-        return Binding((), (), None)
-    return Binding(
-        ((ord(axis.unit_col) - ord("A") + 1, "unit"),),
-        ((f"{axis.unit_col}{row}", "unit", measure.caption),),
-        f"{axis.sheet}|{row}|{axis.id}",
-    )
