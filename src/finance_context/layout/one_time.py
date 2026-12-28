@@ -15,6 +15,10 @@ _SCALAR_HEADERS = frozenset(
 )
 
 
+def is_one_time_header(text: str) -> bool:
+    return text.strip().casefold() in _SCALAR_HEADERS
+
+
 @dataclass(frozen=True)
 class OneTimeField:
     header: int
@@ -96,7 +100,7 @@ def declared_field(group, columns, local):
         and int(c["col"]) < min(columns)
         and isinstance(c.get("cached_value"), str)
     }
-    marks = [(k, v) for k, v in stub.items() if v.casefold() in _SCALAR_HEADERS]
+    marks = [(k, v) for k, v in stub.items() if is_one_time_header(v)]
     if len(marks) != 1:
         return None
     col, mark = marks[0]
