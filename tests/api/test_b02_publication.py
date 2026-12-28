@@ -5,6 +5,7 @@ import os
 import shutil
 from pathlib import Path
 
+import pyarrow.parquet as pq
 import pytest
 from fastapi.testclient import TestClient
 from tests.helpers.xlsx import CellSpec, SheetSpec, build_xlsx
@@ -394,3 +395,263 @@ def test_colocated_ir_is_selected_only_for_its_own_publication(tmp_path):
         assert (shared / "ir/compile.json").is_file()
         _unavailable(api, plain, {"If-None-Match": "*"})
         assert api.get(trace).status_code == 409
+
+
+@pytest.mark.parametrize("stream", [False, True])
+def test_raw_replacement_reparses_only_untrusted_inputs(tmp_path, monkeypatch, stream):
+    data = _source(tmp_path / "first.xlsx", False)
+    foreign = _source(tmp_path / "second.xlsx", True)
+    api, dest, book, url = _publish(tmp_path, data, stream=stream)
+    _, _, other, _ = _publish(tmp_path, foreign, stream=stream)
+    cold = _documents(dest)
+    raw = book / "raw/cells.parquet"
+    shutil.copyfile(other / "raw/cells.parquet", raw)
+    calls = []
+    parse = pipeline.parse_workbook
+
+    def track(source, *args, **kwargs):
+        calls.append(source.read_bytes())
+        return parse(source, *args, **kwargs)
+
+    monkeypatch.setattr(pipeline, "parse_workbook", track)
+    _publish(tmp_path, data, stream=stream, generation=2)
+    assert calls == [data] and _documents(dest) == cold
+    with api:
+        assert api.get(url + "observations?q=Расход").json()["observations"][0]["value"] == "13"
+    (book / "ir/cells.parquet").write_bytes(b"broken")
+    _publish(tmp_path, data, stream=stream, generation=3)
+    _publish(tmp_path, data, stream=stream, generation=3)
+    assert calls == [data] and _documents(dest) == cold
+    shutil.copyfile(other / "raw/cells.parquet", raw)
+    (book / "source/source.xlsx").write_bytes(foreign)
+    with pytest.raises(pipeline.ContextError):
+        _publish(tmp_path, data, stream=stream, generation=4)
+    assert calls == [data]
+
+
+@pytest.mark.parametrize("stream", [False, True])
+def test_foreign_parquet_cannot_supply_a_copy_or_trace(tmp_path, stream):
+    from tests.helpers.xlsx import CellSpec as C
+
+    def model(path, foreign):
+        cells = [
+            C(f"C{row}", label, type="inlineStr")
+            for row, label in enumerate(("Item", "Sales", "Cost", "Copy"), 6)
+        ]
+        for i, col in enumerate("EFG"):
+            value = str(120 + 600 * foreign + i)
+            cells.extend([
+                C(col + "6", str(2027 + foreign + i)),
+                C(col + "7", value), C(col + "8", value),
+                C(col + "9", value, col + ("8" if foreign else "7")),
+            ])
+        return build_xlsx(path, sheets=[SheetSpec("Plan", cells)]).read_bytes()
+
+    data = model(tmp_path / "sales.xlsx", False)
+    other = model(tmp_path / "cost.xlsx", True)
+    api, dest, book, url = _publish(tmp_path, data, stream=stream)
+    _, peer, shared, _ = _publish(tmp_path, other, stream=stream)
+    cold = _documents(dest)
+    plain = url + "observations?q=Copy"
+    deep = plain + "&precedent_depth=1"
+    trace = url + "graph/trace?from=Plan!E9"
+    with api:
+        for name in ("graph/index.parquet", "graph/edges.parquet", "ir/cells.parquet", "format"):
+            original = api.get(deep)
+            [source] = original.json()["observations"][0]["formula"]["precedents"]
+            assert (source["period_id"], source["cell"], source["value"]) == ("2027", "E7", "120")
+            graph = name.startswith("graph/")
+            path = dest / name if graph else book / "ir/cells.parquet"
+            stat = path.stat()
+            temp = path.with_suffix(".new")
+            if name == "format":
+                pq.write_table(pq.read_table(path).drop(["number_format"]), temp)
+            else:
+                shutil.copyfile((peer if graph else shared) / name, temp)
+            os.utime(temp, ns=(stat.st_atime_ns, stat.st_mtime_ns))
+            if graph:
+                assert temp.stat().st_size == stat.st_size
+            temp.replace(path)
+            match = {"If-None-Match": original.headers["etag"]}
+            for headers in ({}, match, {"If-None-Match": "*"}):
+                _unavailable(api, deep, headers)
+            assert api.get(plain).status_code == (200 if graph else 409)
+            assert api.get(trace).status_code == 409
+            _publish(tmp_path, data, stream=stream)
+            assert _documents(dest) == cold
+            assert api.get(deep).content == original.content
+            assert api.get(trace).json()["edges"][0]["target"] == "Plan!E7"
+
+
+def test_markdown_with_current_renderer_must_match_publication(tmp_path, monkeypatch):
+    data = _source(tmp_path / "report.xlsx", True)
+    api, dest, book, url = _publish(tmp_path, data)
+    path = dest / "context/context.md"
+    cold = path.read_bytes()
+    compiled = publication.FileSnapshot.capture(book / "ir/compile.json")
+    count = []
+    digest = publication.file_digest
+
+    def record(file, algorithm):
+        count.append(Path(file.name))
+        return digest(file, algorithm)
+
+    monkeypatch.setattr(publication, "file_digest", record)
+    with api:
+        assert api.get(url + "context.md").content == cold
+        assert not count
+        before = path.stat()
+        path.write_bytes(cold.replace(b"Cost", b"Lost"))
+        assert path.read_bytes() != cold
+        os.utime(path, ns=(before.st_atime_ns, before.st_mtime_ns))
+        for _ in range(2):
+            response = api.get(url + "context.md")
+            assert response.status_code == 409 or response.content == cold
+        assert count == [path]
+        assert api.get(url + "context.json").status_code == 200
+        _publish(tmp_path, data, generation=2)
+        assert path.read_bytes() == cold
+        assert publication.FileSnapshot.capture(book / "ir/compile.json") == compiled
+        assert api.get(url + "context.md").content == cold
+
+
+def test_cli_migrates_http_generation_and_respects_busy_jobs(tmp_path, capsys, monkeypatch):
+    import typer
+
+    from finance_context.cli import build
+    from finance_context.jobqueue.spawn import RUN_LOCK
+    from finance_context.store.fs import file_lock
+
+    monkeypatch.setenv("SESSION_ID", "alpha")
+    file = tmp_path / "test.xlsx"
+    data = _source(file, True)
+    api, dest, book, url = _publish(tmp_path, data, generation=4)
+    meta = dest / "meta/meta.json"
+    (dest / "meta/publication.json").unlink()
+    (book / "layout/inputs.json").unlink()
+    old = json.loads(meta.read_bytes())
+    old.update(publisher="previous", build_commit="previous")
+    meta.write_text(json.dumps(old))
+    with file_lock(dest / RUN_LOCK), pytest.raises(typer.BadParameter):
+        build(file, data_dir=tmp_path)
+    assert json.loads(meta.read_bytes()) == old
+    build(file, data_dir=tmp_path)
+    assert capsys.readouterr().out.strip().endswith("succeeded")
+    stored = json.loads(meta.read_bytes())
+    assert (stored["status"], stored["stage"], stored["generation"]) == ("succeeded", "done", 5)
+    assert stored["build_commit"] == pipeline.build_commit()
+    build(file, data_dir=tmp_path)
+    assert capsys.readouterr().out.strip().endswith("reused")
+    with api:
+        assert api.get(url.rstrip("/")).json()["status"] == "succeeded"
+        assert api.get(url + "observations?q=Copy").status_code == 200
+        assert api.post("/v1/context-jobs", files={"file": ("test.xlsx", data)}).json()[
+            "status"
+        ] == "succeeded"
+    assert json.loads(meta.read_bytes()) == stored
+    record_rebuild_stage(dest, "graph", generation=6)
+    queued = meta.read_bytes()
+    with pytest.raises(typer.BadParameter):
+        build(file, data_dir=tmp_path)
+    assert meta.read_bytes() == queued
+
+
+def test_parquet_provenance_and_repeated_reads(tmp_path, monkeypatch):
+    data = _source(tmp_path / "plan.xlsx", True)
+    api, dest, book, url = _publish(tmp_path, data)
+    path = dest / "graph/index.parquet"
+    query = url + "observations?q=Copy&precedent_depth=1"
+    trace = url + "graph/trace?from=Budget!F11"
+    reads = []
+    digest = publication.file_digest
+
+    def record(file, algorithm):
+        reads.append(Path(file.name))
+        return digest(file, algorithm)
+
+    monkeypatch.setattr(publication, "file_digest", record)
+    with api:
+        match = {"If-None-Match": api.get(query).headers["etag"]}
+        assert api.head(query, headers=match).status_code == 304
+        assert not reads
+        path.touch()
+        changed = api.head(query, headers=match)
+        assert changed.status_code == 200
+        for _ in range(2):
+            headers = {"If-None-Match": changed.headers["etag"]}
+            assert api.get(query, headers=headers).status_code == 304
+        assert reads == [path]
+        table = pq.read_table(path)
+        assert table.schema.metadata[b"fcb_origin"]
+        tmp = path.with_suffix(".next")
+        pq.write_table(table.replace_schema_metadata(None), tmp)
+        tmp.replace(path)
+        _unavailable(api, query, {"If-None-Match": "*"})
+        assert api.get(trace).status_code == 409
+        _publish(tmp_path, data)
+        assert api.get(trace).status_code == 200
+        # The fallback edge table is independently bound to this compilation.
+        (dest / "graph/edges.parquet").unlink()
+        assert api.get(trace).status_code == 200
+        fallback = book / "ir/cell_edges.parquet"
+        pq.write_table(pq.read_table(fallback).replace_schema_metadata(None), tmp)
+        tmp.replace(fallback)
+        _unavailable(api, query, match)
+        assert api.get(trace).status_code == 409
+
+
+def test_repost_cannot_publish_another_books_raw_cells(client, tmp_path):
+    import time
+
+    from tests.api.conftest import _wait_for_terminal
+
+    from finance_context.jobqueue.queue import INFLIGHT_STATUSES, rq_job_id
+    from finance_context.jobqueue.spawn import run_lock_busy
+
+    def workbook(value):
+        cells = [
+            CellSpec("A1", "Показатель", type="inlineStr"),
+            CellSpec("B1", "Ед. изм.", type="inlineStr"),
+            CellSpec("A2", "Выручка", type="inlineStr"),
+            CellSpec("B2", "руб.", type="inlineStr"),
+        ]
+        for year, column, amount in zip(range(2027, 2030), "CDE", (value, 180, 240), strict=True):
+            cells.extend([CellSpec(column + "1", str(year)), CellSpec(column + "2", str(amount))])
+        return build_xlsx(
+            tmp_path / f"{value}.xlsx", sheets=[SheetSpec("План", cells)]
+        ).read_bytes()
+
+    def post(data, expected, generation, *, force=False):
+        response = client.post(
+            "/v1/context-jobs", params={"rebuild": force}, files={"file": ("plan.xlsx", data)},
+        )
+        assert response.status_code == 202
+        job = response.json()["job_id"]
+        dest = session_job_dir(tmp_path / "data", job)
+        assert _wait_for_terminal(client, job)["status"] == "succeeded"
+        for _ in range(200):
+            status = client.app.state.ctx.queue.status(rq_job_id("local", job))
+            if status not in INFLIGHT_STATUSES and not run_lock_busy(dest):
+                break
+            time.sleep(0.05)
+        else:
+            pytest.fail("worker still active")
+        assert json.loads((dest / "meta/meta.json").read_bytes())["generation"] == generation
+        result = client.get(f"/v1/context-jobs/{job}/observations?q=Выручка")
+        first = result.json()["observations"][0]
+        assert (first["source"]["cell"], first["value"]) == ("C2", expected)
+        return shared_book_dir(tmp_path / "data", job)
+
+    data = workbook(120)
+    book = post(data, "120", 1)
+    other = post(workbook(720), "720", 1)
+    path = book / "raw/cells.parquet"
+    before = path.stat()
+    cold = path.read_bytes()
+    shutil.copyfile(other / "raw/cells.parquet", path)
+    os.utime(path, ns=(before.st_atime_ns, before.st_mtime_ns))
+    assert path.stat().st_size == before.st_size and path.read_bytes() != cold
+    post(data, "120", 2)
+    assert path.read_bytes() == cold
+    post(data, "120", 2)
+    post(data, "120", 3, force=True)

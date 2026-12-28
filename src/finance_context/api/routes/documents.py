@@ -76,18 +76,29 @@ def _open_document(request: Request, job_id: str, name: str) -> PublishedFile:
         if not published_documents(dest, part):
             continue
         try:
-            body = _open_file(ctx.settings, path, job_id, name)
+            local = source != path and _refresh_markdown(ctx.settings, path, job_id)
+            document = FileSnapshot.capture(path) if source != path else part
+            if source != path and not published_documents(dest, document):
+                continue
+            body = (
+                stream_local_file(path) if local
+                else read_published_file(ctx.settings, path, job_id, name)
+            )
         except FileNotFoundError:
             continue
-        # The open descriptor pins the bytes once the marker is stable.
-        if FileSnapshot.capture(marker) == before and FileSnapshot.capture(source) == part:
+        # Verify both the renderer input and the file opened for streaming.
+        if (
+            FileSnapshot.capture(marker) == before and FileSnapshot.capture(source) == part
+            and (source == path or FileSnapshot.capture(path) == document)
+        ):
             return body
         body.close()
     raise ApiError(409, "report_not_ready")
 
 
-def _open_file(settings: Settings, path: Path, job_id: str, name: str) -> PublishedFile:
-    if name == "context/context.md" and refresh_context_markdown(path.parent):
+def _refresh_markdown(settings: Settings, path: Path, job_id: str) -> bool:
+    """Return whether an export failure requires streaming the local file."""
+    if refresh_context_markdown(path.parent):
         log_event(
             _LOGGER,
             logging.INFO,
@@ -96,9 +107,9 @@ def _open_file(settings: Settings, path: Path, job_id: str, name: str) -> Publis
             job_id=job_id,
         )
         if not _republish_context_md(settings, path, job_id):
-            return stream_local_file(path)
+            return True
         commit_renderer_stamp(path.parent)
-    return read_published_file(settings, path, job_id, name)
+    return False
 
 
 @router.get(

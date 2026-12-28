@@ -2,7 +2,10 @@ from __future__ import annotations
 
 from pathlib import Path
 
+import pyarrow.parquet as pq
+
 from finance_context.app.publisher import STAGE_ORDER
+from finance_context.excel.legacy import SOURCE
 from finance_context.formulas.csr import bind_range_node_min_cells, reset_range_node_min_cells
 from finance_context.formulas.stage import COMPILE_FILES, ir_is_current
 from finance_context.settings import Settings
@@ -13,23 +16,36 @@ from finance_context.store.publication import (
     GRAPH,
     LAYOUT,
     PUBLICATION,
-    FileSnapshot,
     identities,
     matches,
     read_stamp,
-    valid_columns,
 )
 
 _PUBLISHED = (*CONTEXT, "context/context.md.renderer")
 _GRAPH = (*GRAPH, "graph-edges.json", "graph-dangling.json", "formulas.json")
 _RAW = ("cells.parquet", "cell_presence.parquet", "workbook.json")
-_INPUTS = tuple(f"raw/{name}" for name in _RAW) + (
+_RAW_PARTS = tuple(f"raw/{name}" for name in _RAW)
+_RAW_STAMP = "raw/inputs.json"
+_INPUTS = _RAW_PARTS + (
     COMPILE, *(f"ir/{name}" for name in COMPILE_FILES),
 )
 _LAYOUT_STAMP = "layout/inputs.json"
 
 
+def commit_parse(book: Path) -> None:
+    # A later layout rebuild must never bless unverified parse output.
+    inputs = identities(book, (SOURCE, *_RAW_PARTS))
+    if not all(inputs.values()):
+        raise FileNotFoundError("incomplete parse")
+    write_json(book / _RAW_STAMP, inputs)
+
+
 def commit_layout(book: Path, settings: Settings) -> None:
+    # Do not commit a layout over an incomplete or incompatible compilation.
+    required = {"sheet", "addr", "cached_value", "cache_type", "number_format"}
+    columns = pq.read_schema(book / "ir/cells.parquet").names
+    if not ir_is_current(book) or not required.issubset(columns):
+        raise ValueError("incomplete compilation")
     inputs = identities(book, (*_INPUTS, LAYOUT))
     if not all(inputs.values()):
         raise FileNotFoundError("incomplete layout inputs")
@@ -38,6 +54,8 @@ def commit_layout(book: Path, settings: Settings) -> None:
 
 def stale_artifacts(dest: Path, book: Path, settings: Settings) -> str | None:
     """Check persisted dependencies independently of code fingerprints and queue status."""
+    if not matches(read_stamp(book / _RAW_STAMP), book, (SOURCE, *_RAW_PARTS)):
+        return "parse"
     token = bind_range_node_min_cells(settings.range_node_min_cells)
     try:
         current = ir_is_current(book)
@@ -46,23 +64,17 @@ def stale_artifacts(dest: Path, book: Path, settings: Settings) -> str | None:
     finally:
         reset_range_node_min_cells(token)
     layout = read_stamp(book / _LAYOUT_STAMP)
-    if not current or not (book / "raw/cell_presence.parquet").is_file():
-        return "compile"
-    if layout:
-        if layout.get("range_expand_cap") != settings.range_expand_cap or not matches(
-            layout, book, _INPUTS
-        ):
-            return "compile"
-    elif not valid_columns(book / "ir/cells.parquet", {"cache_type"}):
+    if (
+        not current or layout.get("range_expand_cap") != settings.range_expand_cap
+        or not matches(layout, book, _INPUTS)
+    ):
         return "compile"
     if not matches(layout, book, (LAYOUT,)):
         return "layout"
     published = read_stamp(dest / PUBLICATION)
     if not matches(published, book, (COMPILE, LAYOUT)) or not matches(published, dest, GRAPH):
         return "graph"
-    # Markdown can be refreshed independently by the renderer.
-    context = FileSnapshot.capture(dest / "context/context.json")
-    if not (dest / "context/context.md").is_file() or not context.published(published, dest):
+    if not matches(published, dest, CONTEXT):
         return "publish"
     return None
 
@@ -130,6 +142,7 @@ def clear_shared_artifacts(book: Path, stale_from: str | None) -> bool:
         for name in COMPILE_FILES:
             removed |= _unlink(ir / name)
     if reached("compile"):
+        removed |= _unlink(book / _RAW_STAMP)
         raw = book / "raw"
         for name in _RAW:
             removed |= _unlink(raw / name)

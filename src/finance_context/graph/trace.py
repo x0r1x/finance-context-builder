@@ -21,7 +21,6 @@ from finance_context.store.publication import (
     PUBLICATION,
     FileSnapshot,
     read_stamp,
-    valid_columns,
 )
 
 _FILLED = {"calculated", "input"}
@@ -68,26 +67,19 @@ class _Publication:
             raise TraceInputsChanged
         if cells.path != self.compile.path.with_name("cells.parquet") or not cells.identity:
             raise TraceInputsChanged
-        if stamp.get("ir/cells.parquet") != list(cells.identity) and not valid_columns(
-            cells.path, {"sheet", "addr", "cached_value", "cache_type"}
-        ):
+        book = self.compile.path.parents[1]
+        if not cells.projection(stamp, book):
             raise TraceInputsChanged
         if trace is None:
             return
         if not trace.layout.identity or stamp.get(LAYOUT) != list(trace.layout.identity):
             raise TraceInputsChanged
-        if not trace.edges.identity:
+        raw_edges = trace.edges.path.name == "cell_edges.parquet"
+        if not trace.edges.projection(stamp, book if raw_edges else dest):
             raise TraceInputsChanged
-        if not trace.index.identity:
-            if trace.edges.path.name != "cell_edges.parquet":
-                raise TraceInputsChanged
-        elif stamp.get("graph/index.parquet") != list(trace.index.identity) and not valid_columns(
-            trace.index.path, {"node_id", "node_type", "row_key", "period_id", "sheet", "addr"}
-        ):
-            raise TraceInputsChanged
-        if stamp.get("graph/edges.parquet") != list(trace.edges.identity) and not valid_columns(
-            trace.edges.path, {"source", "target"}
-        ):
+        if trace.index.identity is None and raw_edges:
+            return
+        if not trace.index.projection(stamp, dest):
             raise TraceInputsChanged
 
 

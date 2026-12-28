@@ -1,8 +1,10 @@
 from __future__ import annotations
 
+import hashlib
 import json
 import os
 import signal
+from contextlib import ExitStack
 from pathlib import Path
 from typing import Annotated
 
@@ -20,11 +22,12 @@ from finance_context.excel.legacy import LEGACY_SOURCE, SOURCE, source_name
 from finance_context.jobqueue.embedded import start_for_serve, stop_for_serve
 from finance_context.jobqueue.parents import arm_embedded_parent
 from finance_context.jobqueue.pool import serve_workers, worker_check
+from finance_context.jobqueue.spawn import RUN_LOCK, horse_lock_held
 from finance_context.memory import MEMORY_ERROR_DETAIL, out_of_memory
 from finance_context.observability import configure_logging
 from finance_context.settings import DEFAULT_DATA_DIR, Settings
 from finance_context.store.filesystem import ensure_data_dir_local
-from finance_context.store.fs import atomic_write_bytes, write_json
+from finance_context.store.fs import atomic_write_bytes, file_lock, write_json
 
 app = typer.Typer(no_args_is_help=True, add_completion=False)
 
@@ -38,10 +41,6 @@ def _read_meta(dest: Path) -> dict | None:
     except (OSError, json.JSONDecodeError):
         return None
     return meta if isinstance(meta, dict) else None
-
-
-def _same_publisher(dest: Path) -> bool:
-    return publisher_matches(_read_meta(dest))
 
 
 def _read_owner(dest: Path) -> dict:
@@ -81,62 +80,79 @@ def build(
     dest.mkdir(parents=True, exist_ok=True)
     book = shared or dest
     book.mkdir(parents=True, exist_ok=True)
-    previous_sha = _read_owner(dest).get("content_sha256")
-    kept = source_name(data)
-    atomic_write_bytes(book / kept, data)
-    # A missing or invalid digest is not this workbook, so the old sibling is dropped.
-    source_changed = previous_sha != digest
-    if source_changed:
-        # `build -o` reuses the directory. Drop the other source name so a previous
-        # `source/source.xlsx` is not parsed in place of this `source.xls`. A repeat of the
-        # same `.xls` keeps the converted sibling.
-        sibling = LEGACY_SOURCE if kept == SOURCE else SOURCE
-        (book / sibling).unlink(missing_ok=True)
-    write_json(
-        dest / "owner.json",
-        {"content_sha256": digest, "source_filename": source.name},
-    )
     published = (
         dest / "context" / "context.json",
         dest / "context" / "context.md",
         dest / "graph" / "graph.json",
         dest / "graph" / "graph.md",
     )
-    if (
-        not source_changed and _same_publisher(dest)
-        and stale_artifacts(dest, book, settings) is None
-    ):
+    # POST and queue-loss detection observe this same lock between
+    # recording a generation and taking the pipeline's session lock.
+    with ExitStack() as run:
+        with file_lock(dest / ".lock", blocking=False) as locked:
+            meta = _read_meta(dest) or {}
+            if (
+                not locked or meta.get("status") in {"queued", "running"}
+                or horse_lock_held(dest) is not False
+                or not run.enter_context(file_lock(dest / RUN_LOCK, blocking=False))
+            ):
+                raise typer.BadParameter("job is already queued or running")
+            source_changed = _read_owner(dest).get("content_sha256") != digest
+            if (
+                not source_changed and meta.get("status") == "succeeded"
+                and publisher_matches(meta) and stale_artifacts(dest, book, settings) is None
+            ):
+                for path in published:
+                    typer.echo(path)
+                typer.echo("reused")
+                return
+            kept = source_name(data)
+            target = book / kept
+            same = False
+            if target.is_file():
+                with target.open("rb") as current:
+                    same = hashlib.file_digest(current, "sha256").hexdigest() == digest
+            if not same:
+                atomic_write_bytes(target, data)
+            if source_changed:
+                # `build -o` reuses the directory. Drop the other source name so a previous
+                # `source/source.xlsx` is not parsed in place of this `source.xls`. A repeat of the
+                # same `.xls` keeps the converted sibling.
+                sibling = LEGACY_SOURCE if kept == SOURCE else SOURCE
+                (book / sibling).unlink(missing_ok=True)
+            write_json(
+                dest / "owner.json",
+                {"content_sha256": digest, "source_filename": source.name},
+            )
+            stale = "compile" if source_changed else stale_from_meta(meta)
+            generation = int(meta.get("generation") or 0) + 1
+            record_rebuild_stage(dest, stale, generation=generation)
+        try:
+            doc = execute_job(
+                Pipeline(settings),
+                dest,
+                job_id=job_id,
+                source_filename=source.name,
+                content_sha256=digest,
+                shared_dir=shared,
+                generation=generation,
+            )
+        except ContextError as exc:
+            mark_job_failed(dest, job_id, exc.code, generation, detail=exc.detail or None)
+            typer.echo(f"failed: {exc}", err=True)
+            raise typer.Exit(code=1) from None
+        except Exception as exc:
+            if not out_of_memory(exc):
+                mark_job_failed(dest, job_id, type(exc).__name__, generation)
+                raise
+            mark_job_failed(
+                dest, job_id, "workbook_too_large", generation, detail=MEMORY_ERROR_DETAIL
+            )
+            typer.echo(f"failed: workbook_too_large: {MEMORY_ERROR_DETAIL}", err=True)
+            raise typer.Exit(code=1) from None
         for path in published:
             typer.echo(path)
-        typer.echo("reused")
-        return
-    # A different workbook must not keep the previous raw/ parse.
-    # The child drops those files under the book lock. POST and build only record the stage.
-    stale = "compile" if source_changed else stale_from_meta(_read_meta(dest))
-    record_rebuild_stage(dest, stale)
-    try:
-        doc = execute_job(
-            Pipeline(settings),
-            dest,
-            job_id=job_id,
-            source_filename=source.name,
-            content_sha256=digest,
-            shared_dir=shared,
-        )
-    except ContextError as exc:
-        mark_job_failed(dest, job_id, exc.code, detail=exc.detail or None)
-        typer.echo(f"failed: {exc}", err=True)
-        raise typer.Exit(code=1) from None
-    except Exception as exc:
-        if not out_of_memory(exc):
-            mark_job_failed(dest, job_id, type(exc).__name__)
-            raise
-        mark_job_failed(dest, job_id, "workbook_too_large", detail=MEMORY_ERROR_DETAIL)
-        typer.echo(f"failed: workbook_too_large: {MEMORY_ERROR_DETAIL}", err=True)
-        raise typer.Exit(code=1) from None
-    for path in published:
-        typer.echo(path)
-    typer.echo(doc.meta.status)
+        typer.echo(doc.meta.status)
 
 
 @app.command()

@@ -5,7 +5,7 @@ from __future__ import annotations
 import json
 from dataclasses import dataclass
 from functools import lru_cache
-from hashlib import file_digest
+from hashlib import file_digest, sha256
 from pathlib import Path
 from stat import S_ISREG
 
@@ -44,15 +44,46 @@ class FileSnapshot:
             return False
         if saved == list(self.identity):
             return True
-        # Only a timestamp change on the original file can be a touch.
-        # A replacement belongs to another generation even at equal size.
+        # The renderer and Parquet writers may atomically restore identical
+        # bytes. Generation fences (compile, layout) never use a digest.
         expected = stamp.get(name + ".sha256")
-        if saved[:3] != list(self.identity[:3]) or not expected:
+        replaceable = name == "context/context.md" or name.endswith(".parquet")
+        if not expected or len(saved) != 5 or saved[2] != self.identity[2]:
+            return False
+        if not replaceable and saved[:2] != list(self.identity[:2]):
             return False
         try:
             return _digest(self) == expected
         except OSError:
             return False
+
+    def projection(self, stamp: dict, root: Path) -> bool:
+        if self.published(stamp, root):
+            return True
+        # The existing projection API supports atomic table revisions. Only a
+        # new file with the original owner, table role and schema can qualify.
+        # An in-place edit must always pass the byte comparison above.
+        name = self.path.relative_to(root).as_posix()
+        saved = stamp.get(name)
+        if not self.identity or not isinstance(saved, list) or len(saved) != 5:
+            return False
+        if saved[:2] == list(self.identity[:2]):
+            return False
+        expected = stamp.get(name + ".schema")
+        try:
+            return bool(expected) and _schema(self) == expected
+        except (OSError, ValueError):
+            return False
+
+
+@lru_cache(maxsize=128)
+def _schema(part: FileSnapshot) -> str | None:
+    schema = pq.read_schema(part.path)
+    if not (schema.metadata or {}).get(b"fcb_origin"):
+        return None
+    if FileSnapshot.capture(part.path) != part:
+        raise OSError("table changed during verification")
+    return sha256(schema.serialize()).hexdigest()
 
 
 @lru_cache(maxsize=128)
@@ -93,20 +124,15 @@ def published_documents(dest: Path, *parts: FileSnapshot) -> bool:
 def commit_publication(dest: Path, book: Path) -> None:
     # compile.json is replaced last by compile_workbook. Its file identity
     # changes even across two runs with identical schemas and edge counts.
-    parts = identities(book, (COMPILE, LAYOUT, "ir/cells.parquet"))
+    shared = ("ir/cells.parquet", "ir/cell_edges.parquet")
+    parts = identities(book, (COMPILE, LAYOUT, *shared))
     parts.update(identities(dest, GRAPH + CONTEXT))
     if not all(parts.values()):
         raise FileNotFoundError("incomplete publication")
-    # context.md has an independent renderer lifecycle. The other three
-    # documents stay fixed until the next pipeline publication.
-    for name in ("context/context.json", "graph/graph.json", "graph/graph.md"):
-        part = FileSnapshot(dest / name, tuple(parts[name]))
-        parts[name + ".sha256"] = _digest(part)
+    for root, names in ((book, shared), (dest, GRAPH + CONTEXT)):
+        for name in names:
+            part = FileSnapshot(root / name, tuple(parts[name]))
+            parts[name + ".sha256"] = _digest(part)
+            if name.endswith(".parquet"):
+                parts[name + ".schema"] = _schema(part)
     write_json(dest / PUBLICATION, parts)
-
-
-def valid_columns(path: Path, names: set[str]) -> bool:
-    try:
-        return names.issubset(pq.read_schema(path).names)
-    except (OSError, ValueError):
-        return False

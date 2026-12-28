@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import hashlib
 import json
 import logging
 import os
@@ -10,7 +11,12 @@ from contextlib import contextmanager
 from pathlib import Path
 
 from finance_context.adapters.soffice import SofficeConverter
-from finance_context.app.artifacts import clear_downstream_artifacts, commit_layout, stale_artifacts
+from finance_context.app.artifacts import (
+    clear_downstream_artifacts,
+    commit_layout,
+    commit_parse,
+    stale_artifacts,
+)
 from finance_context.app.job_clock import process_mono_start
 from finance_context.app.publisher import build_commit, publisher_stamp, stamped_stages
 from finance_context.app.shared_cache import (
@@ -21,7 +27,13 @@ from finance_context.app.shared_cache import (
 )
 from finance_context.context.build import build_context
 from finance_context.errors import ContextError
-from finance_context.excel.legacy import XlsConverter, ensure_xlsx, has_source
+from finance_context.excel.legacy import (
+    LEGACY_SOURCE,
+    SOURCE,
+    XlsConverter,
+    ensure_xlsx,
+    has_source,
+)
 from finance_context.excel.stage import parse_workbook
 from finance_context.formulas.csr import (
     as_cell_edge,
@@ -78,6 +90,7 @@ from finance_context.store.duckdb_io import (
     republish_file,
 )
 from finance_context.store.fs import JsonItems, file_lock, read_parquet, update_json, write_json
+from finance_context.store.parquet_origin import parquet_book
 from finance_context.store.paths import session_job_dir, shared_book_dir
 from finance_context.store.publication import (
     COMPILE,
@@ -131,7 +144,10 @@ class Pipeline:
     ) -> ContextDocument:
         book = shared_dir or dest_dir
         shared = book != dest_dir
-        with bind_log_context(job_id, source_filename or _owner_name(dest_dir)):
+        with (
+            bind_log_context(job_id, source_filename or _owner_name(dest_dir)),
+            parquet_book(job_id),
+        ):
             dest_dir.mkdir(parents=True, exist_ok=True)
             book.mkdir(parents=True, exist_ok=True)
             with shared_book_lock(
@@ -242,10 +258,12 @@ class Pipeline:
         write_json(dest_dir / PUBLICATION, {})
         # Retire the commit point before replacing any of its inputs. A
         # failed compile cannot leave an apparently current mixed IR behind.
-        if stale == "compile":
+        if stale == "parse":
+            # Clear raw as well as the IR. A workbook.json alone is not a
+            # parse receipt, even when the replacement has the right schema.
+            stale = "compile"
+        elif stale == "compile":
             (book / COMPILE).unlink(missing_ok=True)
-            if not (book / "raw/cell_presence.parquet").is_file():
-                (book / "raw/workbook.json").unlink(missing_ok=True)
             stale = "layout"
         clear_downstream_artifacts(dest_dir, stale, shared=book, drop_meta=False)
         token = bind_range_expand_cap(self.settings.range_expand_cap)
@@ -316,7 +334,13 @@ class Pipeline:
 
         if not (book / "raw" / "workbook.json").is_file():
             with _stage("parse", root=book, saved=_PARSE_SAVED, settings=self.settings):
+                source = book / LEGACY_SOURCE if (book / LEGACY_SOURCE).is_file() else book / SOURCE
+                if content_sha256:
+                    with source.open("rb") as stream:
+                        if hashlib.file_digest(stream, "sha256").hexdigest() != content_sha256:
+                            raise ContextError("zip_rejected", "source digest mismatch")
                 parse_workbook(ensure_xlsx(book, self.converter), book, settings=self.settings)
+                commit_parse(book)
         else:
             _stage_reused("parse", root=book, saved=_PARSE_SAVED)
         set_stage("compile")

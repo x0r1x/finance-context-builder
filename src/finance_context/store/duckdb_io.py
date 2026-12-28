@@ -21,6 +21,7 @@ import pyarrow.fs as pafs
 
 from finance_context.observability import log_event
 from finance_context.settings import Settings, _duckdb_size_bytes
+from finance_context.store.parquet_origin import copy_metadata
 from finance_context.store.paths import shared_book_dir
 
 _LOGGER = logging.getLogger("finance_context.store")
@@ -252,7 +253,7 @@ def stream_local_file(path: Path) -> PublishedFile:
     return PublishedFile(path.stat().st_size, path.open("rb"))
 
 
-def copy_arrow_parquet(table: pa.Table, dest: Path) -> None:
+def copy_arrow_parquet(table: pa.Table, dest: Path, *, target: Path | None = None) -> None:
     """Write one Snappy parquet file. DuckDB flushes vectors of 2048 rows."""
     dest.parent.mkdir(parents=True, exist_ok=True)
     if dest.exists():
@@ -263,7 +264,7 @@ def copy_arrow_parquet(table: pa.Table, dest: Path) -> None:
         con.execute(
             "COPY (SELECT * FROM batch) TO ? "
             f"(FORMAT parquet, COMPRESSION snappy, ROW_GROUP_SIZE {groups}, "
-            "USE_TMP_FILE false)",
+            f"{copy_metadata(target or dest)}USE_TMP_FILE false)",
             [str(dest)],
         )
 
@@ -349,7 +350,7 @@ class DuckDBBatch:
                 "COPY (SELECT * FROM t) TO ? ("
                 "FORMAT parquet, COMPRESSION snappy, "
                 f"ROW_GROUP_SIZE {int(groups)}, "
-                "PRESERVE_ORDER true, USE_TMP_FILE false)",
+                f"{copy_metadata(parquet_path)}PRESERVE_ORDER true, USE_TMP_FILE false)",
                 [str(partial)],
             )
             self._close_connection()

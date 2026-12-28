@@ -20,6 +20,7 @@ from finance_context.store.duckdb_io import (
     read_parquet_table,
 )
 from finance_context.store.duckdb_io import read_parquet_dicts as _read_parquet_dicts
+from finance_context.store.parquet_origin import origin
 
 _CELL_COLUMNS = (
     "sheet",
@@ -324,7 +325,7 @@ def _write_table_file(path: Path, table: pa.Table) -> None:
     tmp = temporary_path(path)
     tmp.unlink()
     try:
-        copy_arrow_parquet(table, tmp)
+        copy_arrow_parquet(table, tmp, target=path)
         atomic_replace(tmp, path)
     except BaseException:
         tmp.unlink(missing_ok=True)
@@ -512,6 +513,8 @@ class RowGroupWriter:
     def _stitch(self) -> None:
         tmp = temporary_path(self.path)
         schema = pa.schema(list(zip(self.names, self.types, strict=True)))
+        if owner := origin(self.path):
+            schema = schema.with_metadata({"fcb_origin": owner})
         try:
             with pq.ParquetWriter(tmp, schema, compression="snappy") as writer:
                 for part in self._parts:
