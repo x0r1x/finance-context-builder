@@ -9,6 +9,7 @@ from pathlib import Path
 from typing import TextIO
 
 from finance_context.excel.a1 import format_addr, parse_addr
+from finance_context.formulas.bounds import too_long
 from finance_context.formulas.csr import (
     SheetUsage,
     active_range_node_min_cells,
@@ -26,7 +27,7 @@ from finance_context.formulas.models import (
     ast_json_text,
     cell_parquet_row,
 )
-from finance_context.formulas.names import NameIndex, resolve_defined_name_edges
+from finance_context.formulas.names import NameIndex
 from finance_context.memory import load_presence, trim_process_heap, usage_from_presence
 from finance_context.settings import Settings
 from finance_context.store.fs import (
@@ -38,6 +39,7 @@ from finance_context.store.fs import (
     write_parquet,
 )
 
+_STOPS = "formula_stops.jsonl"
 COMPILE_FILES = ("cells.parquet", "edges.parquet", "cell_edges.parquet")
 
 IR_CELL_COLUMNS = (
@@ -102,26 +104,30 @@ def compile_workbook(
     settings: object | None = None,
 ) -> CompileResult:
     chosen = settings if isinstance(settings, Settings) else Settings()
-    with _formula_stops(dest_dir / "ir" / "formula_stops.jsonl") as stops:
+    stamp = {"schema_id": compile_schema_id(), "files": list(COMPILE_FILES)}
+    with _formula_stops(dest_dir / "ir" / _STOPS, stamp) as stops:
         result = _compile_workbook(dest_dir, usage, chosen, stops)
-    write_json(
-        dest_dir / "ir" / "compile.json",
-        {"schema_id": compile_schema_id(), "files": list(COMPILE_FILES)},
-        stream=chosen.json_stream,
-    )
+    write_json(dest_dir / "ir" / "compile.json", stamp, stream=chosen.json_stream)
     return result
 
 
+def _digest(path: Path) -> str:
+    with path.open("rb") as stream:
+        return hashlib.file_digest(stream, "sha256").hexdigest()
+
+
 @contextmanager
-def _formula_stops(path: Path) -> Iterator[TextIO]:
+def _formula_stops(path: Path, stamp: dict) -> Iterator[TextIO]:
     """Local diagnostics only. Stream failures without growing the IR stamp or schema."""
     tmp = temporary_path(path)
     try:
         with tmp.open("w", encoding="utf-8") as stream:
             yield stream
         if tmp.stat().st_size:
+            stamp["stops_sha256"] = _digest(tmp)
             atomic_replace(tmp, path)
         else:
+            stamp["stops_sha256"] = None
             path.unlink(missing_ok=True)
     finally:
         tmp.unlink(missing_ok=True)
@@ -239,12 +245,12 @@ def _compile_cells_loaded(
     name_index = NameIndex(meta.get("defined_names"))
     for row, (parsed, release) in zip(raw_rows, _iter_parsed(engine, raw_rows), strict=True):
         cell, added = _take_cell(
-            row, parsed, release, pool=pool, edges=edges, known=known, chosen=chosen, stops=stops
+            row, parsed, release, pool=pool, edges=edges, known=known, chosen=chosen,
+            stops=stops, names=name_index,
         )
         if added:
             formula_count += 1
         cells.append(cell)
-    _intern_resolved_edges(edges, name_index, pool)
     return cells, edges, known, formula_count, pool
 
 
@@ -308,12 +314,12 @@ def _compile_cells_streaming(
                             known=known,
                             chosen=chosen,
                             stops=stops,
+                            names=name_index,
                         )
                         if added:
                             formula_count += 1
                         cell_count += 1
                         chunk.append(cell_parquet_row(cell))
-                    _intern_resolved_edges(chunk_edges, name_index, pool)
                     if chunk_edges:
                         spill.write_lists(
                             _columns_from_rows([_spill_row(edge) for edge in chunk_edges])
@@ -349,6 +355,7 @@ def _take_cell(
     known: KnownNodes,
     chosen: Settings,
     stops: TextIO,
+    names: NameIndex,
 ) -> tuple[IrCell, bool]:
     added = bool(row.get("formula_raw"))
     sheet = row["sheet"]
@@ -359,10 +366,6 @@ def _take_cell(
     if pool is not None and parsed is not None:
         node_id = canonical_node_id(sheet_s, addr_s)
         pool.setdefault(node_id, node_id)
-        for edge in parsed.edges:
-            edge.source = pool.setdefault(edge.source, edge.source)
-            if edge.target:
-                edge.target = pool.setdefault(edge.target, edge.target)
     known.add(sheet_s, addr_s)
     template = None
     unparsed = False
@@ -380,6 +383,7 @@ def _take_cell(
             else:
                 if chosen.compile_ast_zlib and not chosen.parse_streaming:
                     ast_json = zlib.compress(ast_json.encode("utf-8"), 1)
+                _intern_resolved_edges(parsed.edges, names, pool, stops)
                 edges.extend(parsed.edges)
         if unparsed:
             stop = {"sheet": sheet_s, "addr": addr_s, "reason": parsed.reason or "serialization"}
@@ -406,12 +410,16 @@ def _take_cell(
 
 
 def _intern_resolved_edges(
-    edges: list[Edge], names: NameIndex, pool: dict[str, str] | None
+    edges: list[Edge], names: NameIndex, pool: dict[str, str] | None, stops: TextIO
 ) -> None:
-    resolve_defined_name_edges(edges, index=names)
-    if pool is None:
-        return
+    # Resolve in cell order so the diagnostics don't depend on the chunk size.
     for edge in edges:
+        if edge.named and (reason := names.apply(edge)):
+            sheet, _, addr = edge.source.rpartition("!")
+            stop = {"sheet": sheet, "addr": addr, "defined_name": edge.target, "reason": reason}
+            stops.write(json.dumps(stop, ensure_ascii=False) + "\n")
+        if pool is None:
+            continue
         edge.source = pool.setdefault(edge.source, edge.source)
         if edge.target:
             edge.target = pool.setdefault(edge.target, edge.target)
@@ -456,6 +464,12 @@ def _iter_parsed(engine: FormulaEngine, raw_rows: list[dict]):
             master_row = raw_rows[masters[key]]
             if index == masters[key]:
                 parsed = master_parsed
+            elif too_long(row["formula_raw"]):
+                # A9 -> A10 can cross the limit even within the master's chunk.
+                parsed = ParsedFormula.stopped("length")
+            elif master_parsed.reason == "length":
+                # The reverse shift can also put a member back inside the budget.
+                parsed = engine.parse(row["formula_raw"], sheet=row["sheet"], addr=row["addr"])
             else:
                 parsed = shift_parsed(
                     master_parsed,
@@ -539,9 +553,21 @@ def ir_is_current(dest_dir: Path) -> bool:
         return False
     if not isinstance(payload, dict):
         return False
-    return payload.get("schema_id") == compile_schema_id() and list(
-        payload.get("files") or []
-    ) == list(COMPILE_FILES)
+    if payload.get("schema_id") != compile_schema_id():
+        return False
+    if payload.get("files") != list(COMPILE_FILES):
+        return False
+    # A legacy stamp cannot establish that no diagnostics were required.
+    if "stops_sha256" not in payload:
+        return False
+    expected = payload["stops_sha256"]
+    path = ir / _STOPS
+    if expected is None:
+        return not path.exists()
+    try:
+        return path.is_file() and _digest(path) == expected
+    except OSError:
+        return False
 
 
 class EdgeCount:

@@ -122,7 +122,7 @@ class _Formula:
     reads it back for classification and ``graph.json``.
     """
 
-    __slots__ = ("formula", "row_key", "period_id", "refs", "formula_cell", "lag_bits")
+    __slots__ = ("formula", "row_key", "period_id", "refs", "formula_cell", "lag_bits", "unparsed")
 
     def __init__(
         self,
@@ -138,6 +138,7 @@ class _Formula:
         self.refs: list[str] = []
         self.formula_cell = bool(formula) if formula_cell is None else formula_cell
         self.lag_bits = 0
+        self.unparsed = False
 
 
 def _load_formulas(book: Path, period_of: GraphCells) -> dict[str, _Formula]:
@@ -181,7 +182,11 @@ def _attach_formula_text(book: Path, formulas: dict[str, _Formula]) -> None:
     if not path.is_file():
         return
     columns = ["sheet", "addr", "formula_raw"]
-    for batch in pq.ParquetFile(path).iter_batches(columns=columns, batch_size=65536):
+    parquet = pq.ParquetFile(path)
+    if "unparsed" in parquet.schema_arrow.names:
+        columns.append("unparsed")
+    for batch in parquet.iter_batches(columns=columns, batch_size=65536):
+        flags = batch.column(3).to_pylist() if len(columns) == 4 else None
         raw = batch.column(2).to_pylist()
         sheets = batch.column(0).to_pylist()
         addrs = batch.column(1).to_pylist()
@@ -192,6 +197,7 @@ def _attach_formula_text(book: Path, formulas: dict[str, _Formula]) -> None:
             if rec is None or not rec.formula_cell:
                 continue
             rec.formula = str(formula)
+            rec.unparsed = bool(flags and flags[index])
         del raw
 
 
@@ -204,6 +210,7 @@ def _formulas_from_cells(cells, period_of: GraphCells) -> dict[str, _Formula]:
         key, period = period_of.at(cell["sheet"], cell["row"], cell["col"])
         node = f"{cell['sheet']}!{cell['addr']}"
         found[node] = _Formula(str(raw), key, period)
+        found[node].unparsed = bool(cell.get("unparsed"))
     return found
 
 
@@ -234,7 +241,9 @@ def _links_from_formulas(
     links: list[FormulaLink] = []
     for cell in sorted(formulas):
         rec = formulas[cell]
-        if bits:
+        if rec.unparsed:
+            formula_class = None
+        elif bits:
             formula_class = classify_formula_bits(rec.formula, rec.refs, rec.lag_bits)
         else:
             formula_class = classify_formula(rec.formula, rec.refs, lags.get(cell))
@@ -1555,7 +1564,10 @@ def _stream_graph_files(
                 first = True
                 for cell in sorted(formulas):
                     rec = formulas.pop(cell)
-                    formula_class = classify_formula_bits(rec.formula, rec.refs, rec.lag_bits)
+                    formula_class = (
+                        None if rec.unparsed
+                        else classify_formula_bits(rec.formula, rec.refs, rec.lag_bits)
+                    )
                     item = {
                         "cell": cell,
                         "formula": rec.formula,

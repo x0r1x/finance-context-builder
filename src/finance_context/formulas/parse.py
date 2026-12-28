@@ -5,6 +5,20 @@ from typing import Any
 from finance_context.formulas.bounds import MAX_NESTING, FormulaLimit
 from finance_context.formulas.scan import FormulaSyntaxError, Token
 
+_PRECEDENCE = {
+    "&": 1,
+    "=": 2,
+    "<>": 2,
+    "<": 2,
+    ">": 2,
+    "<=": 2,
+    ">=": 2,
+    "+": 3,
+    "-": 3,
+    "*": 4,
+    "/": 4,
+    "^": 5,
+}
 _XL_FUNC_PREFIXES = ("_xlfn.", "_xlws.")
 
 
@@ -31,53 +45,27 @@ class _Parser:
             raise FormulaLimit("nesting")
         self.nesting += 1
         try:
-            return self._parse_concat()
+            return self._parse_binary()
         finally:
             self.nesting -= 1
 
-    def _parse_concat(self) -> dict[str, Any]:
-        node = self._parse_compare()
-        while self._op("&"):
-            self.eat("OP")
-            node = {"op": "bin", "kind": "&", "left": node, "right": self._parse_compare()}
-        return node
-
-    def _parse_compare(self) -> dict[str, Any]:
-        node = self._parse_add()
-        while True:
-            tok = self.peek()
-            compares = {"=", "<>", "<", ">", "<=", ">="}
-            if tok is None or tok.kind != "OP" or tok.value not in compares:
-                return node
-            op = self.eat("OP").value
-            node = {"op": "bin", "kind": op, "left": node, "right": self._parse_add()}
-
-    def _parse_add(self) -> dict[str, Any]:
-        node = self._parse_mul()
-        while self._op("+") or self._op("-"):
-            op = self.eat("OP").value
-            node = {"op": "bin", "kind": op, "left": node, "right": self._parse_mul()}
-        return node
-
-    def _parse_mul(self) -> dict[str, Any]:
-        node = self._parse_pow()
-        while self._op("*") or self._op("/"):
-            op = self.eat("OP").value
-            node = {"op": "bin", "kind": op, "left": node, "right": self._parse_pow()}
-        return node
-
-    def _parse_pow(self) -> dict[str, Any]:
+    def _parse_binary(self) -> dict[str, Any]:
+        # A group recurses only at a primary, never once per precedence level.
         node = self._parse_unary()
-        if not self._op("^"):
-            return node
-        # Fold from the right to preserve the grammar without recursive calls.
-        operands = [node]
-        while self._op("^"):
-            self.eat("OP")
-            operands.append(self._parse_unary())
-        node = operands.pop()
-        while operands:
-            node = {"op": "bin", "kind": "^", "left": operands.pop(), "right": node}
+        pending: list[tuple[dict[str, Any], str]] = []
+        while (tok := self.peek()) is not None and tok.kind == "OP" and tok.value in _PRECEDENCE:
+            op = self.eat().value
+            while pending:
+                previous = pending[-1][1]
+                if _PRECEDENCE[previous] < _PRECEDENCE[op] or previous == op == "^":
+                    break
+                left, kind = pending.pop()
+                node = {"op": "bin", "kind": kind, "left": left, "right": node}
+            pending.append((node, op))
+            node = self._parse_unary()
+        while pending:
+            left, kind = pending.pop()
+            node = {"op": "bin", "kind": kind, "left": left, "right": node}
         return node
 
     def _parse_unary(self) -> dict[str, Any]:

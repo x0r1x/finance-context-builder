@@ -5,6 +5,10 @@ import re
 _MAX_COL = 16_384  # XFD
 _MAX_ROW = 1_048_576
 
+# Longer digit sequences cannot denote an Excel row or even fit a defined name.
+MAX_ADDRESS_DIGITS = 255
+_ROW_RANGE = re.compile(r"(?<![\w.])(\$?)(\d+):(\$?)(\d+)(?![\w.])")
+
 _ADDR = re.compile(r"\$?([A-Za-z]+)\$?(\d+)")
 # A cell in formula text is not part of a longer token: not after a word character or
 # a dot (`Rate_A1`, `1E5`, `_xlfn.LOG10`), not before one or `(` / `[` (`LOG10(`,
@@ -112,13 +116,27 @@ def shift_formula(formula: str, from_col: int, from_row: int, to_col: int, to_ro
             out.append(formula[i:end])
             i = end
             continue
+        # Row-only ranges can also have a relative end, e.g. $1:9.
+        rows = _ROW_RANGE.match(formula, i) if ch == "$" or ch.isdigit() else None
+        if rows:
+            start = _shift_row(*rows.group(1, 2), dr)
+            end = _shift_row(*rows.group(3, 4), dr)
+            out.append(start + ":" + end)
+            i = rows.end()
+            continue
         match = _REF.match(formula, i)
         if match is None:
             out.append(ch)
             i += 1
             continue
         col = col_to_index(match.group("col"))
-        row = int(match.group("row"))
+        digits = match.group("row")
+        if len(digits) > MAX_ADDRESS_DIGITS:
+            # Preserve the bad token for the cell-level diagnostic in compile.
+            out.append(match.group(0))
+            i = match.end()
+            continue
+        row = int(digits)
         if not in_grid(col, row):
             out.append(match.group(0))
             i = match.end()
@@ -133,6 +151,13 @@ def shift_formula(formula: str, from_col: int, from_row: int, to_col: int, to_ro
         out.append(f"{sheet}{abscol}{index_to_col(col)}{absrow}{row}")
         i = match.end()
     return "".join(out)
+
+
+def _shift_row(anchor: str, digits: str, dr: int) -> str:
+    if anchor or len(digits) > MAX_ADDRESS_DIGITS:
+        return anchor + digits
+    row = int(digits)
+    return str(max(1, row + dr)) if in_grid(1, row) else digits
 
 
 def _segment_end(formula: str, i: int) -> int:

@@ -5,6 +5,7 @@ from __future__ import annotations
 from typing import Any
 
 from finance_context.excel.a1 import format_addr
+from finance_context.formulas.bounds import too_long
 from finance_context.formulas.engine import FormulaEngine
 from finance_context.formulas.models import Edge
 
@@ -20,7 +21,7 @@ class NameIndex:
         self._local: dict[tuple[str, str], tuple[str, str]] = {}
         self._workbook: dict[str, str] = {}
         self._engine: FormulaEngine | None = None
-        self._parsed: dict[str, dict[str, Any] | None] = {}
+        self._parsed: dict[str, tuple[dict[str, Any] | None, str | None]] = {}
         for item in defined_names or []:
             fields = _defined_fields(item)
             if fields is None:
@@ -32,7 +33,8 @@ class NameIndex:
             else:
                 self._workbook[key] = formula
 
-    def apply(self, edge: Edge) -> None:
+    def apply(self, edge: Edge) -> str | None:
+        """Resolve one edge and retain the reason a definition could not be parsed."""
         if not _is_open_name(edge):
             return
         sheet, qualified, name = str(edge.target).rpartition("!")
@@ -41,6 +43,8 @@ class NameIndex:
         if found is None:
             return
         formula, home = found
+        if too_long(formula):
+            return "length"
         if "#REF!" in formula:
             return
         if "[" in formula:
@@ -48,9 +52,9 @@ class NameIndex:
             edge.target = formula[1:] if formula.startswith("=") else formula
             edge.unresolved = False
             return
-        ast = self._ast(formula)
+        ast, reason = self._ast(formula)
         if ast is None:
-            return
+            return reason
         _apply_formula(edge, ast, home=home)
 
     def _formula(self, name: str, sheet: str, *, local_only: bool) -> tuple[str, str | None] | None:
@@ -66,7 +70,7 @@ class NameIndex:
             return workbook, None
         return None
 
-    def _ast(self, formula: str) -> dict[str, Any] | None:
+    def _ast(self, formula: str) -> tuple[dict[str, Any] | None, str | None]:
         if formula in self._parsed:
             return self._parsed[formula]
         if self._engine is None:
@@ -75,10 +79,9 @@ class NameIndex:
         parsed = self._engine.parse(text, sheet="_", addr="A1")
         ast = parsed.ast
         if parsed.unparsed or not isinstance(ast, dict) or ast.get("external"):
-            self._parsed[formula] = None
-            return None
-        self._parsed[formula] = ast
-        return ast
+            ast = None
+        self._parsed[formula] = (ast, parsed.reason)
+        return self._parsed[formula]
 
 
 def resolve_defined_name_edges(

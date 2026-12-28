@@ -93,12 +93,12 @@ def test_long_if_is_local_and_cannot_prove_a_copy(tmp_path: Path, stream: bool) 
     ]
 
 
-@pytest.mark.parametrize("count", [511, 512, 513])
+@pytest.mark.parametrize("count", [511, 512, 513, 767, 768, 769])
 def test_depth_limit_before_shift_edges_render_and_json(count: int) -> None:
     formula = "+".join(["A1"] * count)
     parsed = FormulaEngine().parse(formula, sheet="Data", addr="C1")
     shifted = _shift(parsed)
-    if count > 512:
+    if count > 768:
         _assert_stopped(parsed, "ast_depth")
         _assert_stopped(shifted, "ast_depth")
         return
@@ -125,7 +125,7 @@ def test_shift_checks_an_independent_tree_before_copying() -> None:
 @pytest.mark.parametrize(
     ("formula", "reason"),
     [
-        ("(" * 65 + "B2" + ")" * 65, "nesting"),
+        ("(" * 129 + "B2" + ")" * 129, "nesting"),
         ("SUM(" * 1100 + "A1" + ")" * 1100, "nesting"),
         ("-" * 1100 + "A1", "ast_depth"),
         ("^".join(["2"] * 1100), "ast_depth"),
@@ -159,10 +159,15 @@ def test_wide_and_nested_at_the_limit_and_localized_control() -> None:
     engine = FormulaEngine()
     for formula in (
         "(" * 64 + "B2" + ")" * 64,
-        "SUM(" + ",".join(["1"] * 8191) + ")",
+        "(" * 65 + "B2" + ")" * 65,
+        "SUM(" * 128 + "B2" + ")" * 128,
+        "SUM(" + ",".join(["1"] * 8190) + ")",
         '="' + "a" * 32766 + '"',
     ):
         assert not engine.parse(formula, sheet="Data", addr="C1").unparsed
+    # The function's argument list is a serialized container too.
+    wide = "SUM(" + ",".join(["1"] * 8191) + ")"
+    _assert_stopped(engine.parse(wide, sheet="Data", addr="C1"), "ast_nodes")
     ru = FormulaEngine("ru")
     total = "+".join(["$B7"] * 1100)
     long = ru.parse(f"ЕСЛИ(D7>0;1,5;{total})", sheet="Итог", addr="E7")

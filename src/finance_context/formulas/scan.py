@@ -4,7 +4,8 @@ import re
 from dataclasses import dataclass
 from typing import Any
 
-from finance_context.excel.a1 import col_to_index, in_grid
+from finance_context.excel.a1 import MAX_ADDRESS_DIGITS, col_to_index, in_grid
+from finance_context.formulas.bounds import FormulaLimit
 
 _ERRORS = (
     "#GETTING_DATA!",
@@ -287,6 +288,8 @@ def _cell_node(match: re.Match[str]) -> dict[str, Any]:
 
 def _grid_cell(text: str, i: int) -> re.Match[str] | None:
     cell = _CELL_BODY.match(text, i)
+    if cell and len(cell.group(4)) > MAX_ADDRESS_DIGITS:
+        raise FormulaLimit("address")
     if cell and in_grid(col_to_index(cell.group(2)), int(cell.group(4))):
         return cell
     return None
@@ -300,6 +303,8 @@ def _scan_range_body(text: str, i: int) -> tuple[dict[str, Any], int] | None:
         if j < len(text) and text[j] == ":":
             k = _skip_sheet_qualifier(text, j + 1)
             cell2 = _grid_cell(text, k)
+            if cell2 is None and _CELL_BODY.match(text, k):
+                raise FormulaLimit("address")
             if cell2:
                 return (
                     {"op": "range", "start": start, "end": _cell_node(cell2)},
@@ -319,6 +324,9 @@ def _scan_range_body(text: str, i: int) -> tuple[dict[str, Any], int] | None:
         )
     rows = _ROW_PAIR.match(text, i)
     if rows:
+        for digits in rows.group(2, 4):
+            if len(digits) > MAX_ADDRESS_DIGITS or not in_grid(1, int(digits)):
+                raise FormulaLimit("address")
         return (
             {
                 "op": "range",

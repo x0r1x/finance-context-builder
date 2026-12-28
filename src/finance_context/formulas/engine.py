@@ -1,7 +1,7 @@
 from __future__ import annotations
 
 from finance_context.excel.a1 import format_addr, parse_addr
-from finance_context.formulas.bounds import MAX_CHARS, FormulaLimit, check_ast
+from finance_context.formulas.bounds import FormulaLimit, check_ast, too_long
 from finance_context.formulas.models import Edge, ParsedFormula
 from finance_context.formulas.parse import _Parser
 from finance_context.formulas.render import _collect_edges, _render, _shift_ast
@@ -17,10 +17,9 @@ class FormulaEngine:
         self.sep = ";" if self.locale == "ru" else ","
 
     def parse(self, formula: str, *, sheet: str, addr: str) -> ParsedFormula:
-        start = 1 if formula.startswith("=") else 0
-        if len(formula) - start > MAX_CHARS:
+        if too_long(formula):
             return ParsedFormula.stopped("length")
-        text = formula[start:]
+        text = formula.removeprefix("=")
         try:
             tokens = _tokenize(text, self.decimal, self.sep)
             parser = _Parser(tokens)

@@ -1,6 +1,5 @@
 """Per-formula budgets. No dependence on the process-wide recursion setting."""
 
-from itertools import chain
 from math import isfinite
 from typing import Any
 
@@ -8,40 +7,38 @@ from typing import Any
 # expanded shared formulas and OOXML prefixes beyond Excel's 8192 characters.
 MAX_CHARS = 32_768
 MAX_NODES = 8192
-# Each nested call/group takes several recursive-descent frames. Flat operator
-# chains are parsed iteratively, but their trees also reach recursive layout
-# consumers, template rendering and the JSON encoder/decoder.
-MAX_NESTING = 64
-MAX_DEPTH = 512
+# Groups and calls use up to six parser frames each. Binary operators use
+# an explicit stack. Leave headroom above 512 operations for the enclosing
+# expression, and below Python's default stack for layout and JSON readers.
+MAX_NESTING = 128
+MAX_DEPTH = 768
 
 
 class FormulaLimit(ValueError):
     """The argument is a stable local diagnostic code, never workbook text."""
 
 
+def too_long(formula: str) -> bool:
+    return len(formula) - int(formula.startswith("=")) > MAX_CHARS
+
+
 def check_ast(root: dict[str, Any]) -> None:
-    """Check the whole tree iteratively before any recursive walk or edge emission."""
+    """Count JSON containers, including argument lists, array rows and range points."""
     pending = [(root, 1)]
     discovered = 1
     while pending:
         node, depth = pending.pop()
         if depth > MAX_DEPTH:
             raise FormulaLimit("ast_depth")
-        op = node["op"]
-        if op == "bin":
-            children = (node["right"], node["left"])
-        elif op in {"unary", "percent"}:
-            children = (node["expr"],)
-        elif op == "func":
-            children = node["args"]
-        elif op == "array":
-            children = chain.from_iterable(node["rows"])
-        elif op == "num" and not isfinite(node["value"]):
-            raise FormulaLimit("numeric_overflow")
+        if isinstance(node, dict):
+            if node.get("op") == "num" and not isfinite(node["value"]):
+                raise FormulaLimit("numeric_overflow")
+            children = node.values()
         else:
-            continue
+            children = node
         for child in children:
-            discovered += 1
-            if discovered > MAX_NODES:
-                raise FormulaLimit("ast_nodes")
-            pending.append((child, depth + 1))
+            if isinstance(child, (dict, list)):
+                discovered += 1
+                if discovered > MAX_NODES:
+                    raise FormulaLimit("ast_nodes")
+                pending.append((child, depth + 1))

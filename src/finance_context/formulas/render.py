@@ -2,7 +2,8 @@ from __future__ import annotations
 
 from typing import Any
 
-from finance_context.excel.a1 import index_to_col
+from finance_context.excel.a1 import in_grid, index_to_col
+from finance_context.formulas.bounds import FormulaLimit
 from finance_context.formulas.models import Edge
 from finance_context.formulas.parse import _canonical_func_name
 from finance_context.formulas.scan import FormulaSyntaxError
@@ -18,6 +19,8 @@ def _shift_point(
         out["col"] = max(int(out["col"]) + dc, 1)
     if rows and "row" in out and not out.get("abs_row"):
         out["row"] = max(int(out["row"]) + dr, 1)
+    if not in_grid(out.get("col", 1), out.get("row", 1)):
+        raise FormulaLimit("address")
     return out
 
 
