@@ -2,6 +2,7 @@
 
 import json
 import os
+import shutil
 from pathlib import Path
 
 import pytest
@@ -15,6 +16,7 @@ from finance_context.app.ids import job_id_for, sha256_bytes
 from finance_context.app.shared_cache import record_rebuild_stage
 from finance_context.graph.trace import TRACE_READ_ATTEMPTS
 from finance_context.settings import Settings
+from finance_context.store import publication
 from finance_context.store.paths import session_job_dir, shared_book_dir
 
 
@@ -49,6 +51,7 @@ def _publish(root, data, session="alpha", *, stream=False, generation=1, thresho
     )
     pipeline.Pipeline(settings).run(
         dest, job_id=job, shared_dir=book, generation=generation, content_sha256=digest,
+        source_filename="test.xlsx",
     )
     return TestClient(create_app(settings)), dest, book, f"/v1/context-jobs/{job}/"
 
@@ -294,3 +297,73 @@ def test_late_worker_cannot_invalidate_the_next_generation(tmp_path):
         _publish(tmp_path, data, generation=2)
     assert (dest / "meta/meta.json").read_bytes() == before
     assert (book / "ir/compile.json").stat() == stamp
+
+
+@pytest.mark.parametrize("stream", [False, True])
+def test_touch_and_same_size_edit_are_distinct(tmp_path, stream, monkeypatch):
+    data = _source(tmp_path / "edited.xlsx", False)
+    api, dest, _, url = _publish(tmp_path, data, stream=stream)
+    path = dest / "context/context.json"
+    cold = _documents(dest)
+    query = url + "observations?q=Расход"
+    reads = []
+    digest = publication.file_digest
+
+    def count(file, algorithm):
+        reads.append(Path(file.name))
+        return digest(file, algorithm)
+
+    monkeypatch.setattr(publication, "file_digest", count)
+    with api:
+        original = api.get(query)
+        assert original.json()["observations"][0]["value"] == "13"
+        assert not reads
+        path.touch()
+        fresh = api.get(query, headers={"If-None-Match": original.headers["etag"]})
+        assert fresh.status_code == 200 and fresh.content == original.content
+        headers = {"If-None-Match": fresh.headers["etag"]}
+        assert api.head(query, headers=headers).status_code == 304
+        assert api.get(query, headers=headers).status_code == 304
+        response = api.post("/v1/context-jobs", files={"file": ("test.xlsx", data)})
+        assert response.json()["status"] == "succeeded"
+        assert json.loads((dest / "meta/meta.json").read_bytes())["generation"] == 1
+
+        assert reads == [path]
+        before = path.stat()
+        path.write_bytes(path.read_bytes().replace(b'"13"', b'"18"'))
+        os.utime(path, ns=(before.st_atime_ns, before.st_mtime_ns))
+        after = path.stat()
+        assert (after.st_ino, after.st_size, after.st_mtime_ns) == (
+            before.st_ino, before.st_size, before.st_mtime_ns,
+        )
+        _unavailable(api, query, headers)
+        for route in ("catalog", "summary", "observations?q=Расход&precedent_depth=1"):
+            _unavailable(api, url + route, {"If-None-Match": "*"})
+        assert api.get(url + "context.json").status_code == 409
+        assert api.get(url + "graph.json").status_code == 200
+        assert reads == [path, path]
+        _publish(tmp_path, data, stream=stream, generation=2)
+        assert _documents(dest) == cold
+        repaired = api.get(query, headers=headers)
+        assert repaired.status_code == 200 and repaired.content == original.content
+        current = {"If-None-Match": repaired.headers["etag"]}
+        assert api.head(query, headers=current).status_code == 304
+
+
+@pytest.mark.parametrize("copy", [False, True])
+def test_unbound_publication_needs_rebuild(tmp_path, copy):
+    root = tmp_path / "original"
+    data = _source(tmp_path / "unbound.xlsx", True)
+    _, dest, _, url = _publish(root, data)
+    cold = _documents(dest)
+    if copy:
+        root = shutil.copytree(root, tmp_path / "copy")
+    else:
+        (dest / "meta/publication.json").unlink()
+    settings = Settings(_env_file=None, data_dir=root, session_id="alpha", embedded_worker=False)
+    with TestClient(create_app(settings)) as api:
+        path = url + "observations?q=Copy"
+        _unavailable(api, path, {"If-None-Match": "*"})
+        _, repaired, _, _ = _publish(root, data, generation=2)
+        assert _documents(repaired) == cold
+        assert api.get(path).json()["observations"][0]["value"] == "13"
