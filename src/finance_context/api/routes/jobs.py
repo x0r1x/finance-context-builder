@@ -24,7 +24,7 @@ from finance_context.api.http import (
 from finance_context.api.schemas import HealthBody, JobBody, JobListItem, ReadyBody
 from finance_context.api.state import AppContext
 from finance_context.api.threads import run_blocking
-from finance_context.app.artifacts import clear_downstream_artifacts
+from finance_context.app.artifacts import clear_downstream_artifacts, stale_artifacts
 from finance_context.app.ids import job_id_for, sha256_bytes
 from finance_context.app.jobs import list_session_jobs
 from finance_context.app.pipeline import mark_job_failed
@@ -46,6 +46,7 @@ from finance_context.jobqueue.queue import (
 from finance_context.jobqueue.spawn import horse_owner_alive, run_lock_busy
 from finance_context.models.context import JobStatus
 from finance_context.observability import log_event
+from finance_context.settings import Settings
 from finance_context.store.fs import atomic_write_bytes, file_lock, update_json, write_json
 
 router = APIRouter()
@@ -604,7 +605,7 @@ def _enqueue_or_reuse(
         if rebuild or publisher_changed(stored):
             raise _JobStillRunning
         return _dedup(ctx, job_id, dest)
-    ready = _ready_meta(dest)
+    ready = _ready_meta(dest, shared, settings)
     if ready is not None and not rebuild:
         log_event(
             _LOGGER,
@@ -628,9 +629,8 @@ def _enqueue_or_reuse(
     generation = max(1, _disk_generation(stored) + 1)
     # Session publications only. Keep meta so the stage map and generation
     # survive. Shared files stay until the child holds shared/books/{job_id}/.lock.
-    # A matching publisher leaves that cache alone (stale is None). The session
-    # context is still not a snapshot: _ready_meta already refused it, and the
-    # child returns immediately when context.json and context.md are both there.
+    # Physical damage is evaluated again under the book lock. Do not
+    # force a second shared compile if another session has repaired it.
     shared.mkdir(parents=True, exist_ok=True)
     stale = "compile" if rebuild else stale_from_meta(stored)
     session_clear = stale if stale is not None else "layout"
@@ -725,7 +725,7 @@ def _queue_lost(ctx: AppContext, job_id: str, dest: Path, meta: dict) -> bool:
     return _abandoned_started(ctx, rq_id, dest, meta, status)
 
 
-def _ready_meta(dest: Path) -> dict | None:
+def _ready_meta(dest: Path, book: Path, settings: Settings) -> dict | None:
     if not all((dest / name).is_file() for name in _READY_ARTIFACTS):
         return None
     meta_path = dest / "meta" / "meta.json"
@@ -737,7 +737,10 @@ def _ready_meta(dest: Path) -> dict | None:
         return None
     if not isinstance(meta, dict) or meta.get("status") in {"queued", "running", None}:
         return None
-    if not publisher_matches(meta):
+    if meta.get("status") == "failed" or not publisher_matches(meta):
+        return None
+    # Pre-stage snapshots have only the four exported documents.
+    if ("stages" in meta or "generation" in meta) and stale_artifacts(dest, book, settings):
         return None
     return meta
 

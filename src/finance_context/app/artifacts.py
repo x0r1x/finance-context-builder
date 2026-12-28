@@ -3,22 +3,68 @@ from __future__ import annotations
 from pathlib import Path
 
 from finance_context.app.publisher import STAGE_ORDER
+from finance_context.formulas.csr import bind_range_node_min_cells, reset_range_node_min_cells
+from finance_context.formulas.stage import COMPILE_FILES, ir_is_current
+from finance_context.settings import Settings
+from finance_context.store.fs import write_json
+from finance_context.store.publication import (
+    COMPILE,
+    CONTEXT,
+    GRAPH,
+    LAYOUT,
+    PUBLICATION,
+    FileSnapshot,
+    identities,
+    matches,
+    read_stamp,
+    valid_columns,
+)
 
-_PUBLISHED = (
-    "context/context.json",
-    "context/context.md",
-    "context/context.md.renderer",
-)
-_GRAPH = (
-    "graph/graph.json",
-    "graph/graph.md",
-    "graph-edges.json",
-    "graph-dangling.json",
-    "formulas.json",
-)
-_GRAPH_IR = ("graph/index.parquet", "graph/edges.parquet")
-_FORMULA_IR = ("cells.parquet", "edges.parquet", "cell_edges.parquet", "compile.json")
+_PUBLISHED = (*CONTEXT, "context/context.md.renderer")
+_GRAPH = (*GRAPH, "graph-edges.json", "graph-dangling.json", "formulas.json")
 _RAW = ("cells.parquet", "cell_presence.parquet", "workbook.json")
+_INPUTS = tuple(f"raw/{name}" for name in _RAW) + (
+    COMPILE, *(f"ir/{name}" for name in COMPILE_FILES),
+)
+_LAYOUT_STAMP = "layout/inputs.json"
+
+
+def commit_layout(book: Path, settings: Settings) -> None:
+    inputs = identities(book, (*_INPUTS, LAYOUT))
+    if not all(inputs.values()):
+        raise FileNotFoundError("incomplete layout inputs")
+    write_json(book / _LAYOUT_STAMP, {**inputs, "range_expand_cap": settings.range_expand_cap})
+
+
+def stale_artifacts(dest: Path, book: Path, settings: Settings) -> str | None:
+    """Check persisted dependencies independently of code fingerprints and queue status."""
+    token = bind_range_node_min_cells(settings.range_node_min_cells)
+    try:
+        current = ir_is_current(book)
+    except (TypeError, UnicodeError):
+        current = False
+    finally:
+        reset_range_node_min_cells(token)
+    layout = read_stamp(book / _LAYOUT_STAMP)
+    if not current or not (book / "raw/cell_presence.parquet").is_file():
+        return "compile"
+    if layout:
+        if layout.get("range_expand_cap") != settings.range_expand_cap or not matches(
+            layout, book, _INPUTS
+        ):
+            return "compile"
+    elif not valid_columns(book / "ir/cells.parquet", {"cache_type"}):
+        return "compile"
+    if not matches(layout, book, (LAYOUT,)):
+        return "layout"
+    published = read_stamp(dest / PUBLICATION)
+    if not matches(published, book, (COMPILE, LAYOUT)) or not matches(published, dest, GRAPH):
+        return "graph"
+    # Markdown can be refreshed independently by the renderer.
+    context = FileSnapshot.capture(dest / "context/context.json")
+    if not (dest / "context/context.md").is_file() or not context.published(published, dest):
+        return "publish"
+    return None
 
 
 def clear_downstream_artifacts(
@@ -51,8 +97,6 @@ def clear_downstream_artifacts(
     if reached("graph"):
         for name in _GRAPH:
             (dest / name).unlink(missing_ok=True)
-        for name in _GRAPH_IR:
-            (dest / name).unlink(missing_ok=True)
     clear_shared_artifacts(book, normalized)
     if drop_meta:
         (dest / "meta" / "meta.json").unlink(missing_ok=True)
@@ -75,12 +119,15 @@ def clear_shared_artifacts(book: Path, stale_from: str | None) -> bool:
         return rank <= STAGE_ORDER.index(stage)
 
     removed = False
-    if reached("layout"):
-        removed |= _unlink(book / "layout" / "layout.json")
-    ir = book / "ir"
     drop_formula = reached("compile") or not (book / "source" / "source.xlsx").is_file()
     if drop_formula:
-        for name in _FORMULA_IR:
+        removed |= _unlink(book / COMPILE)
+        removed |= _unlink(book / _LAYOUT_STAMP)
+    if reached("layout"):
+        removed |= _unlink(book / LAYOUT)
+    ir = book / "ir"
+    if drop_formula:
+        for name in COMPILE_FILES:
             removed |= _unlink(ir / name)
     if reached("compile"):
         raw = book / "raw"

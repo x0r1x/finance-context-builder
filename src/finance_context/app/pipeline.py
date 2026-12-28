@@ -10,6 +10,7 @@ from contextlib import contextmanager
 from pathlib import Path
 
 from finance_context.adapters.soffice import SofficeConverter
+from finance_context.app.artifacts import clear_downstream_artifacts, commit_layout, stale_artifacts
 from finance_context.app.job_clock import process_mono_start
 from finance_context.app.publisher import build_commit, publisher_stamp, stamped_stages
 from finance_context.app.shared_cache import (
@@ -76,8 +77,17 @@ from finance_context.store.duckdb_io import (
     record_published_generation,
     republish_file,
 )
-from finance_context.store.fs import JsonItems, file_lock, read_parquet, update_json
+from finance_context.store.fs import JsonItems, file_lock, read_parquet, update_json, write_json
 from finance_context.store.paths import session_job_dir, shared_book_dir
+from finance_context.store.publication import (
+    COMPILE,
+    CONTEXT,
+    GRAPH,
+    PUBLICATION,
+    commit_publication,
+    matches,
+    read_stamp,
+)
 
 _LOGGER = logging.getLogger("finance_context.pipeline")
 _TERMINAL_STATUS = {"succeeded", "degraded", "needs_input", "failed"}
@@ -87,30 +97,18 @@ _BUSY_TIMEOUT_MARGIN_SEC = 2.0
 _PARSE_SAVED = ("raw/cells.parquet", "raw/cell_presence.parquet", "raw/workbook.json")
 _COMPILE_SAVED = ("ir/cells.parquet", "ir/edges.parquet", "ir/cell_edges.parquet")
 _LAYOUT_SAVED = ("layout/layout.json",)
-_GRAPH_SAVED = (
-    "graph/graph.json",
-    "graph/graph.md",
-    "graph/index.parquet",
-    "graph/edges.parquet",
-)
+_GRAPH_SAVED = GRAPH
 _BUILD_SAVED = ("context/context.json",)
 _RENDER_SAVED = ("context/context.md",)
-_REUSE_SAVED = (
-    "context/context.json",
-    "context/context.md",
-    "graph/graph.json",
-    "graph/graph.md",
-)
-_READY_ARTIFACTS = (
-    "context/context.json",
-    "context/context.md",
-    "graph/graph.json",
-    "graph/graph.md",
-)
+_REUSE_SAVED = (*CONTEXT, "graph/graph.json", "graph/graph.md")
 # Set only in the spawned child. In-process callers measure from execute_job.
 _child_watchdog_deadline: float | None = None
 # sysexits.h EX_TEMPFAIL. The RQ horse maps this to Retry and does not sleep.
 SHARED_CACHE_BUSY_EXIT = 75
+
+
+class _SupersededRun(Exception):
+    """The queued child lost ownership before taking the session lock."""
 
 
 class Pipeline:
@@ -144,6 +142,12 @@ class Pipeline:
             ):
                 if shared:
                     with file_lock(dest_dir / ".lock"):
+                        # Invalidation can remove the very meta that fences
+                        # older writers. Check it first under the same lock.
+                        if generation:
+                            meta = read_stamp(dest_dir / "meta/meta.json")
+                            if (_stored_generation(meta) or 0) > generation:
+                                raise _SupersededRun
                         invalidation = invalidate_for_run(
                             dest_dir, book, shared=True, job_id=job_id
                         )
@@ -192,7 +196,10 @@ class Pipeline:
         book.mkdir(parents=True, exist_ok=True)
         context_path = dest_dir / "context" / "context.json"
         markdown_path = dest_dir / "context" / "context.md"
-        if context_path.is_file() and markdown_path.is_file():
+        stale = stale_artifacts(dest_dir, book, self.settings)
+        if stale is None and read_stamp(dest_dir / "meta/meta.json").get("status") != "succeeded":
+            stale = "publish"
+        if stale is None:
             if self.settings.minio_configured() and publish_generation_pending(dest_dir):
                 export_warning = export_succeeded_book(
                     self.settings,
@@ -231,6 +238,16 @@ class Pipeline:
             return ContextDocument.model_validate_json(context_path.read_text(encoding="utf-8"))
         if not has_source(book):
             raise ContextError("empty_file", "source.xlsx missing")
+        # A failed first publication must not look like a legacy report.
+        write_json(dest_dir / PUBLICATION, {})
+        # Retire the commit point before replacing any of its inputs. A
+        # failed compile cannot leave an apparently current mixed IR behind.
+        if stale == "compile":
+            (book / COMPILE).unlink(missing_ok=True)
+            if not (book / "raw/cell_presence.parquet").is_file():
+                (book / "raw/workbook.json").unlink(missing_ok=True)
+            stale = "layout"
+        clear_downstream_artifacts(dest_dir, stale, shared=book, drop_meta=False)
         token = bind_range_expand_cap(self.settings.range_expand_cap)
         node_token = bind_range_node_min_cells(self.settings.range_node_min_cells)
         try:
@@ -337,6 +354,7 @@ class Pipeline:
                 settings=self.settings,
             ):
                 layout = layout_workbook(book, settings=self.settings)
+                commit_layout(book, self.settings)
         else:
             _stage_reused("layout", root=book, saved=_LAYOUT_SAVED)
             _pause_layout_reuse()
@@ -361,12 +379,7 @@ class Pipeline:
         status = _final_status()
         set_stage("graph", status="running")
         copy_sources: dict[str, str] = {}
-        # graph.json can outlive graph/edges.parquet (a publisher change drops the parquet).
-        # Trace walks that file, so a missing parquet has to be rebuilt.
-        if (
-            not (dest_dir / "graph" / "graph.json").is_file()
-            or not (dest_dir / "graph" / "edges.parquet").is_file()
-        ):
+        if not all((dest_dir / name).is_file() for name in GRAPH):
             graph_profile = {
                 "cells": cell_count,
                 "edges": edge_count,
@@ -469,6 +482,7 @@ class Pipeline:
         with _stage("render", root=dest_dir, saved=_RENDER_SAVED, settings=self.settings):
             write_context_markdown(dest_dir / "context", doc)
         _raise_if_cancelled(progress)
+        commit_publication(dest_dir, book)
         _write_meta(
             dest_dir,
             job_id=job_id,
@@ -584,6 +598,8 @@ def _run_pipeline_child(
                     generation=generation,
                     shared_dir=shared,
                 )
+        except _SupersededRun:
+            return
         except SharedCacheBusy:
             raise SystemExit(SHARED_CACHE_BUSY_EXIT) from None
         except ContextError as exc:
@@ -723,7 +739,9 @@ def mark_job_failed(
         seen = _stored_generation(current)
         if seen is not None and seen != generation:
             return current
-        ready = all((dest / name).is_file() for name in _READY_ARTIFACTS)
+        ready = all((dest / name).is_file() for name in _REUSE_SAVED)
+        if "stages" in current:
+            ready = ready and matches(read_stamp(dest / PUBLICATION), dest, GRAPH)
         if ready and current.get("status") in _TERMINAL_STATUS:
             return current
         failed = dict(current)

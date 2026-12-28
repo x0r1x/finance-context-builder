@@ -143,8 +143,8 @@ def invalidate_for_run(dest: Path, book: Path, *, shared: bool, job_id: str) -> 
     compile-code change drops formula IR and ``raw/``. Session publications
     follow the recorded ``rebuild_from`` when it is set, otherwise the session
     stage map. A shared deletion is the only path that logs
-    ``shared_cache_invalidate``. Stamp inputs are captured before session meta
-    is removed.
+    ``shared_cache_invalidate``. Keep the queued generation until the child
+    publishes its first running stage.
     """
     meta = _read_meta(dest)
     session_stale = session_stale_stage(meta)
@@ -157,8 +157,13 @@ def invalidate_for_run(dest: Path, book: Path, *, shared: bool, job_id: str) -> 
         adopt = publisher_matches(meta)
         # A cache this run creates has no previous hash. Stamp it as current.
         adopt = adopt or not _cache_has_body(book)
+        # A new session has no stage map. Its default layout invalidation
+        # belongs to the session only, not to a current shared layout.
+        recorded = session_stale
+        if not trusted and session_stale == "layout" and not (meta or {}).get("publisher"):
+            recorded = None
         stale = "compile" if legacy else shared_stale_stage(
-            book, adopt_current=adopt, recorded=session_stale
+            book, adopt_current=adopt, recorded=recorded
         )
         if stale is not None and clear_shared_artifacts(book, stale):
             log_event(
@@ -170,7 +175,7 @@ def invalidate_for_run(dest: Path, book: Path, *, shared: bool, job_id: str) -> 
                 stale_from=stale,
             )
         if session_stale is not None:
-            clear_downstream_artifacts(dest, stale_from=session_stale)
+            clear_downstream_artifacts(dest, stale_from=session_stale, drop_meta=False)
         return SharedInvalidation(rebuilt_from=stale, trusted_stages=trusted, adopt=adopt)
     if session_stale is not None:
         clear_downstream_artifacts(dest, stale_from=session_stale)

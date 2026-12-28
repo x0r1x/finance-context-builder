@@ -7,10 +7,12 @@ from pathlib import Path
 from fastapi import APIRouter, Request
 from fastapi.responses import PlainTextResponse, StreamingResponse
 
+from finance_context.api.errors import ApiError
 from finance_context.api.http import _LOGGER, _MARKDOWN, _ctx, _errors, _require_artifact
 from finance_context.api.state import AppContext
 from finance_context.api.threads import run_blocking
 from finance_context.graph.models import GraphDocument
+from finance_context.graph.trace import TRACE_READ_ATTEMPTS
 from finance_context.models.context import ContextDocument
 from finance_context.observability import log_event
 from finance_context.render.markdown import commit_renderer_stamp, refresh_context_markdown
@@ -21,6 +23,7 @@ from finance_context.store.duckdb_io import (
     republish_file,
     stream_local_file,
 )
+from finance_context.store.publication import PUBLICATION, FileSnapshot, published_documents
 
 router = APIRouter()
 
@@ -60,6 +63,44 @@ def _republish_context_md(settings: Settings, path: Path, job_id: str) -> bool:
     return True
 
 
+def _open_document(request: Request, job_id: str, name: str) -> PublishedFile:
+    ctx = _ctx(request)
+    path = _require_artifact(request, job_id, name)
+    dest = ctx.store.dest_dir(job_id)
+    marker = dest / PUBLICATION
+    # The renderer can replace context.md independently of the pipeline.
+    source = dest / "context/context.json" if name == "context/context.md" else path
+    for _ in range(TRACE_READ_ATTEMPTS):
+        before = FileSnapshot.capture(marker)
+        part = FileSnapshot.capture(source)
+        if not published_documents(dest, part):
+            continue
+        try:
+            body = _open_file(ctx.settings, path, job_id, name)
+        except FileNotFoundError:
+            continue
+        # The open descriptor pins the bytes once the marker is stable.
+        if FileSnapshot.capture(marker) == before and FileSnapshot.capture(source) == part:
+            return body
+        body.close()
+    raise ApiError(409, "report_not_ready")
+
+
+def _open_file(settings: Settings, path: Path, job_id: str, name: str) -> PublishedFile:
+    if name == "context/context.md" and refresh_context_markdown(path.parent):
+        log_event(
+            _LOGGER,
+            logging.INFO,
+            "context_md_refresh",
+            "context.md rewritten from context.json",
+            job_id=job_id,
+        )
+        if not _republish_context_md(settings, path, job_id):
+            return stream_local_file(path)
+        commit_renderer_stamp(path.parent)
+    return read_published_file(settings, path, job_id, name)
+
+
 @router.get(
     "/v1/context-jobs/{job_id}/context.json",
     response_model=ContextDocument,
@@ -68,10 +109,7 @@ def _republish_context_md(settings: Settings, path: Path, job_id: str) -> bool:
 )
 async def get_context_json(request: Request, job_id: str) -> StreamingResponse:
     ctx = _ctx(request)
-    path = await run_blocking(ctx, _require_artifact, request, job_id, "context/context.json")
-    body = await run_blocking(
-        ctx, read_published_file, ctx.settings, path, job_id, "context/context.json"
-    )
+    body = await run_blocking(ctx, _open_document, request, job_id, "context/context.json")
     return _document_response(ctx, body, "application/json")
 
 
@@ -83,23 +121,7 @@ async def get_context_json(request: Request, job_id: str) -> StreamingResponse:
 )
 async def get_context_md(request: Request, job_id: str) -> StreamingResponse:
     ctx = _ctx(request)
-    path = await run_blocking(ctx, _require_artifact, request, job_id, "context/context.md")
-    if await run_blocking(ctx, refresh_context_markdown, path.parent):
-        log_event(
-            _LOGGER,
-            logging.INFO,
-            "context_md_refresh",
-            "context.md rewritten from context.json",
-            job_id=job_id,
-        )
-        copied = await run_blocking(ctx, _republish_context_md, ctx.settings, path, job_id)
-        if not copied:
-            body = await run_blocking(ctx, stream_local_file, path)
-            return _document_response(ctx, body, "text/markdown")
-        await run_blocking(ctx, commit_renderer_stamp, path.parent)
-    body = await run_blocking(
-        ctx, read_published_file, ctx.settings, path, job_id, "context/context.md"
-    )
+    body = await run_blocking(ctx, _open_document, request, job_id, "context/context.md")
     return _document_response(ctx, body, "text/markdown")
 
 
@@ -111,10 +133,7 @@ async def get_context_md(request: Request, job_id: str) -> StreamingResponse:
 )
 async def get_graph_json(request: Request, job_id: str) -> StreamingResponse:
     ctx = _ctx(request)
-    path = await run_blocking(ctx, _require_artifact, request, job_id, "graph/graph.json")
-    body = await run_blocking(
-        ctx, read_published_file, ctx.settings, path, job_id, "graph/graph.json"
-    )
+    body = await run_blocking(ctx, _open_document, request, job_id, "graph/graph.json")
     return _document_response(ctx, body, "application/json")
 
 
@@ -126,8 +145,5 @@ async def get_graph_json(request: Request, job_id: str) -> StreamingResponse:
 )
 async def get_graph_md(request: Request, job_id: str) -> StreamingResponse:
     ctx = _ctx(request)
-    path = await run_blocking(ctx, _require_artifact, request, job_id, "graph/graph.md")
-    body = await run_blocking(
-        ctx, read_published_file, ctx.settings, path, job_id, "graph/graph.md"
-    )
+    body = await run_blocking(ctx, _open_document, request, job_id, "graph/graph.md")
     return _document_response(ctx, body, "text/markdown")

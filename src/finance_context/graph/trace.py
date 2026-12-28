@@ -5,7 +5,6 @@ from collections import defaultdict, deque
 from collections.abc import Callable
 from dataclasses import dataclass
 from pathlib import Path
-from stat import S_ISREG
 
 from finance_context.formulas.csr import SheetUsage, _span_has, present_count, whole_axis
 from finance_context.graph.models import TraceDocument, TraceEdge, TraceNode
@@ -16,12 +15,17 @@ from finance_context.labels import own_label_contains
 from finance_context.layout.models import Layout
 from finance_context.settings import DEFAULT_TRACE_RANGE_MEMBERS
 from finance_context.store.fs import read_parquet
+from finance_context.store.publication import (
+    COMPILE,
+    LAYOUT,
+    PUBLICATION,
+    FileSnapshot,
+    read_stamp,
+    valid_columns,
+)
 
 _FILLED = {"calculated", "input"}
 TRACE_READ_ATTEMPTS = 2
-
-
-type _FileIdentity = tuple[int, int, int, int, int]
 
 
 class TraceInputsChanged(RuntimeError):
@@ -29,50 +33,82 @@ class TraceInputsChanged(RuntimeError):
 
 
 @dataclass(frozen=True, slots=True)
-class _TraceFile:
-    path: Path
-    identity: _FileIdentity | None
+class _Publication:
+    stamp: FileSnapshot
+    compile: FileSnapshot
 
     @classmethod
-    def capture(cls, path: Path) -> _TraceFile:
-        try:
-            stat = path.stat()
-        except (FileNotFoundError, NotADirectoryError):
-            return cls(path, None)
-        if not S_ISREG(stat.st_mode):
-            return cls(path, None)
-        # Inode and change time catch atomic replacement even if a copier
-        # preserves the previous file's modification time and length.
-        identity = (stat.st_dev, stat.st_ino, stat.st_size, stat.st_mtime_ns, stat.st_ctime_ns)
-        return cls(path, identity)
+    def capture(cls, dest: Path, book: Path) -> _Publication:
+        return cls(FileSnapshot.capture(dest / PUBLICATION), FileSnapshot.capture(book / COMPILE))
+
+    def check(
+        self, cells: FileSnapshot, context: FileSnapshot, graph: FileSnapshot,
+        trace: TraceInputs | None,
+    ) -> None:
+        if self.stamp.identity is None:
+            # Standalone legacy reports may only have JSON and raw edges.
+            if "stages" in read_stamp(self.stamp.path.with_name("meta.json")):
+                raise TraceInputsChanged
+            return
+        stamp = read_stamp(self.stamp.path)
+        dest = self.stamp.path.parents[1]
+        if not context.published(stamp, dest) or not graph.published(stamp, dest):
+            raise TraceInputsChanged
+        if not self.compile.identity or stamp.get(COMPILE) != list(self.compile.identity):
+            raise TraceInputsChanged
+        if cells.path != self.compile.path.with_name("cells.parquet") or not cells.identity:
+            raise TraceInputsChanged
+        if stamp.get("ir/cells.parquet") != list(cells.identity) and not valid_columns(
+            cells.path, {"sheet", "addr", "cached_value", "cache_type"}
+        ):
+            raise TraceInputsChanged
+        if trace is None:
+            return
+        if not trace.layout.identity or stamp.get(LAYOUT) != list(trace.layout.identity):
+            raise TraceInputsChanged
+        if not trace.edges.identity:
+            raise TraceInputsChanged
+        if not trace.index.identity:
+            if trace.edges.path.name != "cell_edges.parquet":
+                raise TraceInputsChanged
+        elif stamp.get("graph/index.parquet") != list(trace.index.identity) and not valid_columns(
+            trace.index.path, {"node_id", "node_type", "row_key", "period_id", "sheet", "addr"}
+        ):
+            raise TraceInputsChanged
+        if stamp.get("graph/edges.parquet") != list(trace.edges.identity) and not valid_columns(
+            trace.edges.path, {"source", "target"}
+        ):
+            raise TraceInputsChanged
 
 
 @dataclass(frozen=True, slots=True)
 class TraceInputs:
     """Chosen trace artifacts and their cheap metadata identities."""
 
-    cells: _TraceFile
-    index: _TraceFile
-    edges: _TraceFile
-    presence: _TraceFile
-    layout: _TraceFile
-    context: _TraceFile
-    graph_json: _TraceFile
+    publication: _Publication
+    cells: FileSnapshot
+    index: FileSnapshot
+    edges: FileSnapshot
+    presence: FileSnapshot
+    layout: FileSnapshot
+    context: FileSnapshot
+    graph_json: FileSnapshot
 
     @classmethod
     def capture(cls, dest: Path, book: Path) -> TraceInputs:
-        edges = _TraceFile.capture(dest / "graph" / "edges.parquet")
+        edges = FileSnapshot.capture(dest / "graph" / "edges.parquet")
         if edges.identity is None:
             # Legacy reports can trace using the shared raw formula edges.
-            edges = _TraceFile.capture(book / "ir" / "cell_edges.parquet")
+            edges = FileSnapshot.capture(book / "ir" / "cell_edges.parquet")
         return cls(
-            cells=_TraceFile.capture(book / "ir" / "cells.parquet"),
-            index=_TraceFile.capture(dest / "graph" / "index.parquet"),
+            publication=_Publication.capture(dest, book),
+            cells=FileSnapshot.capture(book / "ir" / "cells.parquet"),
+            index=FileSnapshot.capture(dest / "graph" / "index.parquet"),
             edges=edges,
-            layout=_TraceFile.capture(book / "layout" / "layout.json"),
-            presence=_TraceFile.capture(book / "raw" / "cell_presence.parquet"),
-            context=_TraceFile.capture(dest / "context" / "context.json"),
-            graph_json=_TraceFile.capture(dest / "graph" / "graph.json"),
+            layout=FileSnapshot.capture(book / "layout" / "layout.json"),
+            presence=FileSnapshot.capture(book / "raw" / "cell_presence.parquet"),
+            context=FileSnapshot.capture(dest / "context" / "context.json"),
+            graph_json=FileSnapshot.capture(dest / "graph" / "graph.json"),
         )
 
     def cache_key(self) -> tuple[object, ...]:
@@ -95,6 +131,7 @@ class TraceInputs:
         rather than FileNotFoundError. Only retry errors explained by a changed
         snapshot; a stable read error is not an artifact-publishing race.
         """
+        self.publication.check(self.cells, self.context, self.graph_json, self)
         return _read_consistently(lambda: self != self.capture(dest, book), read)
 
 
@@ -102,25 +139,27 @@ class TraceInputs:
 class ObservationInputs:
     """Metadata for the observation projection and, optionally, its trace."""
 
-    context: _TraceFile
-    graph_json: _TraceFile
-    copy_cells: _TraceFile
+    context: FileSnapshot
+    graph_json: FileSnapshot
+    publication: _Publication
+    copy_cells: FileSnapshot
     trace: TraceInputs | None
 
     @classmethod
     def capture(cls, dest: Path, book: Path, *, with_trace: bool) -> ObservationInputs:
         trace = TraceInputs.capture(dest, book) if with_trace else None
-        copy_cells = trace.cells if trace else _TraceFile.capture(book / "ir" / "cells.parquet")
+        copy_cells = trace.cells if trace else FileSnapshot.capture(book / "ir" / "cells.parquet")
         if copy_cells.identity is None and dest != book:
             # Keep compatibility with a report whose IR is colocated with the report.
-            copy_cells = _TraceFile.capture(dest / "ir" / "cells.parquet")
+            copy_cells = FileSnapshot.capture(dest / "ir" / "cells.parquet")
         return cls(
             context=(
-                trace.context if trace else _TraceFile.capture(dest / "context" / "context.json")
+                trace.context if trace else FileSnapshot.capture(dest / "context" / "context.json")
             ),
             graph_json=(
-                trace.graph_json if trace else _TraceFile.capture(dest / "graph" / "graph.json")
+                trace.graph_json if trace else FileSnapshot.capture(dest / "graph" / "graph.json")
             ),
+            publication=trace.publication if trace else _Publication.capture(dest, book),
             copy_cells=copy_cells,
             trace=trace,
         )
@@ -129,11 +168,13 @@ class ObservationInputs:
         return (
             self.context.identity,
             self.graph_json.identity,
+            self.publication.compile.identity,
             self.copy_cells.identity,
             self.trace.cache_key() if self.trace else None,
         )
 
     def read_consistently[T](self, dest: Path, book: Path, read: Callable[[], T]) -> T:
+        self.publication.check(self.copy_cells, self.context, self.graph_json, self.trace)
         return _read_consistently(
             lambda: self != self.capture(dest, book, with_trace=self.trace is not None), read,
         )

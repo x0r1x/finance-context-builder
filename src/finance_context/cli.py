@@ -10,6 +10,7 @@ import typer
 import uvicorn
 
 from finance_context.adapters.disk_store import DiskStore
+from finance_context.app.artifacts import stale_artifacts
 from finance_context.app.ids import job_id_for, sha256_bytes
 from finance_context.app.pipeline import Pipeline, execute_job, mark_job_failed
 from finance_context.app.publisher import publisher_matches, stale_from_meta
@@ -101,7 +102,10 @@ def build(
         dest / "graph" / "graph.json",
         dest / "graph" / "graph.md",
     )
-    if not source_changed and all(path.is_file() for path in published) and _same_publisher(dest):
+    if (
+        not source_changed and _same_publisher(dest)
+        and stale_artifacts(dest, book, settings) is None
+    ):
         for path in published:
             typer.echo(path)
         typer.echo("reused")

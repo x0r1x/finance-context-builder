@@ -1,6 +1,8 @@
 from __future__ import annotations
 
+from collections.abc import Callable
 from hashlib import sha256
+from pathlib import Path
 from typing import Annotated
 
 from fastapi import APIRouter, Query, Request
@@ -34,6 +36,7 @@ from finance_context.models.catalog import CatalogDocument
 from finance_context.models.context import ContextDocument
 from finance_context.models.observation import ObservationDocument
 from finance_context.models.summary import SummaryDocument
+from finance_context.store.publication import PUBLICATION, FileSnapshot, published_documents
 
 router = APIRouter()
 
@@ -56,6 +59,40 @@ def _not_modified_or_none(request: Request, etag: str) -> Response | None:
     if etag_matches(request.headers.get("if-none-match"), etag):
         return not_modified(etag)
     return None
+
+
+def _json_slice(
+    request: Request, job_id: str, schema: str, paths: tuple[Path, ...],
+    selector: tuple, head: bool, build: Callable[[], dict],
+) -> Response:
+    ctx = _ctx(request)
+    dest = ctx.store.dest_dir(job_id)
+
+    def capture():
+        return (
+            _content_sha256(dest),
+            tuple(FileSnapshot.capture(p) for p in paths),
+            FileSnapshot.capture(dest / PUBLICATION).identity,
+        )
+
+    for _ in range(TRACE_READ_ATTEMPTS):
+        before = capture()
+        digest, parts, _stamp = before
+        if not all(p.identity for p in parts) or not published_documents(dest, *parts):
+            continue
+        key = (ctx.settings.session_id, job_id, selector, [part.identity for part in parts])
+        etag = strong_etag(schema, digest, variant=sha256(json_bytes(key)).hexdigest())
+        try:
+            response = _not_modified_or_none(request, etag)
+            if response is None:
+                response = _stat_head(etag) if head else cached_json(build(), etag)
+        except Exception:
+            if capture() != before:
+                continue
+            raise
+        if capture() == before:
+            return response
+    raise ApiError(409, "report_not_ready")
 
 
 @router.get(
@@ -96,22 +133,16 @@ def _catalog(
     head: bool,
 ) -> Response:
     path = _require_artifact(request, job_id, "context/context.json")
-    etag = strong_etag(_schema_id(CatalogDocument), _content_sha256(path.parent), path)
-    cached = _not_modified_or_none(request, etag)
-    if cached is not None:
-        return cached
-    if head:
-        return _stat_head(etag)
-    payload = _read_json(path)
-    context = ContextDocument.model_validate(payload)
-    doc = build_catalog(
-        context,
-        q=q,
-        sheet=sheet,
-        limit=limit,
-        offset=offset,
+
+    def build() -> dict:
+        context = ContextDocument.model_validate(_read_json(path))
+        doc = build_catalog(context, q=q, sheet=sheet, limit=limit, offset=offset)
+        return doc.model_dump(mode="json", by_alias=True)
+
+    return _json_slice(
+        request, job_id, _schema_id(CatalogDocument), (path,),
+        (q, sheet, limit, offset), head, build,
     )
-    return cached_json(doc.model_dump(mode="json", by_alias=True), etag)
 
 
 router.add_api_route(
@@ -137,23 +168,14 @@ async def get_summary(request: Request, job_id: str) -> Response:
 def _summary(request: Request, job_id: str, head: bool) -> Response:
     context_path = _require_artifact(request, job_id, "context/context.json")
     graph_path = _require_artifact(request, job_id, "graph/graph.json")
-    dest = _ctx(request).store.dest_dir(job_id)
-    etag = strong_etag(
-        _schema_id(SummaryDocument),
-        _content_sha256(dest),
-        context_path,
-        graph_path,
+
+    def build() -> dict:
+        doc = build_summary(_read_json(context_path), _read_json(graph_path))
+        return doc.model_dump(mode="json", by_alias=True)
+
+    return _json_slice(
+        request, job_id, _schema_id(SummaryDocument), (context_path, graph_path), (), head, build,
     )
-    cached = _not_modified_or_none(request, etag)
-    if cached is not None:
-        return cached
-    if head:
-        return _stat_head(etag)
-    context_payload = _read_json(context_path)
-    graph_payload = _read_json(graph_path)
-    # The passport describes the published artifacts, not the mutable job lifecycle.
-    doc = build_summary(context_payload, graph_payload)
-    return cached_json(doc.model_dump(mode="json", by_alias=True), etag)
 
 
 router.add_api_route(
@@ -242,11 +264,13 @@ def _observations(
 
     schema = _schema_id(ObservationDocument)
 
-    def respond(inputs: ObservationInputs) -> Response:
+    def respond(inputs: ObservationInputs, digest: str) -> Response:
         if inputs.context.identity is None or inputs.graph_json.identity is None:
             raise ApiError(409, "report_not_ready")
         key = (
             _OBSERVATION_REPRESENTATION_VERSION,
+            ctx.settings.session_id,
+            job_id,
             row_key,
             q,
             period_id,
@@ -257,7 +281,7 @@ def _observations(
         )
         # Compute the validator and body from the same captured artifacts.
         variant = sha256(json_bytes(key)).hexdigest()
-        etag = strong_etag(schema, _content_sha256(dest), variant=variant)
+        etag = strong_etag(schema, digest, variant=variant)
         cached = _not_modified_or_none(request, etag)
         if cached is not None:
             return cached
@@ -267,10 +291,13 @@ def _observations(
 
     for _ in range(TRACE_READ_ATTEMPTS):
         inputs = ObservationInputs.capture(dest, book, with_trace=bool(precedent_depth))
+        digest = _content_sha256(dest)
         try:
-            return inputs.read_consistently(
-                dest, book, lambda inputs=inputs: respond(inputs)
+            response = inputs.read_consistently(
+                dest, book, lambda inputs=inputs, digest=digest: respond(inputs, digest)
             )
+            if _content_sha256(dest) == digest:
+                return response
         except TraceInputsChanged:
             continue
     raise ApiError(409, "report_not_ready")
