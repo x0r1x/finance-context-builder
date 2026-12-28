@@ -28,6 +28,11 @@ class ParsedFormula:
     template: str | None
     unparsed: bool
     edges: list[Edge] = field(default_factory=list)
+    reason: str | None = None
+
+    @classmethod
+    def stopped(cls, reason: str) -> ParsedFormula:
+        return cls(ast=None, template=None, unparsed=True, reason=reason)
 
 
 _IR_CELL_FIELDS = (

@@ -2,6 +2,7 @@ from __future__ import annotations
 
 from typing import Any
 
+from finance_context.formulas.bounds import MAX_NESTING, FormulaLimit
 from finance_context.formulas.scan import FormulaSyntaxError, Token
 
 _XL_FUNC_PREFIXES = ("_xlfn.", "_xlws.")
@@ -11,6 +12,7 @@ class _Parser:
     def __init__(self, tokens: list[Token]) -> None:
         self.tokens = tokens
         self.i = 0
+        self.nesting = 0
 
     def peek(self) -> Token | None:
         if self.i >= len(self.tokens):
@@ -25,7 +27,13 @@ class _Parser:
         return tok
 
     def parse_expr(self) -> dict[str, Any]:
-        return self._parse_concat()
+        if self.nesting > MAX_NESTING:
+            raise FormulaLimit("nesting")
+        self.nesting += 1
+        try:
+            return self._parse_concat()
+        finally:
+            self.nesting -= 1
 
     def _parse_concat(self) -> dict[str, Any]:
         node = self._parse_compare()
@@ -60,16 +68,28 @@ class _Parser:
 
     def _parse_pow(self) -> dict[str, Any]:
         node = self._parse_unary()
-        if self._op("^"):
+        if not self._op("^"):
+            return node
+        # Fold from the right to preserve the grammar without recursive calls.
+        operands = [node]
+        while self._op("^"):
             self.eat("OP")
-            node = {"op": "bin", "kind": "^", "left": node, "right": self._parse_pow()}
+            operands.append(self._parse_unary())
+        node = operands.pop()
+        while operands:
+            node = {"op": "bin", "kind": "^", "left": operands.pop(), "right": node}
         return node
 
     def _parse_unary(self) -> dict[str, Any]:
-        if self._op("+") or self._op("-"):
-            op = self.eat("OP").value
-            return {"op": "unary", "kind": op, "expr": self._parse_unary()}
-        return self._parse_postfix()
+        if not (self._op("+") or self._op("-")):
+            return self._parse_postfix()
+        signs = []
+        while self._op("+") or self._op("-"):
+            signs.append(self.eat("OP").value)
+        node = self._parse_postfix()
+        for sign in reversed(signs):
+            node = {"op": "unary", "kind": sign, "expr": node}
+        return node
 
     def _parse_postfix(self) -> dict[str, Any]:
         node = self._parse_primary()

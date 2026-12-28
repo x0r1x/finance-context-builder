@@ -3,7 +3,10 @@ from __future__ import annotations
 import hashlib
 import json
 import zlib
+from collections.abc import Iterator
+from contextlib import contextmanager
 from pathlib import Path
+from typing import TextIO
 
 from finance_context.excel.a1 import format_addr, parse_addr
 from finance_context.formulas.csr import (
@@ -28,7 +31,9 @@ from finance_context.memory import load_presence, trim_process_heap, usage_from_
 from finance_context.settings import Settings
 from finance_context.store.fs import (
     RowGroupWriter,
+    atomic_replace,
     read_parquet,
+    temporary_path,
     write_json,
     write_parquet,
 )
@@ -97,17 +102,45 @@ def compile_workbook(
     settings: object | None = None,
 ) -> CompileResult:
     chosen = settings if isinstance(settings, Settings) else Settings()
+    with _formula_stops(dest_dir / "ir" / "formula_stops.jsonl") as stops:
+        result = _compile_workbook(dest_dir, usage, chosen, stops)
+    write_json(
+        dest_dir / "ir" / "compile.json",
+        {"schema_id": compile_schema_id(), "files": list(COMPILE_FILES)},
+        stream=chosen.json_stream,
+    )
+    return result
+
+
+@contextmanager
+def _formula_stops(path: Path) -> Iterator[TextIO]:
+    """Local diagnostics only. Stream failures without growing the IR stamp or schema."""
+    tmp = temporary_path(path)
+    try:
+        with tmp.open("w", encoding="utf-8") as stream:
+            yield stream
+        if tmp.stat().st_size:
+            atomic_replace(tmp, path)
+        else:
+            path.unlink(missing_ok=True)
+    finally:
+        tmp.unlink(missing_ok=True)
+
+
+def _compile_workbook(
+    dest_dir: Path, usage: object | None, chosen: Settings, stops: TextIO
+) -> CompileResult:
     meta = json.loads((dest_dir / "raw" / "workbook.json").read_text(encoding="utf-8"))
     engine = FormulaEngine(locale_hint=meta.get("locale_hint"))
     raw_path = dest_dir / "raw" / "cells.parquet"
     spill: Path | None = None
     if chosen.parse_streaming:
         cell_count, spill, edge_count, known, _formula_count, pool = _compile_cells_streaming(
-            dest_dir, raw_path, engine, meta, chosen
+            dest_dir, raw_path, engine, meta, chosen, stops
         )
     else:
         cells, edges, known, formula_count, pool = _compile_cells_loaded(
-            raw_path, engine, meta, chosen
+            raw_path, engine, meta, chosen, stops
         )
         cell_count = len(cells)
         edge_count = len(edges)
@@ -176,11 +209,6 @@ def compile_workbook(
     finally:
         if spill is not None:
             spill.unlink(missing_ok=True)
-    write_json(
-        dest_dir / "ir" / "compile.json",
-        {"schema_id": compile_schema_id(), "files": list(COMPILE_FILES)},
-        stream=chosen.json_stream,
-    )
     if spill is None:
         edge_count = len(edges)
         edges.clear()
@@ -200,6 +228,7 @@ def _compile_cells_loaded(
     engine: FormulaEngine,
     meta: dict,
     chosen: Settings,
+    stops: TextIO,
 ) -> tuple[list[IrCell], list[Edge], KnownNodes, int, dict[str, str] | None]:
     raw_rows = read_parquet(raw_path)
     cells: list[IrCell] = []
@@ -210,7 +239,7 @@ def _compile_cells_loaded(
     name_index = NameIndex(meta.get("defined_names"))
     for row, (parsed, release) in zip(raw_rows, _iter_parsed(engine, raw_rows), strict=True):
         cell, added = _take_cell(
-            row, parsed, release, pool=pool, edges=edges, known=known, chosen=chosen
+            row, parsed, release, pool=pool, edges=edges, known=known, chosen=chosen, stops=stops
         )
         if added:
             formula_count += 1
@@ -235,6 +264,7 @@ def _compile_cells_streaming(
     engine: FormulaEngine,
     meta: dict,
     chosen: Settings,
+    stops: TextIO,
 ) -> tuple[int, Path, int, KnownNodes, int, dict[str, str] | None]:
     """Read raw cells in chunks. Cells and formula edges both leave memory with the chunk.
 
@@ -277,6 +307,7 @@ def _compile_cells_streaming(
                             edges=chunk_edges,
                             known=known,
                             chosen=chosen,
+                            stops=stops,
                         )
                         if added:
                             formula_count += 1
@@ -317,6 +348,7 @@ def _take_cell(
     edges: list[Edge],
     known: KnownNodes,
     chosen: Settings,
+    stops: TextIO,
 ) -> tuple[IrCell, bool]:
     added = bool(row.get("formula_raw"))
     sheet = row["sheet"]
@@ -339,11 +371,19 @@ def _take_cell(
         template = parsed.template
         unparsed = parsed.unparsed
         if parsed.ast is not None:
-            ast_json = json.dumps(parsed.ast, ensure_ascii=False)
-            # Streaming writes the cell before anything else can read the bytes.
-            if chosen.compile_ast_zlib and not chosen.parse_streaming:
-                ast_json = zlib.compress(ast_json.encode("utf-8"), 1)
-        edges.extend(parsed.edges)
+            try:
+                ast_json = json.dumps(parsed.ast, ensure_ascii=False, allow_nan=False)
+            except (RecursionError, ValueError):
+                # Do not publish edges or a template without the corresponding tree.
+                unparsed = True
+                template = None
+            else:
+                if chosen.compile_ast_zlib and not chosen.parse_streaming:
+                    ast_json = zlib.compress(ast_json.encode("utf-8"), 1)
+                edges.extend(parsed.edges)
+        if unparsed:
+            stop = {"sheet": sheet_s, "addr": addr_s, "reason": parsed.reason or "serialization"}
+            stops.write(json.dumps(stop, ensure_ascii=False) + "\n")
     release()
     return (
         IrCell(
