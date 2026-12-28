@@ -367,3 +367,30 @@ def test_unbound_publication_needs_rebuild(tmp_path, copy):
         _, repaired, _, _ = _publish(root, data, generation=2)
         assert _documents(repaired) == cold
         assert api.get(path).json()["observations"][0]["value"] == "13"
+
+
+def test_colocated_ir_is_selected_only_for_its_own_publication(tmp_path):
+    data = _source(tmp_path / "colocated.xlsx", True)
+    job = job_id_for(sha256_bytes(data))
+    settings = Settings(_env_file=None, data_dir=tmp_path, embedded_worker=False)
+    dest = session_job_dir(tmp_path, job)
+    source = dest / "source/source.xlsx"
+    source.parent.mkdir(parents=True)
+    source.write_bytes(data)
+    pipeline.Pipeline(settings).run(dest, job_id=job, source_filename="test.xlsx")
+    # A separate session also has a shared compilation for the same job.
+    _, _, shared, url = _publish(tmp_path, data, "beta")
+    trace = url + "graph/trace?from=Budget!F11"
+    plain = url + "observations?q=Copy"
+    with TestClient(create_app(settings)) as api:
+        for route in (plain, plain + "&precedent_depth=1"):
+            response = api.get(route)
+            assert response.status_code == 200, response.text
+            assert response.json()["observations"][0]["value"] == "13"
+            tag = response.headers["etag"]
+            assert api.head(route, headers={"If-None-Match": tag}).status_code == 304
+        assert api.get(trace).json()["edges"][0]["target"] == "Budget!F10"
+        (dest / "ir/compile.json").unlink()
+        assert (shared / "ir/compile.json").is_file()
+        _unavailable(api, plain, {"If-None-Match": "*"})
+        assert api.get(trace).status_code == 409

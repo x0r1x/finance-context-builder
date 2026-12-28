@@ -32,6 +32,16 @@ class TraceInputsChanged(RuntimeError):
     """A graph publication changed while the request was reading it."""
 
 
+def _input_root(dest: Path, book: Path) -> Path:
+    # Pipeline.run without shared_dir keeps the whole compilation in dest.
+    # Select it only if this publication pins that exact compile.json.
+    if dest != book:
+        local = FileSnapshot.capture(dest / COMPILE)
+        if local.identity and read_stamp(dest / PUBLICATION).get(COMPILE) == list(local.identity):
+            return dest
+    return book
+
+
 @dataclass(frozen=True, slots=True)
 class _Publication:
     stamp: FileSnapshot
@@ -96,6 +106,7 @@ class TraceInputs:
 
     @classmethod
     def capture(cls, dest: Path, book: Path) -> TraceInputs:
+        book = _input_root(dest, book)
         edges = FileSnapshot.capture(dest / "graph" / "edges.parquet")
         if edges.identity is None:
             # Legacy reports can trace using the shared raw formula edges.
@@ -148,6 +159,8 @@ class ObservationInputs:
     @classmethod
     def capture(cls, dest: Path, book: Path, *, with_trace: bool) -> ObservationInputs:
         trace = TraceInputs.capture(dest, book) if with_trace else None
+        if trace is None:
+            book = _input_root(dest, book)
         copy_cells = trace.cells if trace else FileSnapshot.capture(book / "ir" / "cells.parquet")
         if copy_cells.identity is None and dest != book:
             # Keep compatibility with a report whose IR is colocated with the report.
