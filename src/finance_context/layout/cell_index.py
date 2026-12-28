@@ -16,6 +16,7 @@ from finance_context.layout.cells import LayoutCell, parse_number
 from finance_context.layout.models import Block, SheetLayout, TimeAxis, is_value_block
 from finance_context.layout.report_units import _DECLARATION
 from finance_context.layout.resolve import axes_for
+from finance_context.layout.rows import _caption_role
 from finance_context.layout.units import is_block_unit_caption, is_measure_value
 
 
@@ -210,13 +211,21 @@ class PhysicalCellIndex:
             col in self._hidden_cols, span.ref if span else None,
         )
 
-    def _unit(self, row: int, col: int, *, banner: bool = False) -> UnitSource | None:
+    def _unit(
+        self, row: int, col: int, *, banner: bool = False, declared: bool = False,
+    ) -> UnitSource | None:
         if span := self._merge(row, col):
             row, col = span.top, span.left
         cell = self._cells.get((row, col))
         if not cell or not cell.value or cell.type in {"e", "b", "d"}:
             return None
         text = cell.value.strip()
+        if declared:
+            # The field heading establishes provenance even for vocabulary
+            # unknown to the measure parser. Keep the exact source string.
+            if not text or cell.type == "n" or cell.kind() not in {"text", "code"}:
+                return None
+            return UnitSource(self._location(row, col), cell.value)
         caption = _DECLARATION.sub("", text)
         if banner and caption == text and not is_block_unit_caption(text):
             return None
@@ -271,6 +280,22 @@ class PhysicalCellIndex:
             headers.append(slot)
         return slot
 
+    def _unit_fields(self, block: Block, slots: dict[int, list[AxisSlot]]) -> set[int]:
+        """Explicit fields in this table's stub, bounded by its first value."""
+        if is_value_block(block.kind):
+            return {col for col, items in slots.items() if any(s.role == "unit" for s in items)}
+        headers = {slot.header.row for items in slots.values() for slot in items}
+        if len(headers) != 1:
+            return set()
+        header, = headers
+        first = min(slots)
+        return {
+            col for col in self._by_col
+            if block.label_col < col < first
+            and (cell := self._cells.get((header, col)))
+            and _caption_role(cell.value or "") == "unit"
+        }
+
     def _add_block(self, block: Block, axes: Sequence[TimeAxis]) -> None:
         # A shared timeline id or even a repeated year within this block
         # cannot identify the physical header. Keep all local alternatives.
@@ -296,6 +321,7 @@ class PhysicalCellIndex:
                 by_axis[slot.axis_id].append(slot)
         for slots in by_axis.values():
             self._index_banners(block, slots)
+        fields = self._unit_fields(block, horizontal)
         first = min(vertical, default=0)
         corner_row = self._above(first, block.label_col) if first else 0
         corner = self._unit(corner_row, block.label_col, banner=True) if corner_row else None
@@ -315,10 +341,11 @@ class PhysicalCellIndex:
                     block.block_id, label, vertical, tuple(units), set(), set(),
                 ))
                 continue
-            for item in row.cells:
-                if item.role == "unit" and (source := self._unit(row.row, item.col)):
+            unit_cols = fields | {item.col for item in row.cells if item.role == "unit"}
+            for field in sorted(unit_cols.difference(row.excluded_cols)):
+                if source := self._unit(row.row, field, declared=field in fields):
                     units.append(source)
-            extra = {block.label_col, col, *(item.col for item in row.cells)}
+            extra = {block.label_col, col, *fields, *(item.col for item in row.cells)}
             self._rows[row.row].append(_Line(
                 block.block_id, label, horizontal, tuple(units), extra, set(row.excluded_cols),
             ))

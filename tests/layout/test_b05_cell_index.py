@@ -347,3 +347,67 @@ def test_parameter_value_keeps_unit_without_inventing_a_year():
     rate, = index.at("C3").owners
     assert rate.axis.period_key is None and rate.axis.role == "value"
     assert rate.axis.header.addr == "C1" and _sources(rate) == [("B3", "%")]
+
+
+def test_declared_unit_field_preserves_literal_evidence(tmp_path):
+    cases = [
+        ("Склад", "Ед. изм.", "т"),
+        ("Контроль", "Ед. изм.", "тонны"),
+        ("Длина", "Ед. изм.", "м"),
+        ("Отрезки", "Единицы измерения", "тыс. м"),
+        ("Неизвестная", "Ед. изм.", "  пак.-эл.  "),
+        ("Stock", "Unit", "t"),
+        ("Orders", "Units", "m"),
+        ("Shipments", "Unit of measure", "bundle-z"),
+        ("Picks", "UoM", "thousand m"),
+    ]
+    path = tmp_path / "warehouse.xlsx"
+    with Workbook(path) as book:
+        book.set_properties({"created": datetime(2020, 3, 4)})
+        for name, heading, unit in cases:
+            sheet = book.add_worksheet(name)
+            english = name.isascii()
+            sheet.write_row("A4", ["Item" if english else "Показатель", None, heading, 2035, 2036])
+            labels = (
+                ("Unfilled orders", "Ready to ship", "Balance") if english else
+                ("Неисполненные заявки", "Заказы к отгрузке", "Остаток")
+            )
+            sheet.write_column("A5", labels)
+            sheet.write_column("C5", [unit, "pcs" if english else "шт."])
+            for addr in ("D5", "D6", "D7"):
+                sheet.write_row(addr, [17, 17])
+    for streaming in (False, True):
+        dest = tmp_path / str(streaming)
+        settings = Settings(parse_streaming=streaming, _env_file=None)
+        meta = parse_workbook(path, dest, settings=settings)
+        compile_workbook(dest, settings=settings)
+        cells = None if streaming else read_parquet(dest / "ir/cells.parquet")
+        layout = layout_workbook(dest, cells=cells, settings=settings)
+        for sheet, info, (name, _, unit) in zip(layout.sheets, meta.sheets, cases, strict=True):
+            assert sheet.name == name
+            records = cells if cells is not None else _read_layout_sheet(dest, name, None)
+            index = PhysicalCellIndex(sheet, info, records, read_ranges=["A4:E7"])
+            for col in "DE":
+                value = index.at(f"{col}5")
+                owner, = value.owners
+                assert value.cached_value == "17" and owner.label.addr == "A5"
+                assert owner.axis.header.addr == f"{col}4"
+                assert _sources(owner) == [("C5", unit)], name
+                assert _sources(index.at(f"{col}6").owners[0]) == [
+                    ("C6", "pcs" if name.isascii() else "шт.")
+                ]
+                assert _sources(index.at(f"{col}7").owners[0]) == []
+
+
+@pytest.mark.parametrize(("heading", "text"), [
+    ("Пометка", "пак.-эл."), ("Custom", "bundle-z"), ("Notes", "m"),
+    ("Unit", "  "), ("Ед. изм.", "—"), ("Unit", 17),
+])
+def test_no_unit_from_other_fields_or_missing_text(heading, text):
+    index = _local([
+        ["Item", heading, 2035, 2036],
+        ["In transit", text, 17, 17],
+        ["Ready", "pcs", 17, 17],
+        ["Balance", None, 17, 17],
+    ])
+    assert _sources(index.at("C2").owners[0]) == []
