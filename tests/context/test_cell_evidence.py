@@ -2,11 +2,14 @@
 
 from copy import deepcopy
 from dataclasses import replace
+from html import escape
 
 import pyarrow as pa
 import pyarrow.parquet as pq
 import pytest
 from fastapi.testclient import TestClient
+from lxml import html
+from markdown_it import MarkdownIt
 from tests.context.cell_checks import (
     check_axes,
     check_complete,
@@ -984,6 +987,65 @@ def test_shared_renderer_error_reaches_http(tmp_path, stream, monkeypatch, extra
     reason = "Markdown sections" if extra_table else "Markdown row"
     with pytest.raises(AssertionError, match=reason):
         check_complete(book)
+
+
+def test_visible_html_table_from_shared_renderer_reaches_http(tmp_path, stream, monkeypatch):
+    original_line = markdown._row_line
+
+    def corrupt(*args, **kwargs):
+        line = original_line(*args, **kwargs)
+        if "[Fleet!AH11]" in line:
+            line += (
+                "\n\n### Reconciliation\n\n"
+                "<table><tr><td>Fleet!AA6</td><td>999</td></tr></table>"
+            )
+        return line
+
+    monkeypatch.setattr(markdown, "_row_line", corrupt)
+    book = publish(tmp_path, stream, "varied")
+    assert item_at(book.full, "Fleet", "AA6")["value"] == "17"
+    rendered = html.fromstring(MarkdownIt().enable("table").render(book.markdown))
+    assert "17 [Fleet!AA6]" in rendered.xpath("//td/text()")
+    assert rendered.xpath("//table[last()]/tr/td/text()") == ["Fleet!AA6", "999"]
+    with pytest.raises(AssertionError, match="extra HTML table"):
+        check_complete(book)
+
+
+def test_html_markup_and_examples_inside_and_outside_blocks(money):
+    ids = check_axes(money, {p.axis for p in money.expected})
+    text = money.markdown
+    extra = '<TaBlE class="copy"><tr><td>Порт!AA8</td><td><b>888</b></td></tr></TaBlE>'
+    inside = text.index("| Label |")
+    for fragment in (extra, f"<div>{extra}</div>", f"Итого {extra}"):
+        for index in (0, inside, len(text)):
+            changed = text[:index] + "\n\n" + fragment + "\n\n" + text[index:]
+            with pytest.raises(AssertionError, match="extra HTML table"):
+                check_markdown(money, ids, text=changed)
+
+    nested = text.replace("[Порт!AA8]", "[Порт!AA8]" + extra)
+    with pytest.raises(AssertionError, match="extra HTML table"):
+        check_markdown(money, ids, text=nested)
+
+    # The source can mention identical tags without exposing another table to the reader.
+    for fragment in (
+        escape(extra), f"`{extra}`", f"~~~html\n{extra}\n~~~", f"<!--\n{extra}\n-->",
+        f"<template>{extra}</template>", f"<div hidden>{extra}</div>",
+        f'<div style="color: red; DISPLAY: none !important">{extra}</div>',
+        f'<section style="visibility:hidden">{extra}</section>',
+        "~~~markdown\n| Label | Value |\n| --- | --- |\n| Порт!AA8 | 888 |\n~~~",
+    ):
+        changed = text[:inside] + fragment + "\n\n" + text[inside:]
+        check_markdown(money, ids, text=changed)
+
+    # Hidden content cannot stand in for a required visible table or a visible amount.
+    hidden = text[:inside] + "<div hidden>\n\n" + text[inside:].split("\n\n", 1)[0]
+    hidden += "\n\n</div>\n\n" + text[inside:].split("\n\n", 1)[1]
+    with pytest.raises(AssertionError, match="Markdown header"):
+        check_markdown(money, ids, text=hidden)
+    amount = "17 (17000000) [Порт!AA8]"
+    concealed = text.replace(amount, f"<span hidden>{amount}</span>")
+    with pytest.raises(AssertionError, match="Markdown row"):
+        check_markdown(money, ids, text=concealed)
 
 
 def test_three_long_axes_with_distinct_queries(tmp_path, stream):

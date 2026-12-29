@@ -425,7 +425,49 @@ def formula_sample():
     return data.getvalue(), rows
 
 
+def scientific_sample():
+    """The same cache with different numeral spellings and real references to column E."""
+    data = BytesIO()
+    rows = {}
+    rates = Axis("Rates", 13, "M", "N", tuple("OPQRSTUV"))
+    sales = Axis("Выручка", 2, "C", "D", tuple("EFGHIJKL"))
+    expressions = {
+        (rates, 14): (
+            "1E3-993", "1e+03 - 993", "0.1E4-993", "1.25E+2-118",
+            "2.5e-1+6.75", "-7.5E1+82", "+70e-1", ".7E1",
+        ),
+        (sales, 6): (
+            "E3+1E3-1000", "1E-3+E3-0.001", "$E3+2e+02-200", "E$3+0.70e1-7",
+            "7.000E00", "0.7E+01", "$E$3+1E3-1000", "7e-07+6.9999993",
+        ),
+    }
+    with xlsxwriter.Workbook(data, {"in_memory": True}) as book:
+        book.set_properties({"created": datetime(2025, 1, 1)})
+        for axis, headers, label, measure, first, count in (
+            (rates, ("Metric", "Unit of measure"), "Energy", Measure("MWh", "energy", "count"),
+             2025, 3),
+            (sales, ("Показатель", "Ед. изм."), "Выплаты | отдел",
+             Measure("EUR bn", "billion euros", "money", "EUR", scale="bn"), 2032, 4),
+        ):
+            sheet = book.add_worksheet(axis.sheet)
+            years = range(first, first + len(axis.columns))
+            sheet.write_row(f"{axis.label_col}{axis.header}", [*headers, *years])
+            for n in range(axis.header + 1, axis.header + count + 1):
+                rows[axis, n] = measure
+                sheet.write_row(f"{axis.label_col}{n}", [f"{label} {n}", measure.caption])
+                formulas = expressions.get((axis, n))
+                for i, col in enumerate(axis.columns):
+                    if formulas:
+                        cache = "" if (axis, col) == (sales, "L") else 7
+                        sheet.write_formula(f"{col}{n}", "=" + formulas[i], None, cache)
+                    else:
+                        sheet.write(f"{col}{n}", 7)
+    return data.getvalue(), rows
+
+
 def sample(name):
+    if name == "scientific":
+        return scientific_sample()
     if name in ("slashes", "varied"):
         return fuel_sample(name == "slashes")
     if name == "references":
@@ -508,20 +550,40 @@ def expected_points(cells, rows):
             )
 
 
+# Match whole operands. An exponent and its optional sign belong to the number,
+# whereas E3 after an operator is a physical reference.
+_FORMULA_TOKEN = re.compile(
+    r'"(?:[^"]|"")*"|\s+'
+    r"|(?<![\w.$])(?:"
+    r"(?P<number>(?:\d+\.\d+|\.\d+|\d+)(?:[eE][+-]?\d+)?)"
+    r"|(\$?)([A-Za-z]{1,3})(\$?)([1-9]\d*)"
+    r")(?![\w.$(])"
+)
+
+
 def formula_template(addr, expression):
     """Arithmetic subset used here: numbers and same-sheet A1 references."""
     if expression is None:
         return None
     row, col = xl_cell_to_rowcol(addr)
 
-    def reference(match):
-        fixed_col, letters, fixed_row, digits = match.groups()
-        target_col = column(letters)
+    def render_token(match):
+        if match[0].startswith('"'):
+            return match[0]
+        if match[0].isspace():
+            return ""
+        if literal := match["number"]:
+            # Only the template uses the canonical numeric spelling. Raw formula
+            # text and the Excel cache are checked separately, without rounding.
+            value = float(literal)
+            return format(value, ".0f") if value.is_integer() else repr(value)
+        _, fixed_col, letters, fixed_row, digits = match.groups()
+        target_col = column(letters.upper())
         r = digits if fixed_row else f"[{int(digits) - row - 1}]"
         c = str(target_col) if fixed_col else f"[{target_col - col - 1}]"
         return f"R{r}C{c}"
 
-    return "=" + re.sub(r"(\$?)([A-Z]{1,3})(\$?)([1-9]\d*)", reference, expression)
+    return "=" + _FORMULA_TOKEN.sub(render_token, expression)
 
 
 def row_formula(points):

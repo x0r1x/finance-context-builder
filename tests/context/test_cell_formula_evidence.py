@@ -4,6 +4,7 @@ from copy import deepcopy
 
 import pytest
 from tests.context.cell_checks import check_axes, check_complete, check_markdown
+from tests.context.cell_oracle import formula_template
 from tests.context.cell_publication import publish
 
 from finance_context.models.context import ContextDocument
@@ -100,4 +101,76 @@ def test_copied_references_and_exceptions_beyond_the_first_page(tmp_path, stream
     assert last["formula"]["text"] == "11+6" and last["value"] == "17"
     last["formula"]["text"] = "10+7"
     with pytest.raises(AssertionError, match="Q15"):
+        check_complete(book)
+
+
+@pytest.mark.parametrize("expression, expected", [
+    ("1E3-993", "=1000-993"),
+    ("1e+03-993", "=1000-993"),
+    ("E3 + 1.5E+03 - 1500", "=R[-11]C[-10]+1500-1500"),
+    ('1E3&" E3 1E3 "', '=1000&" E3 1E3 "'),
+    ("-1.25E+2+132", "=-125+132"),
+    ("+.7e1", "=+7"),
+    ("7.000E00", "=7"),
+    ("7E-7+6.9999993", "=7e-07+6.9999993"),
+    ("E3+1E3-1000", "=R[-11]C[-10]+1000-1000"),
+    ("1E-3+E3-0.001", "=0.001+R[-11]C[-10]-0.001"),
+    ("$E3+E$3-$E$3", "=R[-11]C5+R3C[-10]-R3C5"),
+    ("1.25e2-e3", "=125-R[-11]C[-10]"),
+])
+def test_numeric_operands_and_references(expression, expected):
+    assert formula_template("O14", expression) == expected
+
+
+@pytest.fixture(scope="module", params=[False, True], ids=["ordinary", "streaming"])
+def scientific(request, tmp_path_factory):
+    book = publish(tmp_path_factory.mktemp("scientific"), request.param, "scientific")
+    check_complete(book)
+    return book
+
+
+def test_exponents_survive_publication_without_creating_a_reference(scientific):
+    book = scientific
+    key = "Rates", "O14"
+    assert book.source[key].formula == "1E3-993" and book.source[key].value == "7"
+    for cell in (book.ir[key], book.traces[key][0]):
+        assert cell["formula_template"] == "=1000-993"
+    assert "| =1000-993 |  | 7 [Rates!O14]" in book.markdown
+    first = {o["source"]["cell"]: o for o in book.full["observations"]}
+    assert first["O14"]["formula"]["text"] == "1E3-993"
+    assert first["P14"]["formula"]["text"] == "1e+03 - 993"
+    assert [len(d["observations"]) for _, d in book.batches] == [48, 8]
+    page = {o["source"]["cell"]: o for o in book.batches[-1][1]["observations"]}
+    assert page["E6"]["formula"]["text"] == "E3+1E3-1000"
+    assert book.ir["Выручка", "E6"]["formula_template"] == "=R[-3]C[0]+1000-1000"
+    assert page["L6"]["formula"]["text"] == "7e-07+6.9999993"
+    assert page["L6"]["value_status"] == "empty"
+
+
+@pytest.mark.parametrize("stage", ["ir", "trace", "summary", "markdown", "http", "reference"])
+def test_wrong_exponent_or_reference_with_same_cached_value(scientific, stage):
+    book = deepcopy(scientific)
+    key = "Rates", "O14"
+    false_link = "=1R[-11]C[-10]-993"
+    if stage == "ir":
+        book.ir[key]["formula_template"] = false_link
+    elif stage == "trace":
+        book.traces[key][0]["formula_template"] = false_link
+    elif stage == "summary":
+        block, = (b for b in book.context["blocks"] if b["sheet"] == "Rates")
+        row, = (r for r in block["rows"] if r["row"] == 14)
+        row["formula"] = row["series"][0]["formula"] = false_link
+        book.markdown = render_markdown(ContextDocument.model_validate(book.context))
+    elif stage == "markdown":
+        book.markdown = book.markdown.replace("=1000-993", false_link)
+        assert book.markdown != scientific.markdown
+    elif stage == "http":
+        # An equivalent numeric spelling is still the wrong physical formula.
+        item, = (o for o in book.full["observations"] if o["source"]["cell"] == "O14")
+        item["formula"]["text"] = "1000-993"
+    else:
+        page = book.batches[-1][1]["observations"]
+        item, = (o for o in page if o["source"]["cell"] == "E6")
+        item["formula"]["text"] = "7+1E3-1000"
+    with pytest.raises(AssertionError, match="E6" if stage == "reference" else "Rates"):
         check_complete(book)

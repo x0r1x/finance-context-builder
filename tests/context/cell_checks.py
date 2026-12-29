@@ -4,6 +4,7 @@ import re
 from collections import Counter, defaultdict
 from decimal import Decimal, localcontext
 
+from lxml import html
 from markdown_it import MarkdownIt
 from tests.context.cell_oracle import Axis, Point, address, column, formula_template, row_formula
 from tests.context.cell_publication import Publication
@@ -89,49 +90,74 @@ def check_period(period, year, location):
     assert not period.get("flags"), (location, "flags")
 
 
-def markdown_tables(text):
-    """Read every table as a Markdown consumer, retaining section and row multiplicity."""
-    sections = {}
-    section = table = None
-    lines = text.splitlines()
-    covered = set()
-    tokens = MarkdownIt().enable("table").parse(text)
+_HIDDEN_STYLE = re.compile(
+    r"(?:^|;)\s*(?:display\s*:\s*none|visibility\s*:\s*(?:hidden|collapse))"
+    r"\s*(?:!\s*important\s*)?(?:;|$)", re.IGNORECASE,
+)
+
+
+def visible_document(tokens, parser):
+    """Keep source locations for structural checks, but read the consumer's HTML tree."""
     for i, token in enumerate(tokens):
-        if token.type == "heading_open" and token.tag == "h2":
-            section = tokens[i + 1].content
+        if token.nesting == 1 and token.tag in ("h2", "table", "p"):
+            token.attrSet("data-md-token", str(i))
+    rendered = parser.renderer.render(tokens, parser.options, {})
+    root = html.fragment_fromstring(rendered, create_parent="main")
+    # Static document only. Comments and escaped markup create no table elements.
+    for node in root.xpath(".//*[@hidden or self::template or self::script or self::style]"):
+        node.drop_tree()
+    for node in root.xpath(".//*[@style]"):
+        if _HIDDEN_STYLE.search(node.get("style")):
+            node.drop_tree()
+    return root
+
+
+def markdown_tables(text):
+    """Every visible table must belong to the Markdown grids, including inside a block."""
+    parser = MarkdownIt().enable("table")
+    tokens = parser.parse(text)
+    root = visible_document(tokens, parser)
+    lines = text.splitlines()
+    sections = {}
+    section = None
+    for node in root.iter("h2", "table", "p"):
+        source = node.get("data-md-token")
+        if node.tag == "p":
+            # A broken header or lone data row becomes a paragraph. Fenced examples,
+            # comments and hidden content are not visible Markdown paragraphs.
+            if source is not None:
+                start, stop = tokens[int(source)].map
+                for line in lines[start:stop]:
+                    assert not line.lstrip().startswith("|"), (
+                        "Markdown header or orphan row", line,
+                    )
+            continue
+        if node.tag == "h2":
+            assert source is not None, "extra Markdown section"
+            section = tokens[int(source) + 1].content
             assert section not in sections, ("duplicate Markdown section", section)
             sections[section] = []
-        elif token.type == "table_open":
-            assert section is not None, "orphan Markdown table"
-            table = []
-            sections[section].append(table)
-            start, stop = token.map
-            covered.update(range(start, stop))
-        elif token.type == "table_close":
-            table = None
-        elif table is not None:
-            if token.type == "tr_open":
-                row = []
-            elif token.type == "inline":
-                # The table parser consumes escaped pipes before inline escapes are decoded.
-                row.append("".join(
-                    part.content for part in token.children if part.type in ("text", "code_inline")
-                ))
-            elif token.type == "tr_close":
-                if not table:
-                    width = len(row)
-                    assert lines[start + 1] == "| " + " | ".join(["---"] * width) + " |", (
-                        "Markdown header", section,
-                    )
-                    # Markdown readers can silently pad short rows and drop surplus cells.
-                    for line in lines[start:stop]:
-                        assert len(re.findall(r"(?<!\\)\|", line)) == width + 1, (
-                            "Markdown row width", section, line,
-                        )
-                table.append(tuple(row))
-    for i, line in enumerate(lines):
-        if line.lstrip().startswith("|"):
-            assert i in covered, ("Markdown header or orphan row", line)
+            continue
+
+        assert source is not None, ("extra HTML table in Markdown", section, node.text_content())
+        assert section is not None, "orphan Markdown table"
+        table = [
+            tuple(cell.text_content() for cell in row.iterchildren("th", "td"))
+            for row in node.xpath("./thead/tr | ./tbody/tr | ./tfoot/tr | ./tr")
+        ]
+        assert table and table[0], ("Markdown header", section)
+        width = len(table[0])
+        assert all(len(row) == width for row in table), ("Markdown row width", section)
+        start, stop = tokens[int(source)].map
+        assert lines[start + 1] == "| " + " | ".join(["---"] * width) + " |", (
+            "Markdown header", section,
+        )
+        # Markdown readers can silently pad short rows and drop surplus cells.
+        for line in lines[start:stop]:
+            assert len(re.findall(r"(?<!\\)\|", line)) == width + 1, (
+                "Markdown row width", section, line,
+            )
+        sections[section].append(table)
     return sections
 
 
