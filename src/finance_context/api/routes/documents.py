@@ -9,6 +9,7 @@ from fastapi.responses import PlainTextResponse, StreamingResponse
 
 from finance_context.api.errors import ApiError
 from finance_context.api.http import _LOGGER, _MARKDOWN, _ctx, _errors, _require_artifact
+from finance_context.api.publication import PublicationRead
 from finance_context.api.state import AppContext
 from finance_context.api.threads import run_blocking
 from finance_context.graph.models import GraphDocument
@@ -63,10 +64,12 @@ def _republish_context_md(settings: Settings, path: Path, job_id: str) -> bool:
     return True
 
 
-def _open_document(request: Request, job_id: str, name: str) -> PublishedFile:
+def _open_document(request: Request, job_id: str, name: str) -> StreamingResponse:
     ctx = _ctx(request)
     path = _require_artifact(request, job_id, name)
     dest = ctx.store.dest_dir(job_id)
+    publication = PublicationRead(request, job_id)
+    publication.check_document()
     marker = dest / PUBLICATION
     # The renderer can replace context.md independently of the pipeline.
     source = dest / "context/context.json" if name == "context/context.md" else path
@@ -81,7 +84,7 @@ def _open_document(request: Request, job_id: str, name: str) -> PublishedFile:
             if source != path and not published_documents(dest, document):
                 continue
             body = (
-                stream_local_file(path) if local
+                stream_local_file(path) if local or publication.release
                 else read_published_file(ctx.settings, path, job_id, name)
             )
         except FileNotFoundError:
@@ -91,7 +94,12 @@ def _open_document(request: Request, job_id: str, name: str) -> PublishedFile:
             FileSnapshot.capture(marker) == before and FileSnapshot.capture(source) == part
             and (source == path or FileSnapshot.capture(path) == document)
         ):
-            return body
+            try:
+                media = "application/json" if name.endswith(".json") else "text/markdown"
+                return publication.finish(_document_response(ctx, body, media))
+            except BaseException:
+                body.close()
+                raise
         body.close()
     raise ApiError(409, "report_not_ready")
 
@@ -120,8 +128,7 @@ def _refresh_markdown(settings: Settings, path: Path, job_id: str) -> bool:
 )
 async def get_context_json(request: Request, job_id: str) -> StreamingResponse:
     ctx = _ctx(request)
-    body = await run_blocking(ctx, _open_document, request, job_id, "context/context.json")
-    return _document_response(ctx, body, "application/json")
+    return await run_blocking(ctx, _open_document, request, job_id, "context/context.json")
 
 
 @router.get(
@@ -132,8 +139,7 @@ async def get_context_json(request: Request, job_id: str) -> StreamingResponse:
 )
 async def get_context_md(request: Request, job_id: str) -> StreamingResponse:
     ctx = _ctx(request)
-    body = await run_blocking(ctx, _open_document, request, job_id, "context/context.md")
-    return _document_response(ctx, body, "text/markdown")
+    return await run_blocking(ctx, _open_document, request, job_id, "context/context.md")
 
 
 @router.get(
@@ -144,8 +150,7 @@ async def get_context_md(request: Request, job_id: str) -> StreamingResponse:
 )
 async def get_graph_json(request: Request, job_id: str) -> StreamingResponse:
     ctx = _ctx(request)
-    body = await run_blocking(ctx, _open_document, request, job_id, "graph/graph.json")
-    return _document_response(ctx, body, "application/json")
+    return await run_blocking(ctx, _open_document, request, job_id, "graph/graph.json")
 
 
 @router.get(
@@ -156,5 +161,4 @@ async def get_graph_json(request: Request, job_id: str) -> StreamingResponse:
 )
 async def get_graph_md(request: Request, job_id: str) -> StreamingResponse:
     ctx = _ctx(request)
-    body = await run_blocking(ctx, _open_document, request, job_id, "graph/graph.md")
-    return _document_response(ctx, body, "text/markdown")
+    return await run_blocking(ctx, _open_document, request, job_id, "graph/graph.md")

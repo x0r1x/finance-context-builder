@@ -9,6 +9,7 @@ from fastapi.responses import PlainTextResponse, Response
 from finance_context.api.errors import ApiError
 from finance_context.api.etag import json_bytes
 from finance_context.api.http import _MARKDOWN, _check_job_id, _ctx, _errors
+from finance_context.api.publication import PublicationRead
 from finance_context.api.state import AppContext
 from finance_context.api.threads import run_blocking
 from finance_context.graph.models import TraceDocument
@@ -55,10 +56,9 @@ async def get_graph_trace(
 ) -> Response:
     _check_job_id(job_id)
     ctx = _ctx(request)
-    body = await run_blocking(
-        ctx, _trace_json, ctx, job_id, origin, direction, depth, range_members
+    return await run_blocking(
+        ctx, _trace_json, request, job_id, origin, direction, depth, range_members
     )
-    return Response(content=body, media_type="application/json")
 
 
 @router.get(
@@ -77,34 +77,39 @@ async def get_graph_trace_md(
 ) -> PlainTextResponse:
     _check_job_id(job_id)
     ctx = _ctx(request)
-    body = await run_blocking(
-        ctx, _trace_markdown, ctx, job_id, origin, direction, depth, range_members
+    return await run_blocking(
+        ctx, _trace_markdown, request, job_id, origin, direction, depth, range_members
     )
-    return PlainTextResponse(body, media_type="text/markdown")
 
 
 def _trace_json(
-    ctx: AppContext,
+    request: Request,
     job_id: str,
     origin: str,
     direction: str,
     depth: int,
     range_members: int | None = None,
-) -> bytes:
-    doc = _trace(ctx, job_id, origin, direction, depth, range_members)
-    return json_bytes(doc.model_dump(mode="json"))
+) -> Response:
+    publication = PublicationRead(request, job_id)
+    doc = _trace(_ctx(request), job_id, origin, direction, depth, range_members)
+    response = Response(
+        content=json_bytes(doc.model_dump(mode="json")), media_type="application/json",
+    )
+    return publication.finish(response)
 
 
 def _trace_markdown(
-    ctx: AppContext,
+    request: Request,
     job_id: str,
     origin: str,
     direction: str,
     depth: int,
     range_members: int | None = None,
-) -> str:
-    doc = _trace(ctx, job_id, origin, direction, depth, range_members)
-    return render_trace_markdown(doc)
+) -> PlainTextResponse:
+    publication = PublicationRead(request, job_id)
+    doc = _trace(_ctx(request), job_id, origin, direction, depth, range_members)
+    response = PlainTextResponse(render_trace_markdown(doc), media_type="text/markdown")
+    return publication.finish(response)
 
 
 def _trace(

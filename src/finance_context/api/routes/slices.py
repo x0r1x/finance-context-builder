@@ -26,6 +26,7 @@ from finance_context.api.http import (
     _require_artifact,
     _schema_id,
 )
+from finance_context.api.publication import PublicationRead
 from finance_context.api.routes.trace import _precedents
 from finance_context.api.threads import run_blocking
 from finance_context.context.catalog import build_catalog
@@ -76,6 +77,8 @@ def _json_slice(
     ctx = _ctx(request)
     dest = ctx.store.dest_dir(job_id)
 
+    publication = PublicationRead(request, job_id)
+
     def capture():
         return (
             _content_sha256(dest),
@@ -88,7 +91,10 @@ def _json_slice(
         digest, parts, _stamp = before
         if not all(p.identity for p in parts) or not published_documents(dest, *parts):
             continue
-        key = (ctx.settings.session_id, job_id, selector, [part.identity for part in parts])
+        key = (
+            publication.release, ctx.settings.session_id, job_id, selector,
+            [part.identity for part in parts],
+        )
         etag = strong_etag(schema, digest, variant=sha256(json_bytes(key)).hexdigest())
         try:
             response = _not_modified_or_none(request, etag)
@@ -99,7 +105,7 @@ def _json_slice(
                 continue
             raise
         if capture() == before:
-            return response
+            return publication.finish(response)
     raise ApiError(409, "report_not_ready")
 
 
@@ -243,6 +249,8 @@ def _observations(
     dest = ctx.store.dest_dir(job_id)
     book = ctx.store.shared_dir(job_id)
 
+    publication = PublicationRead(request, job_id)
+
     def read(inputs: ObservationInputs) -> dict:
         context_payload = _read_json(inputs.context.path)
         graph_payload = _read_json(inputs.graph_json.path)
@@ -290,6 +298,7 @@ def _observations(
             raise ApiError(409, "report_not_ready")
         key = (
             _OBSERVATION_REPRESENTATION_VERSION,
+            publication.release,
             ctx.settings.session_id,
             job_id,
             row_key,
@@ -329,7 +338,7 @@ def _observations(
             if _content_sha256(dest) == digest:
                 if response.headers["etag"] not in _CHECKED_TRACES:
                     _CHECKED_TRACES.append(response.headers["etag"])
-                return response
+                return publication.finish(response)
         except TraceInputsChanged:
             continue
     raise ApiError(409, "report_not_ready")
