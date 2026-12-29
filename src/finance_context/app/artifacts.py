@@ -1,15 +1,16 @@
 from __future__ import annotations
 
+from contextlib import nullcontext
 from pathlib import Path
 
 import pyarrow.parquet as pq
 
 from finance_context.app.publisher import STAGE_ORDER
-from finance_context.excel.legacy import SOURCE
+from finance_context.excel.legacy import LEGACY_SOURCE, SOURCE, source_name
 from finance_context.formulas.csr import bind_range_node_min_cells, reset_range_node_min_cells
 from finance_context.formulas.stage import COMPILE_FILES, ir_is_current
 from finance_context.settings import Settings
-from finance_context.store.fs import write_json
+from finance_context.store.fs import atomic_write_bytes, file_lock, write_json
 from finance_context.store.publication import (
     COMPILE,
     CONTEXT,
@@ -17,6 +18,7 @@ from finance_context.store.publication import (
     LAYOUT,
     PROJECTION_VERSION,
     PUBLICATION,
+    FileSnapshot,
     diagnostics_current,
     identities,
     matches,
@@ -35,11 +37,34 @@ _INPUTS = _RAW_PARTS + (
 _LAYOUT_STAMP = "layout/inputs.json"
 
 
-def commit_parse(book: Path) -> None:
+def ensure_upload(book: Path, data: bytes, digest: str, *, book_locked: bool = False) -> bool:
+    """Repair the shared source before queueing. Never wait on a live compiler."""
+    target = book / source_name(data)
+    legacy = book / LEGACY_SOURCE
+    current = FileSnapshot.capture(target)
+    if (target == legacy or not legacy.exists()) and current.has_digest(digest):
+        return True
+    lock = nullcontext(True) if book_locked else file_lock(book / ".lock", blocking=False)
+    with lock as locked:
+        if not locked:
+            return False
+        if not FileSnapshot.capture(target).has_digest(digest):
+            atomic_write_bytes(target, data)
+            if target == legacy:
+                # A converted workbook belongs to the previous OLE source.
+                (book / SOURCE).unlink(missing_ok=True)
+        if target != legacy:
+            legacy.unlink(missing_ok=True)
+    return True
+
+
+def commit_parse(book: Path, job_id: str) -> None:
     # A later layout rebuild must never bless unverified parse output.
     inputs = identities(book, (SOURCE, *_RAW_PARTS))
     if not all(inputs.values()):
         raise FileNotFoundError("incomplete parse")
+    inputs["job_id"] = job_id
+    inputs[LEGACY_SOURCE] = list(FileSnapshot.capture(book / LEGACY_SOURCE).identity or ())
     write_json(book / _RAW_STAMP, inputs)
 
 
@@ -59,9 +84,16 @@ def commit_layout(book: Path, settings: Settings) -> None:
     })
 
 
-def stale_artifacts(dest: Path, book: Path, settings: Settings) -> str | None:
+def stale_artifacts(
+    dest: Path, book: Path, settings: Settings, *, job_id: str | None = None,
+) -> str | None:
     """Check persisted dependencies independently of code fingerprints and queue status."""
-    if not matches(read_stamp(book / _RAW_STAMP), book, (SOURCE, *_RAW_PARTS)):
+    raw = read_stamp(book / _RAW_STAMP)
+    if (
+        raw.get("job_id") != (job_id or dest.name)
+        or raw.get(LEGACY_SOURCE) != list(FileSnapshot.capture(book / LEGACY_SOURCE).identity or ())
+        or not matches(raw, book, (SOURCE, *_RAW_PARTS))
+    ):
         return "parse"
     token = bind_range_node_min_cells(settings.range_node_min_cells)
     try:

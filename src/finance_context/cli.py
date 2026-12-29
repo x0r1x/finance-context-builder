@@ -1,6 +1,5 @@
 from __future__ import annotations
 
-import hashlib
 import json
 import os
 import signal
@@ -12,22 +11,22 @@ import typer
 import uvicorn
 
 from finance_context.adapters.disk_store import DiskStore
-from finance_context.app.artifacts import stale_artifacts
+from finance_context.app.artifacts import ensure_upload, stale_artifacts
 from finance_context.app.ids import job_id_for, sha256_bytes
 from finance_context.app.pipeline import Pipeline, execute_job, mark_job_failed
 from finance_context.app.publisher import publisher_matches, stale_from_meta
 from finance_context.app.shared_cache import record_rebuild_stage
 from finance_context.errors import ContextError
-from finance_context.excel.legacy import LEGACY_SOURCE, SOURCE, source_name
 from finance_context.jobqueue.embedded import start_for_serve, stop_for_serve
 from finance_context.jobqueue.parents import arm_embedded_parent
 from finance_context.jobqueue.pool import serve_workers, worker_check
+from finance_context.jobqueue.queue import LOST_STATUSES, QueueUnavailable, RQJobQueue, rq_job_id
 from finance_context.jobqueue.spawn import RUN_LOCK, horse_lock_held
 from finance_context.memory import MEMORY_ERROR_DETAIL, out_of_memory
 from finance_context.observability import configure_logging
 from finance_context.settings import DEFAULT_DATA_DIR, Settings
 from finance_context.store.filesystem import ensure_data_dir_local
-from finance_context.store.fs import atomic_write_bytes, file_lock, write_json
+from finance_context.store.fs import file_lock, write_json
 
 app = typer.Typer(no_args_is_help=True, add_completion=False)
 
@@ -54,10 +53,23 @@ def _read_owner(dest: Path) -> dict:
     return payload if isinstance(payload, dict) else {}
 
 
-def _interrupted_build(meta: dict, same_source: bool) -> bool:
+def _interrupted_build(
+    meta: dict, same_source: bool, job_id: str, settings: Settings,
+) -> bool:
     """Identify a CLI claim under .lock. RUN_LOCK still fences a live CLI."""
     if meta.get("generation") and meta.get("cli_generation") == meta["generation"]:
         return meta.get("status") in {"queued", "running"}
+    if (
+        same_source and meta.get("status") == "running" and meta.get("job_id") == job_id
+        and meta.get("generation") and "cli_generation" not in meta
+    ):
+        # Pre-claim CLIs lost the marker on entering parse. With all file
+        # locks held, apply the same queue-loss test as a status request.
+        try:
+            queue = RQJobQueue.from_settings(settings, connect_timeout=True)
+            return queue.status(rq_job_id(settings.session_id, job_id)) in LOST_STATUSES
+        except QueueUnavailable:
+            return False
     if meta.get("status") != "queued" or meta.get("stage") != "queued":
         return False
     # The first build of an older CLI left just this minimal record. POST
@@ -108,33 +120,22 @@ def build(
             source_changed = _read_owner(dest).get("content_sha256") != digest
             busy = meta.get("status") in {"queued", "running"}
             if (
-                not locked or (busy and not _interrupted_build(meta, not source_changed))
-                or horse_lock_held(dest) is not False
+                not locked or horse_lock_held(dest) is not False
                 or not run.enter_context(file_lock(dest / RUN_LOCK, blocking=False))
+                or (busy and not _interrupted_build(meta, not source_changed, job_id, settings))
             ):
                 raise typer.BadParameter("job is already queued or running")
+            if not ensure_upload(book, data, digest, book_locked=shared is None):
+                raise typer.BadParameter("shared book is busy")
             if (
                 not source_changed and meta.get("status") == "succeeded"
-                and publisher_matches(meta) and stale_artifacts(dest, book, settings) is None
+                and publisher_matches(meta)
+                and stale_artifacts(dest, book, settings, job_id=job_id) is None
             ):
                 for path in published:
                     typer.echo(path)
                 typer.echo("reused")
                 return
-            kept = source_name(data)
-            target = book / kept
-            same = False
-            if target.is_file():
-                with target.open("rb") as current:
-                    same = hashlib.file_digest(current, "sha256").hexdigest() == digest
-            if not same:
-                atomic_write_bytes(target, data)
-            if source_changed:
-                # `build -o` reuses the directory. Drop the other source name so a previous
-                # `source/source.xlsx` is not parsed in place of this `source.xls`. A repeat of the
-                # same `.xls` keeps the converted sibling.
-                sibling = LEGACY_SOURCE if kept == SOURCE else SOURCE
-                (book / sibling).unlink(missing_ok=True)
             write_json(
                 dest / "owner.json",
                 {"content_sha256": digest, "source_filename": source.name},

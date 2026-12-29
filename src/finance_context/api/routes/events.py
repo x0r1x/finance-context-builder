@@ -111,7 +111,7 @@ def _read_meta(dest: Path) -> dict | None:
         loaded = json.loads(path.read_text(encoding="utf-8"))
     except (OSError, json.JSONDecodeError):
         return None
-    if not isinstance(loaded, dict):
+    if not isinstance(loaded, dict) or loaded.get("job_id", dest.name) != dest.name:
         return None
     return loaded
 
@@ -146,6 +146,8 @@ async def _stream(
                 continue
             for entry_id, fields in rows:
                 last_id = entry_id
+                if fields.get("job_id") != job_id:
+                    continue
                 event = fields.get("event") or "message"
                 yield _frame(event, _payload(fields), entry_id)
                 if event in TERMINAL_EVENTS or fields.get("status") in TERMINAL_STATUSES:

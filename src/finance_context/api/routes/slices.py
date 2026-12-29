@@ -49,7 +49,7 @@ router = APIRouter()
 _NOT_MODIFIED = {304: {"description": "Not modified"}}
 _OWN_LABEL = "Case-insensitive substring of the row's own label."
 # Bump when the observation body can change for unchanged input artifacts.
-_OBSERVATION_REPRESENTATION_VERSION = 17
+_OBSERVATION_REPRESENTATION_VERSION = 18
 # Only validators of successful deep projections, never workbook data.
 _CHECKED_TRACES: deque[str] = deque(maxlen=128)
 
@@ -297,7 +297,7 @@ def _observations(
             trace = inputs.trace
             if trace and etag not in _CHECKED_TRACES and (
                 not trace.index.identity or not trace.presence.identity
-                or may_have_stops(inputs.copy_cells)
+                or trace.publication.stops.identity or may_have_stops(inputs.copy_cells)
             ):
                 read(inputs)
             return cached if cached is not None else _stat_head(etag)

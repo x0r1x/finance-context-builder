@@ -28,7 +28,7 @@ def list_session_jobs(
         if resolved != root.joinpath(path.name):
             continue
         meta = _read_meta(path / "meta" / "meta.json")
-        if meta is None:
+        if meta is None or meta.get("job_id", path.name) != path.name:
             continue
         if status is not None and meta.get("status") != status:
             continue

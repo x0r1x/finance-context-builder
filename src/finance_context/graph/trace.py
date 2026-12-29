@@ -28,6 +28,7 @@ from finance_context.store.publication import (
     owns_publication,
     published_documents,
     read_stamp,
+    stop_nodes,
     valid_stops,
 )
 
@@ -92,7 +93,13 @@ class _Publication:
         if self.stamp.identity is None:
             # Legacy exports can identify their JSON documents, but a staged
             # build has no proof tying the Parquet enrichment to those files.
-            if self.compile.identity or "stages" in read_stamp(dest / "meta/meta.json"):
+            meta = read_stamp(dest / "meta/meta.json")
+            book = self.compile.path.parents[1]
+            if self.compile.identity or "stages" in meta or (
+                dest.parent.name == "jobs" and cells.identity and (
+                    not meta or (book / LAYOUT).exists() or (book / "raw/workbook.json").exists()
+                )
+            ):
                 raise TraceInputsChanged
             if not published_documents(dest, context, graph):
                 raise TraceInputsChanged
@@ -314,6 +321,10 @@ class TraceGraph:
             src, tgt = str(edge["source"]), str(edge["target"])
             fwd[src].append(edge)
             rev[tgt].append(edge)
+        try:
+            self._stopped = stop_nodes(chosen.publication.compile, chosen.publication.stops)
+        except (OSError, ValueError) as exc:
+            raise TraceInputsChanged from exc
         self._cells = cells
         self._index = index
         self._missing_index = chosen.index.identity is None
@@ -447,7 +458,7 @@ class TraceGraph:
 
         # A later input, depth limit or cycle cannot make a visited, stopped
         # formula complete. Preserve all known nodes and their cached values.
-        if any(cells.get(node, {}).get("unparsed") for node in seen):
+        if any(node in self._stopped or cells.get(node, {}).get("unparsed") for node in seen):
             stopped = "unparsed"
         elif stopped is None:
             stopped = "depth" if hit_depth else ("leaf" if not used_edges else "complete")

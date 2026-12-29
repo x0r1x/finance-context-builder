@@ -1,6 +1,5 @@
 from __future__ import annotations
 
-import hashlib
 import json
 import logging
 import os
@@ -17,6 +16,7 @@ from finance_context.app.artifacts import (
     commit_parse,
     stale_artifacts,
 )
+from finance_context.app.ids import job_id_for
 from finance_context.app.job_clock import process_mono_start
 from finance_context.app.publisher import build_commit, publisher_stamp, stamped_stages
 from finance_context.app.shared_cache import (
@@ -97,6 +97,7 @@ from finance_context.store.publication import (
     CONTEXT,
     GRAPH,
     PUBLICATION,
+    FileSnapshot,
     commit_publication,
     matches,
     read_stamp,
@@ -215,7 +216,22 @@ class Pipeline:
         book.mkdir(parents=True, exist_ok=True)
         context_path = dest_dir / "context" / "context.json"
         markdown_path = dest_dir / "context" / "context.md"
-        stale = stale_artifacts(dest_dir, book, self.settings)
+        # The RQ child receives a job ID, not the uploaded bytes. Bind its
+        # input to the POST claim even when parse and compile can be reused.
+        if shared_dir and generation and not content_sha256:
+            claim = read_stamp(dest_dir / "meta/meta.json")
+            content_sha256 = claim.get("content_sha256") or _load_owner(dest_dir).get(
+                "content_sha256"
+            )
+            if not content_sha256 or job_id_for(content_sha256) != job_id:
+                raise ContextError("zip_rejected", "job digest mismatch")
+        content_sha256 = content_sha256 or _load_owner(dest_dir).get("content_sha256")
+        source = book / LEGACY_SOURCE if (book / LEGACY_SOURCE).is_file() else book / SOURCE
+        if content_sha256 and source.is_file() and not FileSnapshot.capture(source).has_digest(
+            content_sha256
+        ):
+            raise ContextError("zip_rejected", "source digest mismatch")
+        stale = stale_artifacts(dest_dir, book, self.settings, job_id=job_id)
         if stale is None and read_stamp(dest_dir / "meta/meta.json").get("status") != "succeeded":
             stale = "publish"
         if stale is None:
@@ -337,13 +353,8 @@ class Pipeline:
 
         if not (book / "raw" / "workbook.json").is_file():
             with _stage("parse", root=book, saved=_PARSE_SAVED, settings=self.settings):
-                source = book / LEGACY_SOURCE if (book / LEGACY_SOURCE).is_file() else book / SOURCE
-                if content_sha256:
-                    with source.open("rb") as stream:
-                        if hashlib.file_digest(stream, "sha256").hexdigest() != content_sha256:
-                            raise ContextError("zip_rejected", "source digest mismatch")
                 parse_workbook(ensure_xlsx(book, self.converter), book, settings=self.settings)
-                commit_parse(book)
+                commit_parse(book, job_id)
         else:
             _stage_reused("parse", root=book, saved=_PARSE_SAVED)
         set_stage("compile")

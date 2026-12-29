@@ -24,14 +24,14 @@ from finance_context.api.http import (
 from finance_context.api.schemas import HealthBody, JobBody, JobListItem, ReadyBody
 from finance_context.api.state import AppContext
 from finance_context.api.threads import run_blocking
-from finance_context.app.artifacts import clear_downstream_artifacts, stale_artifacts
+from finance_context.app.artifacts import clear_downstream_artifacts, ensure_upload, stale_artifacts
 from finance_context.app.ids import job_id_for, sha256_bytes
 from finance_context.app.jobs import list_session_jobs
 from finance_context.app.pipeline import mark_job_failed
 from finance_context.app.publisher import publisher_changed, publisher_matches, stale_from_meta
 from finance_context.app.shared_cache import record_rebuild_stage
 from finance_context.errors import ContextError
-from finance_context.excel.legacy import XlsConverter, check_legacy_workbook, source_name
+from finance_context.excel.legacy import XlsConverter, check_legacy_workbook
 from finance_context.excel.ole2 import is_ole2
 from finance_context.excel.zip_guard import open_xlsx_zip
 from finance_context.jobqueue.embedded import embedded_worker_ready
@@ -47,7 +47,8 @@ from finance_context.jobqueue.spawn import horse_owner_alive, run_lock_busy
 from finance_context.models.context import JobStatus
 from finance_context.observability import log_event
 from finance_context.settings import Settings
-from finance_context.store.fs import atomic_write_bytes, file_lock, update_json, write_json
+from finance_context.store.fs import file_lock, update_json, write_json
+from finance_context.store.publication import read_stamp
 
 router = APIRouter()
 
@@ -340,12 +341,6 @@ def _accept_upload(
     shared = ctx.store.shared_dir(job_id)
     dest.mkdir(parents=True, exist_ok=True)
     shared.mkdir(parents=True, exist_ok=True)
-    source = shared / source_name(data)
-    if not source.exists():
-        atomic_write_bytes(source, data)
-    owner_path = dest / "owner.json"
-    if not owner_path.exists():
-        write_json(owner_path, {"content_sha256": digest, "source_filename": filename})
     try:
         early = _inflight_response(ctx, job_id, dest, rebuild=rebuild)
         if early is not None:
@@ -355,6 +350,11 @@ def _accept_upload(
                 if rebuild:
                     raise _JobStillRunning
                 return _dedup(ctx, job_id, dest)
+            if not ensure_upload(shared, data, digest):
+                raise _JobStillRunning
+            owner = dest / "owner.json"
+            if read_stamp(owner).get("content_sha256") != digest:
+                write_json(owner, {"content_sha256": digest, "source_filename": filename})
             return _enqueue_or_reuse(
                 ctx, filename, digest, job_id, dest, shared, rebuild=rebuild
             )
@@ -606,6 +606,10 @@ def _enqueue_or_reuse(
             raise _JobStillRunning
         return _dedup(ctx, job_id, dest)
     ready = _ready_meta(dest, shared, settings)
+    if ready and (
+        ready.get("job_id", job_id) != job_id or ready.get("content_sha256", digest) != digest
+    ):
+        ready = None
     if ready is not None and not rebuild:
         log_event(
             _LOGGER,
@@ -769,6 +773,8 @@ def _read_job(ctx: AppContext, job_id: str) -> dict | None:
     if not dest.exists():
         return None
     meta = _load_meta(dest)
+    if meta and meta.get("job_id", job_id) != job_id:
+        return None
     if meta is None:
         # The child unlinks meta.json while it rebuilds. A missing or
         # unreadable file is the live run, not an HTTP 500 and not a loss.

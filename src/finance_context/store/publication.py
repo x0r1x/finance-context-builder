@@ -9,6 +9,7 @@ from hashlib import file_digest, sha256
 from pathlib import Path
 from stat import S_ISREG
 
+import pyarrow as pa
 import pyarrow.parquet as pq
 
 from finance_context.store.fs import file_lock, write_json
@@ -40,6 +41,12 @@ class FileSnapshot:
         identity = (stat.st_dev, stat.st_ino, stat.st_size, stat.st_mtime_ns, stat.st_ctime_ns)
         return cls(path, identity)
 
+    def has_digest(self, expected: str) -> bool:
+        try:
+            return self.identity is not None and _digest(self) == expected
+        except OSError:
+            return False
+
     def published(self, stamp: dict, dest: Path) -> bool:
         name = self.path.relative_to(dest).as_posix()
         saved = stamp.get(name)
@@ -55,10 +62,7 @@ class FileSnapshot:
             return False
         if not replaceable and saved[:2] != list(self.identity[:2]):
             return False
-        try:
-            return _digest(self) == expected
-        except OSError:
-            return False
+        return self.has_digest(expected)
 
     @property
     def _revision(self) -> Path:
@@ -80,13 +84,13 @@ class FileSnapshot:
         # has its own checkpoint shared by readers, including other processes.
         receipt = self._revision
         try:
-            prior = _checkpoint(FileSnapshot.capture(receipt))
+            prior = _latest(receipt)
             if prior.get("base") == saved and prior.get("identity") == current:
                 return True
             with file_lock(receipt.with_suffix(".revision.lock")):
                 if FileSnapshot.capture(self.path) != self:
                     return False
-                prior = read_stamp(receipt)
+                prior = _latest(receipt)
                 last = prior.get("identity")
                 digest = _digest(self)
                 if digest != expected:
@@ -97,19 +101,84 @@ class FileSnapshot:
                     if current[:2] == last[:2]:
                         if digest != prior.get("sha256"):
                             return False
-                    elif _schema(self) != schema:
+                    elif (
+                        _schema(self) != schema
+                        or _structure(self) != stamp.get(name + ".structure")
+                    ):
                         return False
                 # Even a byte-identical replacement becomes the reference
                 # inode for the next request.
-                write_json(receipt, {"base": saved, "identity": current, "sha256": digest})
+                _record(receipt, saved, current, digest)
                 return True
-        except (OSError, ValueError):
+        except (OSError, ValueError, pa.ArrowException):
             return False
 
 
+def _record(receipt: Path, base: list, current: list, digest: str) -> None:
+    write_json(receipt, {"base": base, "identity": current, "sha256": digest})
+    # Publish the receipt last by identity. A partial restore or an interrupted
+    # pair of writes must not make an older inode the reference for a new edit.
+    write_json(receipt.with_suffix(".revision.head"), {
+        "receipt": FileSnapshot.capture(receipt).identity,
+    })
+
+
+def _latest(receipt: Path) -> dict:
+    return _checkpoint(
+        FileSnapshot.capture(receipt), FileSnapshot.capture(receipt.with_suffix(".revision.head")),
+    )
+
+
 @lru_cache(maxsize=128)
-def _checkpoint(receipt: FileSnapshot) -> dict:
-    return read_stamp(receipt.path) if receipt.identity else {}
+def _checkpoint(receipt: FileSnapshot, head: FileSnapshot) -> dict:
+    if not receipt.identity or not head.identity:
+        return {}
+    if read_stamp(head.path).get("receipt") != list(receipt.identity):
+        return {}
+    return read_stamp(receipt.path)
+
+
+@lru_cache(maxsize=128)
+def _structure(part: FileSnapshot) -> str:
+    """Pin row membership, including multiplicity, independently of editable values."""
+    digest = sha256()
+    stopped = frozenset()
+    if part.path.name == "cells.parquet":
+        book = part.path.parents[1]
+        stopped = stop_nodes(
+            FileSnapshot.capture(book / COMPILE), FileSnapshot.capture(book / STOPS),
+        )
+    with pq.ParquetFile(part.path) as table:
+        for batch in table.iter_batches(batch_size=8192, use_threads=False):
+            # Decode every column before accepting a new revision, even on HEAD.
+            batch.validate(full=True)
+            if part.path.name == "index.parquet":
+                rows = batch.select(["node_id", "node_type", "sheet", "addr", "row_key"])
+            elif part.path.name == "cells.parquet":
+                rows = batch.select(["sheet", "addr", "row", "col", "formula_raw", "unparsed"])
+            else:
+                rows = batch.select([
+                    "source", "target", "kind", "range_ref", "unresolved", "truncated", "dangling",
+                ])
+            fields = rows.to_pydict()
+            if "target" in fields:
+                # Direct links can be retargeted. Preserve target presence and
+                # the identity of compact ranges, including empty ones.
+                fields["target"] = [
+                    target if ":" in (ref or "").rsplit("!", 1)[-1] else bool(target)
+                    for target, ref in zip(fields["target"], fields["range_ref"], strict=True)
+                ]
+            if stopped:
+                fields["unparsed"] = [
+                    flag or f"{sheet}!{addr}" in stopped
+                    for flag, sheet, addr in zip(
+                        fields["unparsed"], fields["sheet"], fields["addr"], strict=True,
+                    )
+                ]
+            digest.update(json.dumps(fields, separators=(",", ":"), ensure_ascii=False).encode())
+    if FileSnapshot.capture(part.path) != part:
+        raise OSError("table changed during verification")
+    return digest.hexdigest()
 
 
 @lru_cache(maxsize=128)
@@ -227,6 +296,25 @@ def valid_stops(compile_stamp: FileSnapshot, stops: FileSnapshot) -> bool:
         return False
 
 
+@lru_cache(maxsize=16)
+def stop_nodes(compile_stamp: FileSnapshot, stops: FileSnapshot) -> frozenset[str]:
+    """A committed diagnostic remains evidence even if a cell flag was dropped."""
+    if not stops.identity or not read_stamp(compile_stamp.path).get("stops_sha256"):
+        return frozenset()
+    if not valid_stops(compile_stamp, stops):
+        raise ValueError("unverified formula diagnostics")
+    nodes = set()
+    with stops.path.open("rb") as stream:
+        for line in stream:
+            record = json.loads(line)
+            if not isinstance(record, dict) or not record.get("sheet") or not record.get("addr"):
+                raise ValueError("invalid formula diagnostic")
+            nodes.add(f"{record['sheet']}!{record['addr']}")
+    if FileSnapshot.capture(stops.path) != stops:
+        raise OSError("diagnostics changed during verification")
+    return frozenset(nodes)
+
+
 def diagnostics_current(book: Path) -> bool:
     return valid_stops(FileSnapshot.capture(book / COMPILE), FileSnapshot.capture(book / STOPS))
 
@@ -274,7 +362,6 @@ def commit_publication(dest: Path, book: Path, job_id: str) -> None:
                 parts[name + ".schema"] = _schema(part)
                 if parts[name + ".schema"]:
                     saved = parts[name]
-                    write_json(part._revision, {
-                        "base": saved, "identity": saved, "sha256": parts[name + ".sha256"],
-                    })
+                    parts[name + ".structure"] = _structure(part)
+                    _record(part._revision, saved, saved, parts[name + ".sha256"])
     write_json(dest / PUBLICATION, parts)
