@@ -14,6 +14,7 @@ from finance_context.app.artifacts import (
     clear_downstream_artifacts,
     commit_layout,
     commit_parse,
+    provenance,
     stale_artifacts,
 )
 from finance_context.app.ids import job_id_for
@@ -44,7 +45,7 @@ from finance_context.formulas.csr import (
     reset_range_node_min_cells,
 )
 from finance_context.formulas.models import release_cell_asts
-from finance_context.formulas.stage import EdgeCount, compile_workbook, ir_is_current
+from finance_context.formulas.stage import EdgeCount, compile_workbook
 from finance_context.graph.stage import build_formula_graph
 from finance_context.graph.value_sources import value_sources
 from finance_context.jobqueue.progress import (
@@ -100,6 +101,7 @@ from finance_context.store.publication import (
     PUBLICATION,
     FileSnapshot,
     commit_publication,
+    identities,
     matches,
     read_stamp,
 )
@@ -232,6 +234,9 @@ class Pipeline:
             content_sha256
         ):
             raise ContextError("zip_rejected", "source digest mismatch")
+        # Capture reuse candidates before validation, never after a stage callback.
+        outputs = identities(dest_dir, GRAPH)
+        compiled = identities(book, (COMPILE, *_COMPILE_SAVED))
         stale = stale_artifacts(dest_dir, book, self.settings, job_id=job_id)
         if stale is None and read_stamp(dest_dir / "meta/meta.json").get("status") != "succeeded":
             stale = "publish"
@@ -274,6 +279,9 @@ class Pipeline:
             return ContextDocument.model_validate_json(context_path.read_text(encoding="utf-8"))
         if not has_source(book):
             raise ContextError("empty_file", "source.xlsx missing")
+        rebuild = stale
+        if rebuild != "publish":
+            outputs.clear()
         # A failed first publication must not look like a legacy report.
         write_json(dest_dir / PUBLICATION, {})
         # Retire the commit point before replacing any of its inputs. A
@@ -291,6 +299,9 @@ class Pipeline:
         try:
             return self._run_loaded(
                 dest_dir,
+                rebuild=rebuild,
+                outputs=outputs,
+                compiled=compiled,
                 job_id=job_id,
                 source_filename=source_filename,
                 content_sha256=content_sha256,
@@ -306,6 +317,9 @@ class Pipeline:
         self,
         dest_dir: Path,
         *,
+        rebuild: str,
+        outputs: dict,
+        compiled: dict,
         job_id: str,
         source_filename: str | None,
         content_sha256: str | None,
@@ -352,7 +366,7 @@ class Pipeline:
                 usage_box[0] = usage_for_book(book)
             return usage_box[0]
 
-        if not (book / "raw" / "workbook.json").is_file():
+        if rebuild == "parse":
             with _stage("parse", root=book, saved=_PARSE_SAVED, settings=self.settings):
                 path = ensure_xlsx(book, self.converter)
                 prepared = FileSnapshot.capture(path)
@@ -373,7 +387,7 @@ class Pipeline:
         else:
             _stage_reused("parse", root=book, saved=_PARSE_SAVED)
         set_stage("compile")
-        if not ir_is_current(book):
+        if rebuild in {"parse", "compile"}:
             profile: dict[str, int] = {}
             with _stage(
                 "compile",
@@ -391,13 +405,14 @@ class Pipeline:
                 edge_count = compiled_book.edge_count
                 ir_cell_edges = compiled_book.cell_edges
                 del compiled_book
+                compiled = identities(book, (COMPILE, *_COMPILE_SAVED))
         else:
             _stage_reused("compile", root=book, saved=_COMPILE_SAVED)
             ir_cell_edges = _read_ir(book, count_cell_edges=self.settings.graph_stream)
             cell_count = _parquet_rows(book / "ir" / "cells.parquet")
             edge_count = _parquet_rows(book / "ir" / "edges.parquet")
         set_stage("layout")
-        if not (book / "layout" / "layout.json").is_file():
+        if rebuild in {"parse", "compile", "layout"}:
             layout_profile = {"cells": cell_count, "edges": edge_count}
             with _stage(
                 "layout",
@@ -407,6 +422,8 @@ class Pipeline:
                 settings=self.settings,
             ):
                 layout = layout_workbook(book, settings=self.settings)
+                if compiled != identities(book, (COMPILE, *_COMPILE_SAVED)):
+                    raise ValueError("compilation changed during layout")
                 commit_layout(book, self.settings)
         else:
             _stage_reused("layout", root=book, saved=_LAYOUT_SAVED)
@@ -414,6 +431,7 @@ class Pipeline:
             layout = Layout.model_validate_json(
                 (book / "layout" / "layout.json").read_text(encoding="utf-8")
             )
+        inputs = provenance(book, self.settings, job_id)
         set_stage("relations")
         relation_profile: dict[str, int] = {}
         with _stage(
@@ -432,7 +450,7 @@ class Pipeline:
         status = _final_status()
         set_stage("graph", status="running")
         copy_sources: dict[str, str] = {}
-        if not all((dest_dir / name).is_file() for name in GRAPH):
+        if rebuild != "publish":
             graph_profile = {
                 "cells": cell_count,
                 "edges": edge_count,
@@ -458,6 +476,7 @@ class Pipeline:
                     settings=self.settings,
                     copy_sources=copy_sources,
                 )
+            outputs.update(identities(dest_dir, GRAPH))
             layout = Layout.model_validate_json(
                 (book / "layout" / "layout.json").read_text(encoding="utf-8")
             )
@@ -531,11 +550,15 @@ class Pipeline:
             # trims so those pages are not still resident.
             relations = layout = None
             del copy_sources
+        outputs.update(identities(dest_dir, CONTEXT[:1]))
         set_stage("render", status="running")
         with _stage("render", root=dest_dir, saved=_RENDER_SAVED, settings=self.settings):
             write_context_markdown(dest_dir / "context", doc)
         _raise_if_cancelled(progress)
-        commit_publication(dest_dir, book, job_id)
+        outputs.update(identities(dest_dir, CONTEXT[1:]))
+        if inputs != provenance(book, self.settings, job_id):
+            raise ValueError("shared build changed during publication")
+        commit_publication(dest_dir, book, job_id, inputs, outputs)
         _write_meta(
             dest_dir,
             job_id=job_id,

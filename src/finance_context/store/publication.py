@@ -8,6 +8,7 @@ from functools import lru_cache
 from hashlib import file_digest, sha256
 from pathlib import Path
 from stat import S_ISREG
+from uuid import uuid4
 
 import pyarrow as pa
 import pyarrow.parquet as pq
@@ -17,7 +18,7 @@ from finance_context.store.fs import file_lock, write_json
 COMPILE = "ir/compile.json"
 STOPS = "ir/formula_stops.jsonl"
 PRESENCE = "raw/cell_presence.parquet"
-PROJECTION_VERSION = 2
+PROJECTION_VERSION = 3
 LAYOUT = "layout/layout.json"
 PUBLICATION = "meta/publication.json"
 GRAPH = ("graph/graph.json", "graph/graph.md", "graph/index.parquet", "graph/edges.parquet")
@@ -330,6 +331,9 @@ def owns_publication(dest: Path, stamp: dict) -> bool:
     """Moving a complete directory also moves all its recorded file identities."""
     if dest.parent.name != "jobs":
         return True
+    if stamp.get("projection_version") == PROJECTION_VERSION:
+        if stamp.get("session") != dest.parent.parent.name:
+            return False
     if "job_id" in stamp:
         return stamp["job_id"] == dest.name
     # Older markers did not name their owner. Use a pinned JSON document.
@@ -351,17 +355,27 @@ def published_documents(dest: Path, *parts: FileSnapshot) -> bool:
     return owns_publication(dest, stamp) and all(part.published(stamp, dest) for part in parts)
 
 
-def commit_publication(dest: Path, book: Path, job_id: str) -> None:
+SHARED = ("ir/cells.parquet", "ir/cell_edges.parquet", PRESENCE)
+
+
+def commit_publication(
+    dest: Path, book: Path, job_id: str, provenance: dict, outputs: dict,
+) -> None:
     # compile.json is replaced last by compile_workbook. Its file identity
     # changes even across two runs with identical schemas and edge counts.
-    shared = ("ir/cells.parquet", "ir/cell_edges.parquet", PRESENCE)
-    parts = identities(book, (COMPILE, LAYOUT, *shared))
-    parts.update(identities(dest, GRAPH + CONTEXT))
-    if not all(parts.values()) or not diagnostics_current(book):
+    parts = identities(book, (COMPILE, LAYOUT, *SHARED))
+    parts.update(outputs)
+    if set(outputs) != set(GRAPH + CONTEXT) or not all(parts.values()):
         raise FileNotFoundError("incomplete publication")
+    if not diagnostics_current(book):
+        raise ValueError("invalid formula diagnostics")
+    parts.update(provenance)
+    parts["release"] = uuid4().hex
     parts["job_id"] = job_id
+    parts["session"] = dest.parent.parent.name if dest.parent.name == "jobs" else None
+    parts["colocated"] = book == dest
     parts["projection_version"] = PROJECTION_VERSION
-    for root, names in ((book, shared), (dest, GRAPH + CONTEXT)):
+    for root, names in ((book, SHARED), (dest, GRAPH + CONTEXT)):
         for name in names:
             part = FileSnapshot(root / name, tuple(parts[name]))
             parts[name + ".sha256"] = _digest(part)
@@ -371,4 +385,10 @@ def commit_publication(dest: Path, book: Path, job_id: str) -> None:
                     saved = parts[name]
                     parts[name + ".structure"] = _structure(part)
                     _record(part._revision, saved, saved, parts[name + ".sha256"])
+    if (
+        identities(dest, GRAPH + CONTEXT) != outputs
+        or not matches(parts, book, (COMPILE, LAYOUT, *SHARED))
+        or not diagnostics_current(book)
+    ):
+        raise ValueError("inputs changed before publication")
     write_json(dest / PUBLICATION, parts)

@@ -5,7 +5,7 @@ from pathlib import Path
 
 import pyarrow.parquet as pq
 
-from finance_context.app.publisher import STAGE_ORDER
+from finance_context.app.publisher import STAGE_ORDER, stamped_stages
 from finance_context.excel.legacy import LEGACY_SOURCE, SOURCE, conversion_current, source_name
 from finance_context.formulas.csr import bind_range_node_min_cells, reset_range_node_min_cells
 from finance_context.formulas.stage import COMPILE_FILES, ir_is_current
@@ -64,6 +64,12 @@ def commit_parse(book: Path, job_id: str) -> None:
     if not all(inputs.values()):
         raise FileNotFoundError("incomplete parse")
     inputs["job_id"] = job_id
+    inputs["compiler"] = stamped_stages()["compile"]
+    inputs["xlsx_sha256"] = FileSnapshot.capture(book / SOURCE).digest()
+    inputs["source_sha256"] = (
+        FileSnapshot.capture(book / LEGACY_SOURCE).digest()
+        if (book / LEGACY_SOURCE).is_file() else inputs["xlsx_sha256"]
+    )
     inputs[LEGACY_SOURCE] = list(FileSnapshot.capture(book / LEGACY_SOURCE).identity or ())
     write_json(book / _RAW_STAMP, inputs)
 
@@ -74,24 +80,25 @@ def commit_layout(book: Path, settings: Settings) -> None:
     columns = pq.read_schema(book / "ir/cells.parquet").names
     if not ir_is_current(book) or not diagnostics_current(book) or not required.issubset(columns):
         raise ValueError("incomplete compilation")
-    inputs = identities(book, (*_INPUTS, LAYOUT))
+    inputs = identities(book, (_RAW_STAMP, *_INPUTS, LAYOUT))
     if not all(inputs.values()):
         raise FileNotFoundError("incomplete layout inputs")
     write_json(book / _LAYOUT_STAMP, {
         **inputs,
+        "layout_stage": stamped_stages()["layout"],
         "range_expand_cap": settings.range_expand_cap,
+        "range_node_min_cells": settings.range_node_min_cells,
         "projection_version": PROJECTION_VERSION,
     })
 
 
-def stale_artifacts(
-    dest: Path, book: Path, settings: Settings, *, job_id: str | None = None,
-) -> str | None:
-    """Check persisted dependencies independently of code fingerprints and queue status."""
+def _shared_stale(book: Path, settings: Settings, job_id: str) -> str | None:
     raw = read_stamp(book / _RAW_STAMP)
     if (
         not conversion_current(book)
-        or raw.get("job_id") != (job_id or dest.name)
+        or raw.get("job_id") != job_id
+        or raw.get("compiler") != stamped_stages()["compile"]
+        or not raw.get("source_sha256") or not raw.get("xlsx_sha256")
         or raw.get(LEGACY_SOURCE) != list(FileSnapshot.capture(book / LEGACY_SOURCE).identity or ())
         or not matches(raw, book, (SOURCE, *_RAW_PARTS))
     ):
@@ -107,17 +114,52 @@ def stale_artifacts(
     if (
         not current or layout.get("range_expand_cap") != settings.range_expand_cap
         or layout.get("projection_version") != PROJECTION_VERSION
-        or not matches(layout, book, _INPUTS)
+        or layout.get("range_node_min_cells") != settings.range_node_min_cells
+        or not matches(layout, book, (_RAW_STAMP, *_INPUTS))
     ):
         return "compile"
-    if not matches(layout, book, (LAYOUT,)):
+    if layout.get("layout_stage") != stamped_stages()["layout"] or not matches(
+        layout, book, (LAYOUT,)
+    ):
         return "layout"
+    return None
+
+
+def provenance(book: Path, settings: Settings, job_id: str) -> dict:
+    """Bind the session output to the exact verified shared build."""
+    if _shared_stale(book, settings, job_id):
+        raise ValueError("shared inputs changed during build")
+    raw = read_stamp(book / _RAW_STAMP)
+    return {
+        **identities(book, (_LAYOUT_STAMP,)),
+        "source_sha256": raw["source_sha256"],
+        "xlsx_sha256": raw["xlsx_sha256"],
+        "stages": stamped_stages(),
+        "range_expand_cap": settings.range_expand_cap,
+        "range_node_min_cells": settings.range_node_min_cells,
+    }
+
+
+def stale_artifacts(
+    dest: Path, book: Path, settings: Settings, *, job_id: str | None = None,
+) -> str | None:
+    """Check persisted dependencies independently of queue status."""
+    job_id = job_id or dest.name
+    if stage := _shared_stale(book, settings, job_id):
+        return stage
     published = read_stamp(dest / PUBLICATION)
-    if not owns_publication(dest, published):
+    stages = published.get("stages")
+    if (
+        not owns_publication(dest, published) or published.get("job_id") != job_id
+        or published.get("projection_version") != PROJECTION_VERSION
+        or not published.get("release") or not isinstance(stages, dict)
+        or stages.get("graph") != stamped_stages()["graph"]
+        or not matches(published, book, (_LAYOUT_STAMP,))
+    ):
         return "graph"
     if not matches(published, book, (COMPILE, LAYOUT)) or not matches(published, dest, GRAPH):
         return "graph"
-    if not matches(published, dest, CONTEXT):
+    if stages != stamped_stages() or not matches(published, dest, CONTEXT):
         return "publish"
     return None
 
