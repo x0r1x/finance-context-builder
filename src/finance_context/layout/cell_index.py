@@ -7,7 +7,7 @@ from bisect import bisect_left, bisect_right
 from collections import defaultdict
 from collections.abc import Iterable, Iterator, Mapping, Sequence
 from dataclasses import dataclass
-from itertools import accumulate
+from itertools import accumulate, chain
 
 from finance_context.excel.a1 import format_addr, in_grid, parse_addr
 from finance_context.excel.dates import is_date_format
@@ -207,6 +207,8 @@ class PhysicalCellIndex:
     The layout defines table boundaries independently of the supplied subset.
     A missing declaration cannot be reconstructed from a matching currency.
     Vertically merged measures share one source per physical anchor.
+    For unprefixed captions include the margins of the source row in the
+    read ranges. Unseen content outside the supplied window is unknowable.
 
     For stacked tables pass detect's original_block_axes before calendar
     deduplication. The saved layout alone may only retain the first header.
@@ -251,6 +253,8 @@ class PhysicalCellIndex:
                 self._text_cols[row].append(col)
         for rows in self._by_col.values():
             rows.sort()
+        self._left = min(chain(self._by_col, (r.left for r in self._read)), default=0)
+        self._right = max(chain(self._by_col, (r.right for r in self._read)), default=0)
 
         self._banners: dict[tuple[str, str], tuple[UnitSource, ...]] = {}
         self._merged_banners: dict[tuple[str, AxisSlot], UnitSource] = {}
@@ -362,30 +366,68 @@ class PhysicalCellIndex:
                 return True
         return left > right
 
-    def _is_declaration(self, band: _Band, source: UnitSource) -> bool:
-        if _DECLARATION.match(source.text.strip()):
-            return True
-        # An unprefixed currency needs a caption row. Reading just the
-        # currency in an FX quote cannot establish that the row was a header.
-        row = source.location.row
-        if not self._covered_row(row, band.left, band.right):
-            return False
+    def _caption_columns(
+        self, row: int, bands: list[_Band], bottoms: list[int], i: int,
+    ) -> set[int]:
+        """Find possible unprefixed captions in this table's part of a row."""
+        from finance_context.context.measure import has_currency_pair
+
+        # A quote can straddle both edges of the calendar. Consider the
+        # observed margins too, stopping at independent occupied tables.
+        band = bands[i]
+        left, right = min(band.left, self._left), max(band.right, self._right)
+        for j in range(bisect_left(bottoms, row), i):
+            other = bands[j]
+            if other.header > row:
+                break
+            if other.bottom < row:
+                continue
+            if other.right < band.left:
+                left = max(left, other.right + 1)
+            if other.left > band.right:
+                right = min(right, other.left - 1)
+        if not self._covered_row(row, left, right):
+            return set()
+
+        candidates = set()
+        plain = []
         for col in self._by_col:
-            if col == source.location.col or not band.left <= col <= band.right:
+            if not left <= col <= right:
                 continue
             cell = self._cells.get((row, col))
             if not cell or not (cell.value or cell.formula):
                 continue
-            if _caption_role(cell.value or "") == "label":
-                continue
-            # Side-by-side merged captions can share a row and a calendar.
-            if self._merge(row, col) and self._unit(row, col, banner=True):
-                continue
-            return False
-        return True
+            text = (cell.value or "").strip()
+            if (
+                cell.formula or cell.type in {"n", "e", "b", "d"}
+                or parse_number(text) is not None or has_currency_pair(text)
+            ):
+                return set()
+            if (row, col) in self._anchors and self._unit(row, col, banner=True):
+                candidates.add(col)
+            elif text and _caption_role(text) != "label":
+                plain.append(col)
+
+        # A merge physically connects a caption to its columns even next
+        # to free text. A lone token needs independent context beyond a
+        # table-only crop (or a sheet boundary) to establish isolation.
+        margin = left < band.left or right > band.right
+        if len(plain) == 1 and (margin or not in_grid(left - 1) or not in_grid(right + 1)):
+            candidates.update(plain)
+        return candidates
 
     def _index_banners(self, bands: list[_Band], bottoms: list[int], i: int) -> None:
         band = bands[i]
+        captions: dict[int, set[int]] = {}
+
+        def is_declaration(source: UnitSource) -> bool:
+            if _DECLARATION.match(source.text.strip()):
+                return True
+            row = source.location.row
+            if row not in captions:
+                captions[row] = self._caption_columns(row, bands, bottoms, i)
+            return source.location.col in captions[row]
+
         floor = _floor(bands, bottoms, i, band.left, band.right)
         block, slots, header = band.block, band.slots, band.header
         common = []
@@ -414,7 +456,7 @@ class PhysicalCellIndex:
                     text = unit.text.strip()
                     if _DECLARATION.sub("", text) not in block.report_units:
                         continue
-                    if self._is_declaration(band, unit):
+                    if is_declaration(unit):
                         common.append(unit)
         if common:
             self._banners[block.block_id, slots[0].axis_id] = tuple(common)
@@ -435,7 +477,7 @@ class PhysicalCellIndex:
                 merged[span] = None
                 if span.top > _floor(bands, bottoms, i, span.left, span.right):
                     unit = self._unit(span.top, span.left, banner=True)
-                    if unit and self._is_declaration(band, unit):
+                    if unit and is_declaration(unit):
                         merged[span] = unit
             if unit := merged[span]:
                 self._merged_banners[block.block_id, slot] = unit
