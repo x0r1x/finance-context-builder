@@ -9,8 +9,9 @@ from tests.context.cell_publication import publish
 
 
 @pytest.mark.parametrize("stream", [False, True])
-def test_every_explicit_unit_is_attached(tmp_path, stream):
-    book = publish(tmp_path, stream)
+@pytest.mark.parametrize("name", ["original", "numbers"])
+def test_every_explicit_unit_is_attached(tmp_path, stream, name):
+    book = publish(tmp_path, stream, name)
     for point in book.expected:
         a = point.axis
         if point.addr != f"{a.columns[0]}{point.row}":

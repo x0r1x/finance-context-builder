@@ -2,6 +2,7 @@
 
 from dataclasses import dataclass
 from datetime import datetime
+from decimal import Decimal, localcontext
 from io import BytesIO
 from xml.etree import ElementTree as ET
 from zipfile import ZipFile
@@ -90,6 +91,28 @@ class Measure:
     currency: str | None = None
     per: str | None = None
 
+    @property
+    def scale(self):
+        # Explicit denomination of the two money captions in these fixtures.
+        if self.caption in ("млн руб.", "USD m"):
+            return "m"
+        return "unit" if self.currency else None
+
+    @property
+    def factor(self):
+        return {None: None, "unit": 1, "m": 1_000_000}[self.scale]
+
+    def normalize(self, value):
+        if value is None:
+            return None
+        number = Decimal(value)
+        if number.is_zero():
+            return "0"
+        with localcontext() as ctx:
+            ctx.prec = len(number.as_tuple().digits) + len(str(self.factor or 1))
+            text = format(number * (self.factor or 1), "f")
+        return text.rstrip("0").rstrip(".") if "." in text else text
+
 
 @dataclass(frozen=True)
 class Axis:
@@ -100,6 +123,7 @@ class Axis:
     label_col: str
     unit_col: str
     columns: tuple[str, ...]
+    grain: str | None = "year"
 
 
 def column(name: str) -> int:
@@ -159,7 +183,75 @@ def adjacent_workbook(wide: bool) -> bytes:
     return data.getvalue()
 
 
+# Zero-based starting column, year count, row count and first year per table.
+PORT_TABLES = {
+    "headers": [(4, 3, 3, 2027), (24, 3, 3, 2032)],
+    "million": [(4, 3, 3, 2027), (24, 3, 3, 2032)],
+    "shared": [(4, 3, 3, 2027), (24, 3, 3, 2027)],
+    "six": [(4, 4, 6, 2027)],
+    "large": [(4, 4, 14, 2027)],
+    "mixed": [(4, 5, 5, 2027), (24, 4, 7, 2028)],
+    "numbers": [(4, 5, 5, 2027)],
+    "long": [(24, 49, 3, 2027)],
+}
+
+
+def port_sample(name):
+    data = BytesIO()
+    rows = {}
+    with xlsxwriter.Workbook(data, {"in_memory": True}) as book:
+        book.set_properties({"created": datetime(2024, 1, 1)})
+        sheet = book.add_worksheet("Порт")
+        for start, width, count, year in PORT_TABLES[name]:
+            label, unit, *cols = [xl_col_to_name(i) for i in range(start, start + width + 2)]
+            axis = Axis("Порт", 6, label, unit, tuple(cols))
+            sheet.write_row(5, start, ["Показатель", "Ед. изм.", *range(year, year + width)])
+            for row in range(7, 7 + count):
+                measure = Measure("MWh", "energy", "count")
+                values = [17] * width
+                if name in ("million", "numbers") and row == 8:
+                    if unit == "F":
+                        measure = Measure("млн руб.", "million roubles", "money", "RUB")
+                    else:
+                        measure = Measure("USD m", "million dollars", "money", "USD")
+                    values = [17, -2.125, 0, 0.000001, 1.003][:width]
+                if name == "numbers" and row == 9:
+                    measure = Measure(None, None)
+                    values = [0.000001, 0, -1.25, 0.375, 12]
+                if name == "numbers" and row == 10:
+                    measure = Measure("ящ./смену", "unspecified kind")
+                if name == "mixed" and row == 9:
+                    values[1] = None
+                rows[axis, row] = measure
+                values = [f"Выгрузка партии {row}", measure.caption, *values]
+                sheet.write_row(row - 1, start, values)
+    return data.getvalue(), rows
+
+
+def transit_sample():
+    """Seven nonuniform years. The entire money row is outside the first 48 points."""
+    axis = Axis("Transit", 11, "AB", "AC", ("AD", "AE", "AF", "AG", "AH", "AI", "AJ"), grain=None)
+    data = BytesIO()
+    rows = {}
+    with xlsxwriter.Workbook(data, {"in_memory": True}) as book:
+        book.set_properties({"created": datetime(2024, 1, 1)})
+        sheet = book.add_worksheet("Transit")
+        sheet.write_row("AB11", ["Metric", "Unit", 2022, 2023, 2024, 2026, 2028, 2030, 2034])
+        for row in range(12, 19):
+            sheet.write_row(f"AB{row}", [f"Terminal power {row}", "MWh", *([17] * 7)])
+            rows[axis, row] = Measure("MWh", "energy", "count")
+        sheet.write_row(
+            "AB19", ["Cargo charges", "USD m", -0.000001, 0, 0.125, 17, 2.001, None, 17],
+        )
+        rows[axis, 19] = Measure("USD m", "million dollars", "money", "USD")
+    return data.getvalue(), rows
+
+
 def sample(name):
+    if name == "transit":
+        return transit_sample()
+    if name in PORT_TABLES:
+        return port_sample(name)
     if name == "original":
         return workbook(), ROWS
     if name == "adjacent":
@@ -200,9 +292,7 @@ class Point:
 
     @property
     def normalized(self):
-        # All amounts use their stored denomination. Rates are already fractions.
-        # The explicit unit caption is separate from the cached numeric value.
-        return self.value
+        return self.measure.normalize(self.value)
 
 
 def expected_points(cells, rows):
@@ -214,10 +304,12 @@ def expected_points(cells, rows):
         assert caption == (Cell("s", measure.caption) if measure.caption else None)
         for col in axis.columns:
             addr = f"{col}{row}"
-            source = cells[sheet, addr]
+            source = cells.get((sheet, addr), Cell("n", None))
             header = cells[sheet, f"{col}{axis.header}"]
             assert header.type == source.type == "n"
-            status = {None: "empty", "0": "zero_explicit"}.get(source.value, "cached")
+            status = "empty"
+            if source.value is not None:
+                status = "zero_explicit" if Decimal(source.value).is_zero() else "cached"
             yield Point(
                 axis, row, addr, label.value, header.value,
                 source.value, status, source.formula, measure,

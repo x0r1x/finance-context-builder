@@ -2,13 +2,17 @@
 
 from copy import deepcopy
 
+import pyarrow as pa
+import pyarrow.parquet as pq
 import pytest
 from fastapi.testclient import TestClient
-from tests.context.cell_checks import check_complete, check_projections
-from tests.context.cell_oracle import Cell
+from tests.context.cell_checks import check_axes, check_complete, check_markdown, check_projections
+from tests.context.cell_oracle import Cell, Measure
 from tests.context.cell_publication import publish
 
 from finance_context.api.app import create_app
+from finance_context.models.context import ContextDocument
+from finance_context.render.markdown import render_markdown
 from finance_context.settings import Settings
 
 
@@ -335,5 +339,224 @@ def test_normalization_against_source(complete, projection):
             item = item_at(getattr(book, name), "План", "F15")
             assert item["normalized_value"] == "12"
             item["normalized_value"] = "777"
+    with pytest.raises(AssertionError):
+        check_complete(book)
+
+
+def test_calendar_swap_reaches_markdown(tables):
+    book = deepcopy(tables)
+    first, second = book.context["axes"]
+    ids = check_axes(book, {p.axis for p in book.expected})
+    check_markdown(book, ids)
+    first["timeline_id"] = second["id"]
+    book.layout["sheets"][0]["blocks"][0]["timeline_ids"] = [second["id"]]
+    with pytest.raises(AssertionError, match="foreign calendar"):
+        check_complete(book)
+    with pytest.raises(AssertionError, match="Markdown calendar"):
+        check_markdown(book, ids)
+
+
+def test_shared_calendar_keeps_both_local_grids(tmp_path, stream):
+    book = publish(tmp_path, stream, "shared")
+    check_complete(book)
+    a, b = book.context["axes"]
+    assert a["timeline_id"] == b["timeline_id"]
+    assert a["id"] != b["id"]
+    assert item_at(book.full, "Порт", "AA7")["period_id"] == "2027"
+    b["periods"][0]["col"] = a["periods"][0]["col"]
+    with pytest.raises(AssertionError):
+        check_complete(book)
+
+
+@pytest.fixture(scope="module")
+def money(tmp_path_factory, stream):
+    book = publish(tmp_path_factory.mktemp("money"), stream, "million")
+    check_complete(book)
+    return book
+
+
+@pytest.mark.parametrize("col,unit,addr,currency", [
+    (5, "F8", "G8", "RUB"), (25, "Z8", "AA8", "USD"),
+])
+def test_millions_in_each_currency(money, col, unit, addr, currency):
+    row = row_at(money, "Порт", 8, col)
+    assert row["normalized_values"] == ["17000000", "-2125000", "0"]
+    assert row["cells"][0]["addr"] == unit
+    item = item_at(money.full, "Порт", addr)
+    assert item["unit"] == {"kind": "money", "currency": currency, "scale": "m"}
+    assert (item["value"], item["normalized_value"]) == ("17", "17000000")
+    text = render_markdown(ContextDocument.model_validate(money.context))
+    assert f"17 (17000000) [Порт!{addr}]" in text
+
+
+@pytest.mark.parametrize("change", ["scale", "amount", "both"])
+def test_consistent_money_corruption(money, change):
+    book = deepcopy(money)
+    for col in (5, 25):
+        row = row_at(book, "Порт", 8, col)
+        key = row["row_key"]
+        entry, = (r for r in book.catalog["rows"] if r["row_key"] == key)
+        if change != "amount":
+            row["hints"]["scale"] = entry["hints"]["scale"] = "unit"
+            row["scale_factor"] = 1
+        if change != "scale":
+            for projection in (row, row["series"][0]):
+                projection["normalized_values"] = projection["values"][:]
+        for doc in (book.direct, book.limited, book.full):
+            for item in doc["observations"]:
+                if item["row_key"] == key:
+                    if change != "amount":
+                        item["scale_factor"] = 1
+                        item["unit"]["scale"] = "unit"
+                    if change != "scale":
+                        item["normalized_value"] = item["value"]
+    with pytest.raises(AssertionError):
+        check_complete(book)
+
+
+def test_decimal_lexemes_and_unknown_measure(tmp_path, stream):
+    book = publish(tmp_path, stream, "numbers")
+    # The diagnostic checks attachment of the free-form caption separately.
+    check_projections(book)
+    for addr, value in (("J8", "1"), ("G9", "0.000001")):
+        assert book.source["Порт", addr].value == "1E-06"
+        assert item_at(book.full, "Порт", addr)["normalized_value"] == value
+    assert row_at(book, "Порт", 9, 5)["normalized_values"] == [
+        "0.000001", "0", "-1.25", "0.375", "12",
+    ]
+    assert book.source["Порт", "F10"].value == "ящ./смену"
+    unknown = item_at(book.full, "Порт", "G10")
+    assert unknown["unit"] == {"kind": None, "currency": None, "scale": None}
+    unknown["scale_factor"] = 1_000_000
+    with pytest.raises(AssertionError):
+        check_projections(book)
+
+
+def test_decimal_precision_does_not_depend_on_float_or_default_context():
+    m = Measure("USD m", "million dollars", "money", "USD")
+    assert m.normalize("-0.000000") == "0"
+    assert m.normalize("-1.235E-07") == "-0.1235"
+    assert m.normalize("12345678901234567890123456789.012345") == (
+        "12345678901234567890123456789012345"
+    )
+
+
+@pytest.mark.parametrize("change", ["missing", "duplicate", "swapped", "owner", "year"])
+def test_header_and_block_ownership(money, change):
+    book = deepcopy(money)
+    for blocks in (book.context["blocks"], book.layout["sheets"][0]["blocks"]):
+        left, right = blocks
+        if change == "missing":
+            left["rows"][0]["cells"][0]["header"] = None
+        elif change == "duplicate":
+            left["block_id"] = right["block_id"]
+        elif change == "swapped":
+            left["block_id"], right["block_id"] = right["block_id"], left["block_id"]
+    if change in ("owner", "year"):
+        key = "Порт", "F6"
+        for node in (book.index[key], book.traces[key][0]):
+            if change == "owner":
+                node["row_key"] = book.index["Порт", "Z7"]["row_key"]
+            else:
+                node["period_id"] = "2028"
+    with pytest.raises(AssertionError):
+        check_complete(book)
+
+
+def test_foreign_header_binding_reaches_trace(tmp_path, stream):
+    book = publish(tmp_path, stream, "headers", "port-01")
+    check_complete(book)
+    key = "Порт", "F6"
+    owner = book.index["Порт", "Z7"]["row_key"]
+    assert owner and book.traces[key][0]["row_key"] is None
+    assert book.traces[key][0]["period_id"] is None
+
+    # Corrupt only this temporary job, then read the consumer again over HTTP.
+    job, = (tmp_path / "sessions/port-01/jobs").iterdir()
+    path = job / "graph/index.parquet"
+    table = pq.read_table(path)
+    nodes = table.to_pylist()
+    header, = (n for n in nodes if (n["sheet"], n["addr"]) == key)
+    header.update(row_key=owner, period_id="2028")
+    pq.write_table(pa.Table.from_pylist(nodes, schema=table.schema), path)
+    settings = Settings(
+        data_dir=tmp_path, session_id="port-01", embedded_worker=False,
+        redis_url=f"unix://{tmp_path}/unused.sock", _env_file=None,
+    )
+    with TestClient(create_app(settings)) as client:
+        trace = client.get(
+            f"/v1/context-jobs/{job.name}/graph/trace", params={"from": "Порт!F6", "depth": 1},
+        )
+        trace.raise_for_status()
+        book.traces[key] = trace.json()["nodes"]
+    node, = book.traces[key]
+    assert (node["row_key"], node["period_id"]) == (owner, "2028")
+    book.index[key] = header
+    with pytest.raises(AssertionError, match="F6"):
+        check_complete(book)
+
+
+@pytest.mark.parametrize("name,total", [("six", 24), ("large", 56), ("mixed", 53), ("long", 147)])
+def test_http_coverage_at_different_widths(tmp_path, stream, name, total):
+    book = publish(tmp_path, stream, name, f"check-{name}")
+    check_complete(book)
+    assert len(book.expected) == total
+    assert len(book.full["observations"]) == min(total, 48)
+    assert book.full["truncated"] == (total > 48)
+    if name == "six":
+        assert not book.limited["truncated"]
+        assert item_at(book.limited, "Порт", "J12")["period_id"] == "2030"
+    else:
+        tail = book.batches[-1][1]
+        assert sum(len(d["observations"]) for _, d in book.batches) == total
+        if name == "large":
+            assert item_at(tail, "Порт", "J20")["period_id"] == "2030"
+        elif name == "mixed":
+            for addr in ("H9", "AB9"):
+                assert ("Порт", addr) not in book.source
+                assert item_at(book.full, "Порт", addr)["value_status"] == "empty"
+        else:
+            assert item_at(tail, "Порт", "BW9")["period_id"] == "2075"
+        for change in ("omission", "duplicate", "truncated"):
+            broken = deepcopy(book)
+            last = broken.batches[-1][1]
+            if change == "omission":
+                last["observations"].pop()
+            elif change == "duplicate":
+                # Keep the owner valid even for the 49th point of a single row.
+                source = broken.batches[-2][1] if name == "long" else last
+                last["observations"][-1] = source["observations"][0]
+            else:
+                last["truncated"] = True
+            with pytest.raises(AssertionError):
+                check_complete(broken)
+
+    duplicate = deepcopy(book)
+    duplicate.full["observations"][-1] = duplicate.full["observations"][0]
+    with pytest.raises(AssertionError):
+        check_complete(duplicate)
+
+    # Removing the same year everywhere cannot shorten a physical calendar.
+    sheet = book.layout["sheets"][0]
+    for doc in (sheet, book.context, book.catalog):
+        doc["axes"][0]["periods"].pop()
+    sheet["blocks"][0]["axis"]["headers"].pop()
+    with pytest.raises(AssertionError):
+        check_complete(book)
+
+
+def test_irregular_calendar_and_money_beyond_cap(tmp_path, stream):
+    book = publish(tmp_path, stream, "transit", "transit-7")
+    check_complete(book)
+    assert len(book.expected) == 56
+    assert row_at(book, "Transit", 19, 28)["normalized_values"] == [
+        "-1", "0", "125000", "17000000", "2001000", None, "17000000",
+    ]
+    tail = book.batches[-1][1]
+    item = item_at(tail, "Transit", "AJ19")
+    assert (item["period_id"], item["normalized_value"]) == ("2034", "17000000")
+    item["normalized_value"] = "17"
+    item["unit"]["scale"] = "unit"
+    item["scale_factor"] = 1
     with pytest.raises(AssertionError):
         check_complete(book)

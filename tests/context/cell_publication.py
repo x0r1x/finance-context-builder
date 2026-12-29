@@ -15,6 +15,7 @@ from finance_context.app.pipeline import Pipeline
 from finance_context.context.observations import build_observations
 from finance_context.graph.models import FormulaLink
 from finance_context.models.context import ContextDocument
+from finance_context.render.markdown import render_markdown
 from finance_context.settings import Settings
 from finance_context.store.paths import session_job_dir, shared_book_dir
 
@@ -41,6 +42,23 @@ class Publication:
     full: dict
     traces: dict
     batches: list[tuple[list[str], dict]]
+
+
+def observation_batches(get, keys, expected):
+    # No offset. Bound each query even for different widths or a single very long row.
+    width = max(len(p.axis.columns) for p in expected)
+    if width <= 48:
+        size = 48 // width
+        for start in range(0, len(keys), size):
+            selected = keys[start:start + size]
+            yield selected, get("observations", row_key=selected, limit=48)
+    else:
+        years = sorted({p.year for p in expected})
+        for key in keys:
+            for start in range(0, len(years), 48):
+                yield [key], get(
+                    "observations", row_key=[key], period_id=years[start:start + 48], limit=48,
+                )
 
 
 def publish(
@@ -77,24 +95,27 @@ def publish(
             return response.json()
 
         assert get("context.json") == context
+        markdown = client.get(f"/v1/context-jobs/{job}/context.md")
+        markdown.raise_for_status()
+        assert markdown.text == render_markdown(ContextDocument.model_validate(context))
         catalog = get("catalog")
         # Use opaque keys only as selectors. Expectations predate the pipeline run.
         keys = [r["row_key"] for r in catalog["rows"]]
         limited = get("observations", row_key=keys)
         full = get("observations", row_key=keys, limit=48)
-        batches = []
-        if len(expected) > 48:
-            # The endpoint has no observation offset. Each selected row has three years.
-            for start in range(0, len(keys), 16):
-                selected = keys[start:start + 16]
-                batches.append((selected, get("observations", row_key=selected, limit=48)))
+        batches = list(observation_batches(get, keys, expected)) if len(expected) > 48 else []
+        addresses = {
+            (a.sheet, f"{col}{row}") for a, row in rows for col in (a.label_col, a.unit_col)
+        }
+        addresses.update(
+            (a.sheet, f"{col}{a.header}") for a, _ in rows
+            for col in (a.label_col, a.unit_col, *a.columns)
+        )
         traces = {}
-        for axis, row in rows:
-            for col in (axis.label_col, axis.unit_col):
-                addr = f"{col}{row}"
-                traces[axis.sheet, addr] = get(
-                    "graph/trace", **{"from": f"{axis.sheet}!{addr}", "depth": 1}
-                )["nodes"]
+        for sheet, addr in sorted(addresses):
+            traces[sheet, addr] = get(
+                "graph/trace", **{"from": f"{sheet}!{addr}", "depth": 1}
+            )["nodes"]
 
     direct = build_observations(
         ContextDocument.model_validate(context),
