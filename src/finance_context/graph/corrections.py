@@ -16,6 +16,7 @@ import pyarrow.parquet as pq
 from finance_context.excel.a1 import format_addr
 from finance_context.formulas.engine import FormulaEngine
 from finance_context.store.publication import FileSnapshot
+from finance_context.store.read_view import open_inputs, read_path
 
 # Preserve quoted sheets, external qualifiers, string literals, and operators.
 # Only absolute markers on A1 coordinates are immaterial at a fixed cell.
@@ -80,10 +81,10 @@ def reconcile_targets(edges: list[dict]) -> None:
 
 @lru_cache(maxsize=8)
 def formula_changes(cells: FileSnapshot, graph: FileSnapshot) -> dict[str, Correction | None]:
-    links = json.loads(graph.path.read_bytes())["links"]
+    links = json.loads(graph.read_bytes())["links"]
     formulas = {link["cell"]: link["formula"] for link in links if link.get("formula")}
     changes: dict[str, Correction | None] = {}
-    with pq.ParquetFile(cells.path) as table:
+    with open_inputs(cells), pq.ParquetFile(read_path(cells.path)) as table:
         columns = ["sheet", "addr", "formula_raw"]
         for batch in table.iter_batches(columns=columns, use_threads=False):
             for sheet, addr, text in zip(*[c.to_pylist() for c in batch.columns], strict=True):

@@ -147,7 +147,7 @@ def provenance(book: Path, settings: Settings, job_id: str) -> dict:
 
 
 def stale_artifacts(
-    dest: Path, book: Path, settings: Settings, *, job_id: str | None = None,
+    dest: Path, book: Path, settings: Settings, *, job_id: str | None = None, export: bool = False,
 ) -> str | None:
     """Check persisted dependencies independently of queue status."""
     job_id = job_id or dest.name
@@ -156,7 +156,7 @@ def stale_artifacts(
     published = read_stamp(dest / PUBLICATION)
     stages = published.get("stages")
     if (
-        not owns_publication(dest, published) or published.get("job_id") != job_id
+        not owns_publication(dest, published, export=export) or published.get("job_id") != job_id
         or published.get("projection_version") != PROJECTION_VERSION
         or not published.get("release") or not isinstance(stages, dict)
         or stages.get("graph") != stamped_stages()["graph"]
@@ -167,7 +167,7 @@ def stale_artifacts(
         return "graph"
     if (
         stages != stamped_stages() or not matches(published, dest, CONTEXT)
-        or not job_matches(dest, read_stamp(dest / "meta/meta.json"))
+        or not job_matches(dest, read_stamp(dest / "meta/meta.json"), export=export)
     ):
         return "publish"
     return None

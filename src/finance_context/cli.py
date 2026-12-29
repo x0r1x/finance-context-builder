@@ -98,6 +98,7 @@ def build(
     digest = sha256_bytes(data)
     job_id = job_id_for(digest)
     store = DiskStore(data_dir, session_id=settings.session_id)
+    export = output is not None
     if output is None:
         dest = store.dest_dir(job_id)
         shared: Path | None = store.shared_dir(job_id)
@@ -131,7 +132,7 @@ def build(
             if (
                 not source_changed and meta.get("status") == "succeeded"
                 and publisher_matches(meta)
-                and stale_artifacts(dest, book, settings, job_id=job_id) is None
+                and stale_artifacts(dest, book, settings, job_id=job_id, export=export) is None
             ):
                 for path in published:
                     typer.echo(path)
@@ -142,11 +143,11 @@ def build(
                 {"content_sha256": digest, "source_filename": source.name},
             )
             stale = "compile" if source_changed else stale_from_meta(meta)
-            generation = next_generation(dest, meta)
+            generation = next_generation(dest, meta, export=export)
             record_rebuild_stage(dest, stale, generation=generation, cli=True)
         try:
             doc = execute_job(
-                Pipeline(settings),
+                Pipeline(settings, export=export),
                 dest,
                 job_id=job_id,
                 source_filename=source.name,

@@ -99,6 +99,25 @@ def test_session_and_operation_own_the_name_and_generation(tmp_path, stream, mon
             assert first != current == post(name, generation)
             first = current
 
+        # An old export can have the same book digest and no random release.
+        # Losing the commit must not adopt its name or generation on POST.
+        export = tmp_path / "export"
+        (export / "source").mkdir(parents=True)
+        (export / "source/source.xlsx").write_bytes(data)
+        Pipeline(api.app.state.ctx.settings).run(
+            export, job_id=job, generation=7, source_filename=foreign, content_sha256=digest,
+        )
+        for generation, force in ((4, False), (5, True)):
+            _replace(meta, (export / "meta/meta.json").read_bytes())
+            (dest / PUBLICATION).unlink()
+            assert api.get(root).json() == []
+            assert api.get(path + "/events").status_code == 404
+            assert api.get(path + "/context.md").status_code == 409
+            name = f"Repaired-{generation}.xlsx"
+            current = post(name, generation, force=force)
+            assert first != current == post(name, generation)
+            first = current
+
 
 @pytest.mark.parametrize("stream", [False, True])
 @pytest.mark.parametrize("fallback", [False, True])

@@ -91,7 +91,7 @@ def _trace_json(
     range_members: int | None = None,
 ) -> Response:
     publication = PublicationRead(request, job_id)
-    doc = _trace(_ctx(request), job_id, origin, direction, depth, range_members)
+    doc = _trace(_ctx(request), publication, job_id, origin, direction, depth, range_members)
     response = Response(
         content=json_bytes(doc.model_dump(mode="json")), media_type="application/json",
     )
@@ -107,13 +107,14 @@ def _trace_markdown(
     range_members: int | None = None,
 ) -> PlainTextResponse:
     publication = PublicationRead(request, job_id)
-    doc = _trace(_ctx(request), job_id, origin, direction, depth, range_members)
+    doc = _trace(_ctx(request), publication, job_id, origin, direction, depth, range_members)
     response = PlainTextResponse(render_trace_markdown(doc), media_type="text/markdown")
     return publication.finish(response)
 
 
 def _trace(
     ctx: AppContext,
+    publication: PublicationRead,
     job_id: str,
     origin: str,
     direction: str,
@@ -131,7 +132,8 @@ def _trace(
             origin=origin,
             direction=direction,
             depth=depth,
-            book_dir=ctx.store.shared_dir(job_id),
+            book_dir=publication.book,
+            require=publication.require,
             range_members=(
                 ctx.settings.trace_range_members if range_members is None else range_members
             ),

@@ -93,7 +93,7 @@ from finance_context.store.duckdb_io import (
 )
 from finance_context.store.fs import JsonItems, file_lock, read_parquet, update_json, write_json
 from finance_context.store.parquet_origin import parquet_book
-from finance_context.store.paths import session_job_dir, shared_book_dir
+from finance_context.store.paths import job_session, session_job_dir, shared_book_dir
 from finance_context.store.publication import (
     COMPILE,
     CONTEXT,
@@ -130,8 +130,10 @@ class _SupersededRun(Exception):
 
 class Pipeline:
     def __init__(
-        self, settings: Settings | None = None, *, converter: XlsConverter | None = None
+        self, settings: Settings | None = None, *, converter: XlsConverter | None = None,
+        export: bool = False,
     ) -> None:
+        self.export = export
         self.settings = settings or Settings()
         self.converter = converter or SofficeConverter.from_settings(self.settings)
 
@@ -235,9 +237,11 @@ class Pipeline:
         ):
             raise ContextError("zip_rejected", "source digest mismatch")
         # Capture reuse candidates before validation, never after a stage callback.
+        commit = FileSnapshot.capture(dest_dir / PUBLICATION)
+        report = FileSnapshot.capture(context_path)
         outputs = identities(dest_dir, GRAPH)
         compiled = identities(book, (COMPILE, *_COMPILE_SAVED))
-        stale = stale_artifacts(dest_dir, book, self.settings, job_id=job_id)
+        stale = stale_artifacts(dest_dir, book, self.settings, job_id=job_id, export=self.export)
         if stale is None and read_stamp(dest_dir / "meta/meta.json").get("status") != "succeeded":
             stale = "publish"
         if stale is None:
@@ -276,7 +280,12 @@ class Pipeline:
                 dir=str(dest_dir),
                 saved=_existing(dest_dir, _REUSE_SAVED),
             )
-            return ContextDocument.model_validate_json(context_path.read_text(encoding="utf-8"))
+            result = ContextDocument.model_validate_json(report.read_bytes())
+            if commit != FileSnapshot.capture(commit.path) or not report.published(
+                read_stamp(commit), dest_dir
+            ):
+                raise ValueError("release changed during reuse")
+            return result
         if not has_source(book):
             raise ContextError("empty_file", "source.xlsx missing")
         rebuild = stale
@@ -328,6 +337,7 @@ class Pipeline:
         shared_dir: Path | None = None,
     ) -> ContextDocument:
         book = shared_dir or dest_dir
+        session = None if self.export else job_session(dest_dir)
         owner = _load_owner(dest_dir)
         source_filename = source_filename or owner.get("source_filename")
         content_sha256 = content_sha256 or owner.get("content_sha256")
@@ -338,7 +348,7 @@ class Pipeline:
             nonlocal open_stage
             _raise_if_cancelled(progress)
             _write_meta(
-                dest_dir,
+                dest_dir, session=session,
                 job_id=job_id,
                 status=status,
                 stage=stage,
@@ -559,10 +569,10 @@ class Pipeline:
         if inputs != provenance(book, self.settings, job_id):
             raise ValueError("shared build changed during publication")
         release = commit_publication(
-            dest_dir, book, job_id, inputs, outputs, generation, source_filename,
+            dest_dir, book, job_id, inputs, outputs, generation, source_filename, session,
         )
         _write_meta(
-            dest_dir,
+            dest_dir, session=session,
             job_id=job_id,
             status=status,
             stage="done",
@@ -848,7 +858,7 @@ def mark_job_failed(
 
 
 def _emit_failure(dest: Path, job_id: str, error: str, generation: int) -> None:
-    session_id = _session_of(dest)
+    session_id = job_session(dest)
     if session_id is None:
         return
     event = "queue_lost" if error == "queue_lost" else "failed"
@@ -917,14 +927,6 @@ def _emit_stage(
         generation=generation,
     )
     return mapped
-
-
-def _session_of(dest: Path) -> str | None:
-    # data/sessions/{session}/jobs/{job_id}
-    if dest.parent.name != "jobs":
-        return None
-    session_id = dest.parent.parent.name
-    return session_id or None
 
 
 def _pause_layout_reuse() -> None:
@@ -1093,7 +1095,7 @@ def _append_export_warning(stored: dict, *, generation: int, warning: str) -> di
     return {**stored, "warnings": [*items, warning]}
 
 
-def _write_meta(dest_dir: Path, **fields: object) -> None:
+def _write_meta(dest_dir: Path, *, session: str | None, **fields: object) -> None:
     generation = int(fields.get("generation") or 0)
     meta = ArtifactMeta(
         job_id=str(fields["job_id"]),
@@ -1106,8 +1108,10 @@ def _write_meta(dest_dir: Path, **fields: object) -> None:
         error=fields.get("error"),  # type: ignore[arg-type]
     ).model_dump(mode="json")
     meta["generation"] = generation
-    if dest_dir.parent.name == "jobs":
-        meta["session"] = dest_dir.parent.parent.name
+    if session is None:
+        meta["mode"] = "export"
+    else:
+        meta["session"] = session
         # Standalone exports keep deterministic metadata. Only session jobs
         # expose an independently restorable status and SSE record.
         if fields.get("release"):

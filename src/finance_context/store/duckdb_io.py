@@ -23,6 +23,7 @@ from finance_context.observability import log_event
 from finance_context.settings import Settings, _duckdb_size_bytes
 from finance_context.store.parquet_origin import copy_metadata
 from finance_context.store.paths import shared_book_dir
+from finance_context.store.read_view import read_path
 
 _LOGGER = logging.getLogger("finance_context.store")
 _BATCH_ROWS = 2048
@@ -405,7 +406,8 @@ class DuckDBBatch:
 def read_parquet_table(path: Path) -> pa.Table:
     with limited_connection(path) as con:
         # Relation.to_arrow_table avoids the DB-API copy warning in DuckDB 2.0.
-        return con.sql("SELECT * FROM read_parquet(?)", params=[str(path)]).to_arrow_table()
+        address = str(read_path(path))
+        return con.sql("SELECT * FROM read_parquet(?)", params=[address]).to_arrow_table()
 
 
 def read_parquet_rows(path: Path) -> list[dict[str, Any]]:
@@ -417,7 +419,7 @@ def read_parquet_column_tuples(path: Path, columns: list[str]) -> list[tuple[Any
     with limited_connection(path) as con:
         rows = con.execute(
             f"SELECT {selected} FROM read_parquet(?)",
-            [str(path)],
+            [str(read_path(path))],
         ).fetchall()
     return [tuple(row) for row in rows]
 
@@ -442,7 +444,7 @@ def _iter_parquet_rows(
     """
     selected = ", ".join(_quote_ident(name) for name in columns)
     sql = f"SELECT {selected} FROM read_parquet(?)"
-    bind: list[Any] = [str(path)]
+    bind: list[Any] = [str(read_path(path))]
     if where:
         sql = f"{sql} WHERE {where}"
         bind.extend(params or [])

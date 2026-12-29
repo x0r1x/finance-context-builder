@@ -48,7 +48,12 @@ from finance_context.models.context import JobStatus
 from finance_context.observability import log_event
 from finance_context.settings import Settings
 from finance_context.store.fs import file_lock, update_json, write_json
-from finance_context.store.publication import PUBLICATION, job_matches, next_generation, read_stamp
+from finance_context.store.publication import (
+    PUBLICATION,
+    next_generation,
+    read_job_record,
+    read_stamp,
+)
 
 router = APIRouter()
 
@@ -272,18 +277,13 @@ _READY_ARTIFACTS = (
 
 
 def _running_body(job_id: str, dest: Path) -> dict[str, object]:
-    meta_path = dest / "meta" / "meta.json"
-    if meta_path.is_file():
-        try:
-            meta = json.loads(meta_path.read_text(encoding="utf-8"))
-        except (OSError, json.JSONDecodeError):
-            meta = None
-        if isinstance(meta, dict) and meta.get("stage"):
-            return {
-                "job_id": job_id,
-                "status": meta.get("status") or "running",
-                "stage": meta.get("stage"),
-            }
+    meta = _load_meta(dest)
+    if meta and meta.get("stage"):
+        return {
+            "job_id": job_id,
+            "status": meta.get("status") or "running",
+            "stage": meta.get("stage"),
+        }
     return {"job_id": job_id, "status": "running", "stage": "running"}
 
 
@@ -303,16 +303,7 @@ def _digest_job(data: bytes) -> tuple[str, str]:
 
 def _load_meta(dest: Path) -> dict | None:
     # meta.json is published with os.replace, so a reader does not take a flock.
-    meta_path = dest / "meta" / "meta.json"
-    if not meta_path.is_file():
-        return None
-    try:
-        meta = json.loads(meta_path.read_text(encoding="utf-8"))
-    except (OSError, json.JSONDecodeError):
-        return None
-    if not isinstance(meta, dict) or not job_matches(dest, meta):
-        return None
-    return meta
+    return read_job_record(dest)
 
 
 def _retry_after(ctx: AppContext) -> dict[str, str]:
@@ -630,12 +621,12 @@ def _enqueue_or_reuse(
         queue.delete(rq_id)
     if queue.session_inflight(settings.session_id) >= settings.job_queue_max_per_session:
         raise ApiError(429, "too_many_jobs", headers=_retry_after(ctx))
-    generation = next_generation(dest, stored)
-    # A restored directory may contain a dead horse record even when its
-    # job metadata is foreign. Do not let that record identify the new run
-    # during the gap between RQ started and the new horse taking its lock.
-    if generation == _disk_generation(read_stamp(dest / HORSE_FILE)):
-        generation += 1
+    # The horse is a lower bound on already used queue generations even
+    # when both the last release and its status have been lost. Reusing an
+    # earlier number can replay an old terminal event under the new claim.
+    generation = max(
+        next_generation(dest, stored), _disk_generation(read_stamp(dest / HORSE_FILE)) + 1,
+    )
     write_json(dest / "owner.json", {"content_sha256": digest, "source_filename": filename})
     # Session publications only. Keep meta so the stage map and generation
     # survive. Shared files stay until the child holds shared/books/{job_id}/.lock.
@@ -658,6 +649,7 @@ def _enqueue_or_reuse(
 
     def stamp(current: dict) -> dict:
         updated = dict(current)
+        updated.pop("mode", None)
         updated["job_id"] = job_id
         updated.pop("release", None)
         updated["session"] = settings.session_id
@@ -740,16 +732,10 @@ def _queue_lost(ctx: AppContext, job_id: str, dest: Path, meta: dict) -> bool:
 def _ready_meta(dest: Path, book: Path, settings: Settings) -> dict | None:
     if not all((dest / name).is_file() for name in _READY_ARTIFACTS):
         return None
-    meta_path = dest / "meta" / "meta.json"
-    if not meta_path.is_file():
+    meta = _load_meta(dest)
+    if not meta or meta.get("status") in {"queued", "running", "failed", None}:
         return None
-    try:
-        meta = json.loads(meta_path.read_text(encoding="utf-8"))
-    except (OSError, json.JSONDecodeError):
-        return None
-    if not isinstance(meta, dict) or meta.get("status") in {"queued", "running", None}:
-        return None
-    if meta.get("status") == "failed" or not publisher_matches(meta):
+    if not publisher_matches(meta):
         return None
     # Pre-stage snapshots have only the four exported documents.
     staged = (

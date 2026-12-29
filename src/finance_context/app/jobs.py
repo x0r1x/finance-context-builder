@@ -2,10 +2,9 @@
 
 from __future__ import annotations
 
-import json
 from pathlib import Path
 
-from finance_context.store.publication import job_matches
+from finance_context.store.publication import read_job_record
 
 
 def list_session_jobs(
@@ -29,8 +28,8 @@ def list_session_jobs(
             continue
         if resolved != root.joinpath(path.name):
             continue
-        meta = _read_meta(path / "meta" / "meta.json")
-        if meta is None or not job_matches(path, meta):
+        meta = read_job_record(path)
+        if meta is None:
             continue
         if status is not None and meta.get("status") != status:
             continue
@@ -50,18 +49,6 @@ def list_session_jobs(
         )
     items.sort(key=lambda item: item["job_id"] or "")
     return items
-
-
-def _read_meta(path: Path) -> dict | None:
-    if not path.is_file():
-        return None
-    try:
-        loaded = json.loads(path.read_text(encoding="utf-8"))
-    except (OSError, json.JSONDecodeError):
-        return None
-    if not isinstance(loaded, dict):
-        return None
-    return loaded
 
 
 def _text(value: object) -> str | None:

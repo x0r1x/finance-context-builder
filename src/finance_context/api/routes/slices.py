@@ -44,13 +44,14 @@ from finance_context.models.context import ContextDocument
 from finance_context.models.observation import ObservationDocument
 from finance_context.models.summary import SummaryDocument
 from finance_context.store.publication import PUBLICATION, FileSnapshot, published_documents
+from finance_context.store.read_view import InputChanged, open_inputs
 
 router = APIRouter()
 
 _NOT_MODIFIED = {304: {"description": "Not modified"}}
 _OWN_LABEL = "Case-insensitive substring of the row's own label."
 # Bump when the observation body can change for unchanged input artifacts.
-_OBSERVATION_REPRESENTATION_VERSION = 20
+_OBSERVATION_REPRESENTATION_VERSION = 21
 # Only validators of successful deep projections, never workbook data.
 _CHECKED_TRACES: deque[str] = deque(maxlen=128)
 
@@ -77,18 +78,18 @@ def _json_slice(
     ctx = _ctx(request)
     dest = ctx.store.dest_dir(job_id)
 
-    publication = PublicationRead(request, job_id)
-
     def capture():
         return (
-            _content_sha256(dest),
+            publication.stamp.get("source_sha256") or _content_sha256(dest),
             tuple(FileSnapshot.capture(p) for p in paths),
-            FileSnapshot.capture(dest / PUBLICATION).identity,
+            FileSnapshot.capture(dest / PUBLICATION),
         )
 
     for _ in range(TRACE_READ_ATTEMPTS):
+        publication = PublicationRead(request, job_id)
         before = capture()
-        digest, parts, _stamp = before
+        digest, parts, marker = before
+        publication.require(*parts, marker)
         if not all(p.identity for p in parts) or not published_documents(dest, *parts):
             continue
         key = (
@@ -99,7 +100,13 @@ def _json_slice(
         try:
             response = _not_modified_or_none(request, etag)
             if response is None:
-                response = _stat_head(etag) if head else cached_json(build(), etag)
+                if head:
+                    response = _stat_head(etag)
+                else:
+                    with open_inputs(*parts):
+                        response = cached_json(build(), etag)
+        except InputChanged:
+            continue
         except Exception:
             if capture() != before:
                 continue
@@ -247,11 +254,12 @@ def _observations(
         raise ApiError(400, "selector_required")
     ctx = _ctx(request)
     dest = ctx.store.dest_dir(job_id)
-    book = ctx.store.shared_dir(job_id)
-
-    publication = PublicationRead(request, job_id)
 
     def read(inputs: ObservationInputs) -> dict:
+        with open_inputs(inputs.context, inputs.graph_json, inputs.copy_cells):
+            return project(inputs)
+
+    def project(inputs: ObservationInputs) -> dict:
         context_payload = _read_json(inputs.context.path)
         graph_payload = _read_json(inputs.graph_json.path)
         context = ContextDocument.model_validate(context_payload)
@@ -283,7 +291,7 @@ def _observations(
             precedent_depth=precedent_depth,
             limit=limit,
             precedents=lookup,
-            cell_cache=inputs.copy_cells.path if inputs.copy_cells.identity is not None else None,
+            cell_cache=inputs.copy_cells.path if inputs.copy_cells.identity else None,
         )
         for item in doc.observations:
             cell = f"{item.source.sheet}!{item.source.cell}"
@@ -329,16 +337,20 @@ def _observations(
         return cached_json(read(inputs), etag)
 
     for _ in range(TRACE_READ_ATTEMPTS):
+        publication = PublicationRead(request, job_id)
+        book = publication.book
         inputs = ObservationInputs.capture(dest, book, with_trace=bool(precedent_depth))
-        digest = _content_sha256(dest)
+        publication.require(*inputs.files())
+        digest = publication.stamp.get("source_sha256") or _content_sha256(dest)
         try:
             response = inputs.read_consistently(
                 dest, book, lambda inputs=inputs, digest=digest: respond(inputs, digest)
             )
-            if _content_sha256(dest) == digest:
-                if response.headers["etag"] not in _CHECKED_TRACES:
-                    _CHECKED_TRACES.append(response.headers["etag"])
-                return publication.finish(response)
+            if publication.stamp.get("source_sha256") or _content_sha256(dest) == digest:
+                validated = publication.finish(response)
+                if validated.headers["etag"] not in _CHECKED_TRACES:
+                    _CHECKED_TRACES.append(validated.headers["etag"])
+                return validated
         except TraceInputsChanged:
             continue
     raise ApiError(409, "report_not_ready")

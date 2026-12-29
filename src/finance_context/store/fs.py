@@ -21,6 +21,7 @@ from finance_context.store.duckdb_io import (
 )
 from finance_context.store.duckdb_io import read_parquet_dicts as _read_parquet_dicts
 from finance_context.store.parquet_origin import origin
+from finance_context.store.read_view import read_path
 
 _CELL_COLUMNS = (
     "sheet",
@@ -393,7 +394,7 @@ def raw_needs_reparse(raw: Path) -> bool:
 
 def cache_columns(path: Path, fields: Sequence[str]) -> list[str]:
     """У старой публикации нет исходного типа. Не восстанавливаем его по цифрам."""
-    if "cache_type" in pq.read_schema(path).names:
+    if "cache_type" in pq.read_schema(read_path(path)).names:
         return [*fields, "cache_type"]
     logging.getLogger("finance_context.pipeline").info("cache_type_skip reason=legacy_schema")
     return list(fields)

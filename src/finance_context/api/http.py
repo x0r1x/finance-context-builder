@@ -10,6 +10,7 @@ from fastapi import Request
 from finance_context.api.errors import ApiError
 from finance_context.api.schemas import ErrorBody
 from finance_context.api.state import AppContext
+from finance_context.store.read_view import read_path
 
 _LOGGER = logging.getLogger("finance_context.api")
 _ALLOWED = {".xlsx", ".xlsm", ".xls"}
@@ -51,7 +52,7 @@ def _content_sha256(dest: Path) -> str:
 
 def _read_json(path: Path) -> dict:
     try:
-        loaded = json.loads(path.read_text(encoding="utf-8"))
+        loaded = json.loads(read_path(path).read_text(encoding="utf-8"))
     except (OSError, json.JSONDecodeError) as exc:
         raise ApiError(409, "report_not_ready") from exc
     if not isinstance(loaded, dict):

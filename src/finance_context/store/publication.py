@@ -14,6 +14,8 @@ import pyarrow as pa
 import pyarrow.parquet as pq
 
 from finance_context.store.fs import file_lock, write_json
+from finance_context.store.paths import job_id_for, job_session
+from finance_context.store.read_view import identity, open_inputs, read_path, verify
 
 COMPILE = "ir/compile.json"
 STOPS = "ir/formula_stops.jsonl"
@@ -39,8 +41,17 @@ class FileSnapshot:
         if not S_ISREG(stat.st_mode):
             return cls(path, None)
         # Inode and change time catch replacement even at equal length and mtime.
-        identity = (stat.st_dev, stat.st_ino, stat.st_size, stat.st_mtime_ns, stat.st_ctime_ns)
-        return cls(path, identity)
+        return cls(path, identity(stat))
+
+    def read_bytes(self) -> bytes:
+        try:
+            with self.path.open("rb") as stream:
+                verify(self, stream.fileno())
+                data = stream.read()
+                verify(self, stream.fileno())
+                return data
+        except OSError as exc:
+            raise OSError("input changed during read") from exc
 
     def digest(self) -> str:
         return _digest(self)
@@ -137,9 +148,9 @@ def _latest(receipt: Path) -> dict:
 def _checkpoint(receipt: FileSnapshot, head: FileSnapshot) -> dict:
     if not receipt.identity or not head.identity:
         return {}
-    if read_stamp(head.path).get("receipt") != list(receipt.identity):
+    if read_stamp(head).get("receipt") != list(receipt.identity):
         return {}
-    return read_stamp(receipt.path)
+    return read_stamp(receipt)
 
 
 @lru_cache(maxsize=128)
@@ -152,7 +163,7 @@ def _structure(part: FileSnapshot) -> str:
         stopped = stop_nodes(
             FileSnapshot.capture(book / COMPILE), FileSnapshot.capture(book / STOPS),
         )
-    with pq.ParquetFile(part.path) as table:
+    with open_inputs(part), pq.ParquetFile(read_path(part.path)) as table:
         for batch in table.iter_batches(batch_size=8192, use_threads=False):
             # Decode every column before accepting a new revision, even on HEAD.
             batch.validate(full=True)
@@ -191,7 +202,8 @@ def _structure(part: FileSnapshot) -> str:
 
 @lru_cache(maxsize=128)
 def _schema(part: FileSnapshot) -> str | None:
-    schema = pq.read_schema(part.path)
+    with open_inputs(part):
+        schema = pq.read_schema(read_path(part.path))
     if not (schema.metadata or {}).get(b"fcb_origin"):
         return None
     if FileSnapshot.capture(part.path) != part:
@@ -203,7 +215,9 @@ def _schema(part: FileSnapshot) -> str | None:
 def _digest(part: FileSnapshot) -> str:
     """Cache only the digest, keyed by path and full stat including ctime."""
     with part.path.open("rb") as stream:
+        verify(part, stream.fileno())
         digest = file_digest(stream, "sha256").hexdigest()
+        verify(part, stream.fileno())
     if FileSnapshot.capture(part.path) != part:
         raise OSError("document changed during verification")
     return digest
@@ -224,7 +238,7 @@ def matches(stamp: dict, root: Path, names: tuple[str, ...]) -> bool:
     return True
 
 
-def read_stamp(path: Path) -> dict:
+def read_stamp(path: Path | FileSnapshot) -> dict:
     try:
         data = json.loads(path.read_bytes())
     except (OSError, ValueError):
@@ -237,11 +251,12 @@ def _legacy_owner(part: FileSnapshot) -> str | None:
     """Read the embedded identity once per revision of a standalone export."""
     if part.path.suffix == ".md":
         with part.path.open("rb") as stream:
+            verify(part, stream.fileno())
             for line in stream.read(1024).splitlines()[:6]:
                 if line.startswith(b"- Job: "):
                     return line.removeprefix(b"- Job: ").strip(b"`").decode()
         return None  # Early standalone Markdown had no Job header.
-    data = json.loads(part.path.read_bytes())
+    data = json.loads(part.read_bytes())
     if not isinstance(data, dict):
         return ""
     if not data and part.path.name == "graph.json":
@@ -256,22 +271,31 @@ def _legacy_owner(part: FileSnapshot) -> str | None:
 @lru_cache(maxsize=128)
 def _legacy_xls(context: FileSnapshot) -> bool:
     # A partial restore may leave only the export, without source or owner.
-    data = read_stamp(context.path).get("meta")
+    data = read_stamp(context).get("meta")
     return isinstance(data, dict) and str(data.get("source_filename")).lower().endswith(".xls")
 
 
 def unverified_conversion(dest: Path, book: Path) -> bool:
     # A B0 conversion may have been adopted by mtime. Even matching job IDs
     # in all four documents do not establish which XLS supplied their values.
-    return any(
-        (root / name).is_file()
-        for root in (dest, book) for name in ("source.xls", "source/conversion.json")
-    ) or _legacy_xls(FileSnapshot.capture(dest / CONTEXT[0]))
+    try:
+        for root in {dest, book}:
+            if (root / "source.xls").exists() or (root / "source/conversion.json").exists():
+                return True
+            # After loss of source.xls a ZIP is an original only if its
+            # actual bytes identify this job. Display names can be arbitrary.
+            zip_file = FileSnapshot.capture(root / "source/source.xlsx")
+            if job_session(dest) and zip_file.identity and zip_file.identity[2]:
+                if job_id_for(zip_file.digest()) != dest.name:
+                    return True
+        return _legacy_xls(FileSnapshot.capture(dest / CONTEXT[0]))
+    except (OSError, ValueError):
+        return True
 
 
 def _legacy_documents(dest: Path, parts: tuple[FileSnapshot, ...]) -> bool:
     meta = read_stamp(dest / "meta/meta.json")
-    if dest.parent.name != "jobs":
+    if job_session(dest) is None:
         # Direct trace_graph callers may have just an IR in an arbitrary path.
         return "stages" not in meta
     if meta.get("job_id", dest.name) != dest.name:
@@ -285,7 +309,17 @@ def _legacy_documents(dest: Path, parts: tuple[FileSnapshot, ...]) -> bool:
         if index.identity:
             if _schema(index) is not None:
                 return False
-        elif "stages" in meta:
+        elif (
+            "stages" in meta or "release" in meta or meta.get("mode") == "export"
+            or (dest / "owner.json").exists()
+            or index._revision.exists()
+            or (
+                (edges := FileSnapshot.capture(dest / "graph/edges.parquet")).identity
+                and _schema(edges) is not None
+            )
+        ):
+            # Loss of a publication and its index cannot turn an interrupted
+            # job into a standalone four-document export.
             return False
         if not context.identity and not graph.identity:
             # During legacy invalidation a direct trace can still use the
@@ -308,7 +342,7 @@ def _legacy_documents(dest: Path, parts: tuple[FileSnapshot, ...]) -> bool:
 @lru_cache(maxsize=128)
 def valid_stops(compile_stamp: FileSnapshot, stops: FileSnapshot) -> bool:
     """Legacy compilers omit the key. Explicit null commits the absence of a file."""
-    fields = read_stamp(compile_stamp.path)
+    fields = read_stamp(compile_stamp)
     if "stops_sha256" not in fields:
         return bool(fields)
     expected = fields["stops_sha256"]
@@ -323,12 +357,13 @@ def valid_stops(compile_stamp: FileSnapshot, stops: FileSnapshot) -> bool:
 @lru_cache(maxsize=16)
 def stop_nodes(compile_stamp: FileSnapshot, stops: FileSnapshot) -> frozenset[str]:
     """A committed diagnostic remains evidence even if a cell flag was dropped."""
-    if not stops.identity or not read_stamp(compile_stamp.path).get("stops_sha256"):
+    if not stops.identity or not read_stamp(compile_stamp).get("stops_sha256"):
         return frozenset()
     if not valid_stops(compile_stamp, stops):
         raise ValueError("unverified formula diagnostics")
     nodes = set()
     with stops.path.open("rb") as stream:
+        verify(stops, stream.fileno())
         for line in stream:
             record = json.loads(line)
             if not isinstance(record, dict) or not record.get("sheet") or not record.get("addr"):
@@ -343,7 +378,7 @@ def diagnostics_current(book: Path) -> bool:
     return valid_stops(FileSnapshot.capture(book / COMPILE), FileSnapshot.capture(book / STOPS))
 
 
-def owns_publication(dest: Path, stamp: dict) -> bool:
+def owns_publication(dest: Path, stamp: dict, *, export: bool = False) -> bool:
     """Moving a complete directory also moves all its recorded file identities."""
     # A pre-v3 pipeline may have committed an unverified XLS conversion.
     # Standalone documents without a pipeline marker use _legacy_documents.
@@ -354,9 +389,10 @@ def owns_publication(dest: Path, stamp: dict) -> bool:
         c not in "0123456789abcdef" for c in release
     ):
         return False
-    if dest.parent.name != "jobs":
-        return True
-    if stamp.get("session") != dest.parent.parent.name:
+    session = None if export else job_session(dest)
+    if session is None:
+        return stamp.get("session") is None
+    if stamp.get("session") != session:
         return False
     if "job_id" in stamp:
         return stamp["job_id"] == dest.name
@@ -371,26 +407,30 @@ def owns_publication(dest: Path, stamp: dict) -> bool:
     return False
 
 
-def job_matches(dest: Path, meta: dict) -> bool:
+def job_matches(dest: Path, meta: dict, *, export: bool = False) -> bool:
     """Visibility of a job and reuse of its result share one operation identity."""
-    if dest.parent.name == "jobs" and (
-        meta.get("job_id", dest.name) != dest.name
+    session = not export and job_session(dest) is not None
+    if session and (
+        meta.get("mode") == "export"
+        or meta.get("job_id", dest.name) != dest.name
         or meta.get("session", dest.parent.parent.name) != dest.parent.parent.name
     ):
         return False
-    if meta.get("status") != "succeeded":
+    if meta.get("status") not in {"succeeded", "degraded", "needs_input"}:
         return True
     marker = dest / PUBLICATION
     if not marker.exists():
-        return "release" not in meta  # Pre-marker job records.
-    stamp = read_stamp(marker)
-    if dest.parent.name == "jobs":
-        if stamp.get("release") != meta.get("release"):
+        # Old standalone exports also omitted the random release for
+        # reproducibility. They are never evidence of a completed session.
+        return "release" not in meta and "stages" not in meta
+    stamp = read_stamp(FileSnapshot.capture(marker))
+    if session:
+        if not meta.get("release") or stamp.get("release") != meta.get("release"):
             return False
     elif stamp.get("job_id") != meta.get("job_id") or stamp.get("session") is not None:
         return False
     return (
-        owns_publication(dest, stamp)
+        owns_publication(dest, stamp, export=export)
         and FileSnapshot.capture(dest / CONTEXT[0]).published(stamp, dest)
         and stamp.get("generation") == meta.get("generation")
         and stamp.get("source_filename") == meta.get("source_filename")
@@ -398,14 +438,42 @@ def job_matches(dest: Path, meta: dict) -> bool:
     )
 
 
-def next_generation(dest: Path, meta: dict | None) -> int:
+def read_job_record(dest: Path) -> dict | None:
+    """One job observation for list, status, SSE, fast POST and validators."""
+    record = FileSnapshot.capture(dest / "meta/meta.json")
+    if record.identity is None:
+        return None
+    marker = FileSnapshot.capture(dest / PUBLICATION)
+    meta = read_stamp(record)
+    try:
+        if (
+            meta and meta.get("job_id", dest.name) == dest.name
+            and meta.get("mode") != "export" and job_matches(dest, meta)
+            and FileSnapshot.capture(record.path) == record
+            and FileSnapshot.capture(marker.path) == marker
+        ):
+            return meta
+    except OSError:
+        pass
+    return None
+
+
+def next_generation(dest: Path, meta: dict | None, *, export: bool = False) -> int:
     """A restored record from another job cannot advance our generation."""
     stamp = read_stamp(dest / PUBLICATION)
-    published = stamp.get("generation") if owns_publication(dest, stamp) else None
+    owned = owns_publication(dest, stamp, export=export)
+    published = stamp.get("generation") if owned else None
     if not isinstance(published, int) or published < 0:
         published = None
-    if published is not None and (not meta or not job_matches(dest, meta)):
-        return published + 1
+    # A lost commit invalidates reuse. A matching session claim can still
+    # fence an older worker during recovery, independently of visibility.
+    own_claim = (
+        not stamp and meta and not export and meta.get("mode") != "export"
+        and meta.get("session") == dest.parent.parent.name
+        and meta.get("job_id") == dest.name and meta.get("release")
+    )
+    if not own_claim and (not meta or not job_matches(dest, meta, export=export)):
+        return (published or 0) + 1
     try:
         previous = int((meta or {}).get("generation") or 0)
     except (TypeError, ValueError):
@@ -417,7 +485,7 @@ def published_documents(dest: Path, *parts: FileSnapshot) -> bool:
     marker = dest / PUBLICATION
     if not marker.is_file():
         return _legacy_documents(dest, parts)
-    stamp = read_stamp(marker)
+    stamp = read_stamp(FileSnapshot.capture(marker))
     return owns_publication(dest, stamp) and all(part.published(stamp, dest) for part in parts)
 
 
@@ -426,7 +494,7 @@ SHARED = ("ir/cells.parquet", "ir/cell_edges.parquet", PRESENCE)
 
 def commit_publication(
     dest: Path, book: Path, job_id: str, provenance: dict, outputs: dict,
-    generation: int, source_filename: str | None,
+    generation: int, source_filename: str | None, session: str | None,
 ) -> str:
     # compile.json is replaced last by compile_workbook. Its file identity
     # changes even across two runs with identical schemas and edge counts.
@@ -442,7 +510,7 @@ def commit_publication(
     parts["source_filename"] = source_filename
     parts["release"] = uuid4().hex
     parts["job_id"] = job_id
-    parts["session"] = dest.parent.parent.name if dest.parent.name == "jobs" else None
+    parts["session"] = session
     parts["colocated"] = book == dest
     parts["projection_version"] = PROJECTION_VERSION
     for root, names in ((book, SHARED), (dest, GRAPH + CONTEXT)):

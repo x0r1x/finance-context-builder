@@ -2,9 +2,22 @@
 
 from __future__ import annotations
 
+from hashlib import sha256
 from pathlib import Path
 
 LOCAL_SESSION = "local"
+
+
+def job_id_for(content_sha256: str) -> str:
+    return sha256(f"context:{content_sha256}".encode()).hexdigest()
+
+
+def job_session(dest: Path) -> str | None:
+    """Recognize a session address, not any output directory called jobs."""
+    parent = dest.parent
+    if parent.name == "jobs" and parent.parent.parent.name == "sessions":
+        return parent.parent.name
+    return None
 
 
 def session_job_dir(root: Path, job_id: str, session_id: str = LOCAL_SESSION) -> Path:

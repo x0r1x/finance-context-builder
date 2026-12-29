@@ -215,3 +215,20 @@ def test_events_stay_inside_the_session(tmp_path: Path) -> None:
     assert found.status_code == 200
     assert found.text.startswith("event: snapshot\n")
     assert '"status":"succeeded"' in found.text
+
+
+def test_replay_does_not_cross_operations(tmp_path: Path) -> None:
+    settings = _settings(tmp_path, job_events_heartbeat_sec=2)
+    _meta(settings, status="running", generation=7)
+    previous = _publish(settings, event="stage_start", stage="parse", generation=1)
+    assert previous is not None
+    assert _publish(settings, event="failed", status="failed", generation=1)
+    assert _publish(settings, event="succeeded", status="succeeded", stage="done", generation=7)
+    with TestClient(create_app(settings)) as client:
+        response = client.get(
+            f"/v1/context-jobs/{_JOB}/events", headers={"Last-Event-ID": previous},
+        )
+    assert response.status_code == 200
+    assert "event: failed" not in response.text
+    assert "event: succeeded" in response.text
+    assert '"generation":1,' not in response.text

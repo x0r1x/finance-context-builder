@@ -185,3 +185,31 @@ def test_markerless_xls_requires_a_verified_rebuild(tmp_path, models, stream, mo
             response = api.get(url + paths[-1], headers={"FCB-Publication": pin})
             assert response.json()["observations"][0]["value"] == "331"
             assert (book / "source.xls").read_bytes() == a.read_bytes()
+
+
+@pytest.mark.parametrize("stream", [False, True])
+def test_legacy_conversion_without_original_or_extension(tmp_path, models, stream, monkeypatch):
+    for key in ("PARSE_STREAMING", "JSON_STREAM", "GRAPH_STREAM"):
+        monkeypatch.setenv(key, str(stream))
+    a, b = models
+    renamed = a.with_suffix(".renamed.xlsx")
+    renamed.write_bytes(a.read_bytes())
+    root = tmp_path / "data"
+    cli.build(renamed, data_dir=root)
+    dest = next((root / "sessions/local/jobs").iterdir())
+    book = _book_dir(tmp_path, dest.name)
+    url = f"/v1/context-jobs/{dest.name}/"
+    with TestClient(create_app(Settings(data_dir=root, embedded_worker=False))) as api:
+        assert api.get(url + "observations?q=Долг").json()["observations"][0]["value"] == "331"
+        for name in ("context.json", "context.md"):
+            p = dest / "context" / name
+            p.write_bytes(p.read_bytes().replace(b"331", b"997"))
+        for part in ("meta/publication.json", "meta/meta.json", "graph/index.parquet"):
+            (dest / part).unlink()
+        (book / CONVERSION).unlink()
+        shutil.copyfile(b.with_suffix(".xlsx"), book / SOURCE)
+        (book / "source.xls").unlink()
+        assert api.get(url + "context.json").status_code == 409
+        _unavailable(api, url + "catalog", {"If-None-Match": "*"})
+        cli.build(renamed, data_dir=root)
+        assert api.get(url + "observations?q=Долг").json()["observations"][0]["value"] == "331"

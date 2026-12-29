@@ -8,7 +8,6 @@ import re
 import threading
 from collections.abc import AsyncIterator
 from datetime import UTC, datetime
-from pathlib import Path
 
 from fastapi import APIRouter, Request
 from fastapi.responses import StreamingResponse
@@ -23,7 +22,7 @@ from finance_context.jobqueue.progress import (
     read_events,
 )
 from finance_context.jobqueue.queue import QueueUnavailable, redis_client
-from finance_context.store.publication import job_matches
+from finance_context.store.publication import read_job_record
 
 router = APIRouter()
 
@@ -68,7 +67,7 @@ async def job_events(request: Request, job_id: str) -> StreamingResponse:
     _check_job_id(job_id)
     ctx = _ctx(request)
     dest = ctx.store.dest_dir(job_id)
-    meta = await run_blocking(ctx, _read_meta, dest)
+    meta = await run_blocking(ctx, read_job_record, dest)
     if meta is None:
         raise ApiError(404, "not_found")
     try:
@@ -102,21 +101,6 @@ async def job_events(request: Request, job_id: str) -> StreamingResponse:
     )
 
 
-def _read_meta(dest: Path) -> dict | None:
-    if not dest.exists():
-        return None
-    path = dest / "meta" / "meta.json"
-    if not path.is_file():
-        return None
-    try:
-        loaded = json.loads(path.read_text(encoding="utf-8"))
-    except (OSError, json.JSONDecodeError):
-        return None
-    if not isinstance(loaded, dict) or not job_matches(dest, loaded):
-        return None
-    return loaded
-
-
 async def _stream(
     request: Request,
     job_id: str,
@@ -134,6 +118,7 @@ async def _stream(
     )
     key = events_key(settings, settings.session_id, job_id)
     try:
+        initial = _generation(meta.get("generation"))
         payload = _snapshot(job_id, meta)
         yield _frame("snapshot", payload)
         if payload["status"] in TERMINAL_STATUSES:
@@ -149,6 +134,12 @@ async def _stream(
                 last_id = entry_id
                 if fields.get("job_id") != job_id:
                     continue
+                # Last-Event-ID can point into the previous run of this job.
+                generation = _generation(fields.get("generation"))
+                if generation < initial:
+                    continue
+                if generation > initial:
+                    return
                 event = fields.get("event") or "message"
                 yield _frame(event, _payload(fields), entry_id)
                 if event in TERMINAL_EVENTS or fields.get("status") in TERMINAL_STATUSES:

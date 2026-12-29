@@ -33,6 +33,7 @@ from finance_context.store.publication import (
     unverified_conversion,
     valid_stops,
 )
+from finance_context.store.read_view import InputChanged, open_inputs, read_path
 
 _FILLED = {"calculated", "input"}
 TRACE_READ_ATTEMPTS = 2
@@ -54,7 +55,7 @@ def _input_root(dest: Path, book: Path) -> Path:
 
 @lru_cache(maxsize=128)
 def _marker(part: FileSnapshot) -> dict:
-    return read_stamp(part.path)
+    return read_stamp(part)
 
 
 @dataclass(frozen=True, slots=True)
@@ -176,6 +177,14 @@ class TraceInputs:
             graph_json=FileSnapshot.capture(dest / "graph" / "graph.json"),
         )
 
+    def files(self) -> tuple[FileSnapshot, ...]:
+        selected = (
+            self.publication.stamp, self.publication.compile, self.publication.stops,
+            self.cells, self.index, self.edges, self.layout, self.context, self.graph_json,
+        )
+        # An unavailable optional map was not used by this walk.
+        return (*selected, self.presence) if self.presence.identity else selected
+
     def cache_key(self) -> tuple[object, ...]:
         # Include the selected edge source even when its metadata is identical.
         # Presence can affect traces that traverse whole rows or columns.
@@ -206,7 +215,8 @@ def may_have_stops(cells: FileSnapshot) -> bool:
     if not cells.identity:
         return False
     try:
-        meta = pq.read_metadata(cells.path)
+        with open_inputs(cells):
+            meta = pq.read_metadata(read_path(cells.path))
         if "unparsed" not in meta.schema.names:
             return False
         column = meta.schema.names.index("unparsed")
@@ -250,6 +260,14 @@ class ObservationInputs:
             trace=trace,
         )
 
+    def files(self) -> tuple[FileSnapshot, ...]:
+        if self.trace:
+            return self.trace.files()
+        return (
+            self.publication.stamp, self.publication.compile, self.copy_cells,
+            self.context, self.graph_json,
+        )
+
     def cache_key(self) -> tuple[object, ...]:
         return (
             self.context.identity,
@@ -269,6 +287,8 @@ class ObservationInputs:
 def _read_consistently[T](changed: Callable[[], bool], read: Callable[[], T]) -> T:
     try:
         result = read()
+    except InputChanged as exc:
+        raise TraceInputsChanged from exc
     except Exception as exc:
         if changed():
             raise TraceInputsChanged from exc
@@ -286,6 +306,7 @@ def trace_graph(
     depth: int = 8,
     book_dir: Path | None = None,
     range_members: int = DEFAULT_TRACE_RANGE_MEMBERS,
+    require: Callable[..., None] | None = None,
 ) -> TraceDocument:
     """Walk precedents or dependents.
 
@@ -304,6 +325,8 @@ def trace_graph(
 
     for _ in range(TRACE_READ_ATTEMPTS):
         inputs = TraceInputs.capture(dest_dir, book)
+        if require:
+            require(*inputs.files())
         try:
             return inputs.read_consistently(dest_dir, book, lambda inputs=inputs: walk(inputs))
         except TraceInputsChanged:
@@ -320,19 +343,24 @@ class TraceGraph:
         chosen = inputs or TraceInputs.capture(dest_dir, book_dir or dest_dir)
         if chosen.cells.identity is None:
             raise FileNotFoundError(chosen.cells.path)
-        cells = {f"{c['sheet']}!{c['addr']}": c for c in read_parquet(chosen.cells.path)}
-        index = (
-            {row["node_id"]: row for row in read_parquet(chosen.index.path)}
-            if chosen.index.identity is not None
-            else {}
-        )
-        edges = read_parquet(chosen.edges.path) if chosen.edges.identity is not None else []
+        with open_inputs(chosen.cells, chosen.index, chosen.edges):
+            cells = {f"{c['sheet']}!{c['addr']}": c for c in read_parquet(chosen.cells.path)}
+            index = (
+                {row["node_id"]: row for row in read_parquet(chosen.index.path)}
+                if chosen.index.identity is not None
+                else {}
+            )
+            edges = read_parquet(chosen.edges.path) if chosen.edges.identity is not None else []
 
+        revised = False
         if chosen.publication.stamp.identity:
             stamp = _marker(chosen.publication.stamp)
             root = chosen.edges.path.parents[1]
             if not chosen.edges.published(stamp, root):
                 reconcile_targets(edges)
+                revised = True
+            if chosen.index.identity and not chosen.index.published(stamp, dest_dir):
+                revised = True
         changes = chosen.publication.corrections(chosen.cells, chosen.graph_json)
         self._invalid = set()
         if changes:
@@ -356,6 +384,18 @@ class TraceGraph:
             if edge.get("unresolved") or edge.get("dangling") or not edge.get("target"):
                 continue
             src, tgt = str(edge["source"]), str(edge["target"])
+            if (revised or src in changes) and edge.get("kind") in {"ref", "cross_sheet"}:
+                # An editable endpoint or period is not a new source formula.
+                # Derive annotations from the selected cells in both walks.
+                from finance_context.graph.stage import calendar_lag
+
+                source, target = parse_node_id(src), parse_node_id(tgt)
+                if source and target:
+                    edge["col_offset"] = target[1] - source[1]
+                    edge["kind"] = "ref" if source[0] == target[0] else "cross_sheet"
+                    a = index.get(src, {}).get("period_id")
+                    b = index.get(tgt, {}).get("period_id")
+                    edge["period_lag"] = calendar_lag(a, b) if a and b else "unaligned"
             fwd[src].append(edge)
             rev[tgt].append(edge)
         try:
@@ -371,7 +411,7 @@ class TraceGraph:
         self._ranges = (
             _Ranges(self._range_nodes, index, chosen) if self._range_nodes else None
         )
-        self._context_path = chosen.context.path
+        self._context_path = chosen.context
 
     def walk(
         self,
@@ -562,7 +602,7 @@ class _Ranges:
             return None, None
         if self._owners is None:
             try:
-                layout = Layout.model_validate_json(self._layout.path.read_bytes())
+                layout = Layout.model_validate_json(self._layout.read_bytes())
             except (OSError, ValueError):
                 return None, None
             self._owners = GraphCells(layout)
@@ -598,7 +638,8 @@ class _Ranges:
 
             if self._presence.identity is None:
                 raise TraceInputsChanged
-            self._present = usage_from_presence(load_presence(self._presence.path))
+            with open_inputs(self._presence):
+                self._present = usage_from_presence(load_presence(read_path(self._presence.path)))
         return self._present
 
     def has_cells(self, node) -> bool:
@@ -657,7 +698,7 @@ class _Ranges:
         }
 
 
-def _resolve_origin(text: str, index: dict[str, dict], *, context_path: Path) -> list[str]:
+def _resolve_origin(text: str, index: dict[str, dict], *, context_path: FileSnapshot) -> list[str]:
     if not text:
         return []
     if text in index:
@@ -670,10 +711,10 @@ def _resolve_origin(text: str, index: dict[str, dict], *, context_path: Path) ->
     return sorted(nid for nid, row in index.items() if row.get("row_key") in keys)
 
 
-def _row_keys_for_label(path: Path, needle: str) -> set[str]:
+def _row_keys_for_label(path: FileSnapshot, needle: str) -> set[str]:
     """Row keys whose own label contains needle. A bad context file matches nothing."""
     try:
-        loaded = json.loads(path.read_text(encoding="utf-8"))
+        loaded = json.loads(path.read_bytes())
     except (OSError, UnicodeError, json.JSONDecodeError):
         return set()
     if not isinstance(loaded, dict):
