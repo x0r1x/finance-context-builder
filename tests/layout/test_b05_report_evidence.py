@@ -22,7 +22,7 @@ def _book(path):
         book.set_properties({"created": datetime(2022, 6, 12)})
         for name in (
             "Курс", "Без кода", "A3", "G3", "Пусто", "Число", "Пара", "Ставка",
-            "Рядом", "Отдельно", "Объединение",
+            "Рядом", "Отдельно", "Объединение", "Граница",
         ):
             sheet = book.add_worksheet(name)
             sheet.write_row("F7", ["Показатель", "Примечание", 2036, 2037, 2038])
@@ -35,8 +35,12 @@ def _book(path):
                     sheet.write("H4", "EUR")
                 if name == "Объединение":
                     sheet.merge_range("H4:J4", "EUR")
-            elif name == "Отдельно":
+            elif name in ("Отдельно", "Граница"):
                 sheet.write("H4", "EUR")
+                if name == "Граница":
+                    sheet.write_row("B4", ["Item", 2021, 2022])
+                    sheet.write_row("B5", ["Sales", 14, 15])
+                    sheet.write_row("B6", ["Costs", 12, 13])
             else:
                 sheet.merge_range("I3:K3", "млн руб." if name == "Рядом" else "EUR")
                 if name == "Рядом":
@@ -134,8 +138,15 @@ def test_removing_either_or_both_quote_flanks_does_not_create_a_unit(index):
         sheet = index("Курс", ["A5:M20", middle, "A1:M3"], omit)
         assert all(sheet.at(a).kind == "unread" for a in omit)
         assert _sources(sheet, "I8") == []
-    cropped = index("Курс", ["F1:J20"], {"A4", "M4"})
-    assert _sources(cropped, "I8") == []
+
+
+def test_blank_margins_inside_a_crop_are_not_a_physical_boundary(index):
+    # Cropping all rows can leave exactly the same evidence on both sheets.
+    for rect in ("F1:J20", "B1:L20", "F1:L20", "B1:J20"):
+        for name in ("Курс", "Отдельно"):
+            assert _sources(index(name, [rect], {"A4", "M4"}), "I8") == []
+    # Here the preceding table bounds the visible part of the caption row.
+    assert _sources(index("Граница", ["B1:M20"]), "I8") == [("H4", "EUR", None)]
 
 
 @pytest.mark.parametrize("name", ["G3", "A3", "Пусто"])

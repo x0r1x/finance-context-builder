@@ -207,8 +207,8 @@ class PhysicalCellIndex:
     The layout defines table boundaries independently of the supplied subset.
     A missing declaration cannot be reconstructed from a matching currency.
     Vertically merged measures share one source per physical anchor.
-    For unprefixed captions include the margins of the source row in the
-    read ranges. Unseen content outside the supplied window is unknowable.
+    Include the margins of a caption row in the read ranges. A lone token
+    inside a crop needs a visible sheet edge or a separate table boundary.
 
     For stacked tables pass detect's original_block_axes before calendar
     deduplication. The saved layout alone may only retain the first header.
@@ -376,16 +376,19 @@ class PhysicalCellIndex:
         # observed margins too, stopping at independent occupied tables.
         band = bands[i]
         left, right = min(band.left, self._left), max(band.right, self._right)
+        bounded = not in_grid(left - 1) or not in_grid(right + 1)
         for j in range(bisect_left(bottoms, row), i):
             other = bands[j]
             if other.header > row:
                 break
             if other.bottom < row:
                 continue
-            if other.right < band.left:
-                left = max(left, other.right + 1)
-            if other.left > band.right:
-                right = min(right, other.left - 1)
+            if left <= other.right + 1 and other.right < band.left:
+                left = other.right + 1
+                bounded = True
+            if other.left - 1 <= right and other.left > band.right:
+                right = other.left - 1
+                bounded = True
         if not self._covered_row(row, left, right):
             return set()
 
@@ -409,10 +412,9 @@ class PhysicalCellIndex:
                 plain.append(col)
 
         # A merge physically connects a caption to its columns even next
-        # to free text. A lone token needs independent context beyond a
-        # table-only crop (or a sheet boundary) to establish isolation.
-        margin = left < band.left or right > band.right
-        if len(plain) == 1 and (margin or not in_grid(left - 1) or not in_grid(right + 1)):
+        # to free text. Empty padding inside a crop cannot establish that
+        # a lone token is isolated: both sides of a quote may be missing.
+        if bounded and len(plain) == 1:
             candidates.update(plain)
         return candidates
 
