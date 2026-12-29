@@ -755,6 +755,10 @@ class PhysicalCellIndex:
                 banners = self._banners.get((line.block_id, slot.axis_id), ())
                 if local := self._merged_banners.get((line.block_id, slot)):
                     banners += (local,)
+                # Layout may include data above the field names. Keep its
+                # owner and slot, but a later caption cannot apply backwards.
+                if banners and row < slot.header.row:
+                    banners = tuple(u for u in banners if u.location.row <= row)
                 units = tuple(dict.fromkeys(row_units + banners)) if banners else row_units
                 yield Candidate(line.block_id, line.label, slot, units)
 

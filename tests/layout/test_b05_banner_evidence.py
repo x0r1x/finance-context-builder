@@ -74,6 +74,13 @@ def _book(path):
                 if name == "Outside":
                     sheet.write("M7", "Pending review")
 
+        for name, caption in (("Before", "CAD"), ("Ранее", "Единица измерения: CAD")):
+            sheet = book.add_worksheet(name)
+            sheet.write_row("R10", ["Курс CAD/JPY", 175.06])
+            sheet.write_row("R12", [caption, "North", "South", "West", "East"])
+            for i, label in enumerate(["Сырьё", "ФОТ", "Логистика", "Страховка", "Резерв"]):
+                sheet.write_row(12 + i, 17, [label, 17 + i, 18 + i, 25 + i, 28 + i])
+
         for name, left, right in (("Direct", "USD", "EUR"), ("Swap", "EUR", "USD"),
                                   ("Equal", "USD", "USD")):
             sheet = book.add_worksheet(name)
@@ -185,6 +192,20 @@ def test_own_value_headings_do_not_count_as_external_evidence(read, size, kind, 
     for ranges in [("G7:I12",), ("F7", "H7:I7", "F8:I12")]:
         _, idx = read(name, *ranges)
         assert idx.at("I8").owners[0].units == ()
+
+
+@pytest.mark.parametrize(("name", "text"), [("Before", "CAD"), ("Ранее", "Единица измерения: CAD")])
+def test_later_heading_does_not_supply_a_unit_to_an_earlier_quote(read, name, text):
+    for ranges in [("A1:XFD17",), ("R10:V17",), ("S10", "R12:V17")]:
+        _, idx = read(name, *ranges)
+        quote, amount = idx.at("S10"), idx.at("S13")
+        earlier, = quote.owners
+        later, = amount.owners
+        assert (quote.cached_value, amount.cached_value) == ("175.06", "17")
+        assert earlier.block_id == later.block_id
+        assert earlier.axis.header.addr == later.axis.header.addr == "S12"
+        assert _sources(earlier) == []
+        assert _sources(later) == [("R12", text, None)]
 
 
 @pytest.mark.parametrize(("name", "left", "right"), [
