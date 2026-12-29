@@ -90,17 +90,12 @@ class Measure:
     kind: str | None = None
     currency: str | None = None
     per: str | None = None
-
-    @property
-    def scale(self):
-        # Explicit denomination of the two money captions in these fixtures.
-        if self.caption in ("млн руб.", "USD m"):
-            return "m"
-        return "unit" if self.currency else None
+    # A currency alone supplies no evidence of the stored denomination.
+    scale: str | None = None
 
     @property
     def factor(self):
-        return {None: None, "unit": 1, "m": 1_000_000}[self.scale]
+        return {None: None, "unit": 1, "m": 1_000_000, "bn": 1_000_000_000}[self.scale]
 
     def normalize(self, value):
         if value is None:
@@ -124,6 +119,8 @@ class Axis:
     unit_col: str
     columns: tuple[str, ...]
     grain: str | None = "year"
+    # Some legacy controls require a unit role but no repeated caption on each row.
+    require_unit_header: bool = True
 
 
 def column(name: str) -> int:
@@ -137,7 +134,7 @@ def address(col: int, row: int) -> str:
 
 PLAN = Axis("План", 2, "A", "B", ("C", "D", "E"))
 LATER = Axis("План", 14, "A", "D", ("E", "F", "G"))
-DEPOT = Axis("Depot", 2, "A", "B", ("C", "D", "E"))
+DEPOT = Axis("Depot", 2, "A", "B", ("C", "D", "E"), require_unit_header=False)
 
 # Manual annotations by local table and physical row. Never infer from another row,
 # a matching number, the builder's hints, or the appearance of a number format.
@@ -154,7 +151,7 @@ ROWS = {
     (LATER, 17): Measure("тыс. м", "thousand metres"),
     (LATER, 18): Measure("руб./USD", "RUB per USD", "ratio"),
     (DEPOT, 3): Measure("MWh", "megawatt hours", "count"),
-    (DEPOT, 4): Measure("EUR per pallet", "handling price", "price", "EUR", "pallet"),
+    (DEPOT, 4): Measure("EUR per pallet", "handling price", "price", "EUR", "pallet", scale="unit"),
     (DEPOT, 5): Measure("pieces", "pieces"),
 }
 
@@ -211,9 +208,9 @@ def port_sample(name):
                 values = [17] * width
                 if name in ("million", "numbers") and row == 8:
                     if unit == "F":
-                        measure = Measure("млн руб.", "million roubles", "money", "RUB")
+                        measure = Measure("млн руб.", "million roubles", "money", "RUB", scale="m")
                     else:
-                        measure = Measure("USD m", "million dollars", "money", "USD")
+                        measure = Measure("USD m", "million dollars", "money", "USD", scale="m")
                     values = [17, -2.125, 0, 0.000001, 1.003][:width]
                 if name == "numbers" and row == 9:
                     measure = Measure(None, None)
@@ -230,7 +227,10 @@ def port_sample(name):
 
 def transit_sample():
     """Seven nonuniform years. The entire money row is outside the first 48 points."""
-    axis = Axis("Transit", 11, "AB", "AC", ("AD", "AE", "AF", "AG", "AH", "AI", "AJ"), grain=None)
+    axis = Axis(
+        "Transit", 11, "AB", "AC", ("AD", "AE", "AF", "AG", "AH", "AI", "AJ"),
+        grain=None, require_unit_header=False,
+    )
     data = BytesIO()
     rows = {}
     with xlsxwriter.Workbook(data, {"in_memory": True}) as book:
@@ -243,11 +243,89 @@ def transit_sample():
         sheet.write_row(
             "AB19", ["Cargo charges", "USD m", -0.000001, 0, 0.125, 17, 2.001, None, 17],
         )
-        rows[axis, 19] = Measure("USD m", "million dollars", "money", "USD")
+        rows[axis, 19] = Measure("USD m", "million dollars", "money", "USD", scale="m")
+    return data.getvalue(), rows
+
+
+def flights(regular):
+    """Equal labels on two sheets. An irregular sequence has no common cadence."""
+    data = BytesIO()
+    rows = {}
+    years = list(range(2033, 2039)) if regular else [2021, 2022, 2023, 2025, 2027, 2030]
+    grain = "year" if regular else None
+    tables = (
+        (Axis("Рейс", 3, "AD", "AE", ("AF", "AG", "AH", "AI", "AJ", "AK"), grain),
+         "Показатель", "Ед. изм.", "Энергия", 4),
+        (Axis("Freight", 3, "AJ", "AK", ("AL", "AM", "AN", "AO", "AP", "AQ"), grain,
+              require_unit_header=False),
+         "Metric", "Unit", "Energy", 5),
+    )
+    with xlsxwriter.Workbook(data, {"in_memory": True}) as book:
+        book.set_properties({"created": datetime(2024, 1, 1)})
+        for axis, label, unit, metric, count in tables:
+            sheet = book.add_worksheet(axis.sheet)
+            sheet.write_row(f"{axis.label_col}3", [label, unit, *years])
+            for row in range(4, 4 + count):
+                sheet.write_row(f"{axis.label_col}{row}", [f"{metric} {row}", "MWh", *([17] * 6)])
+                rows[axis, row] = Measure("MWh", "energy", "count")
+    return data.getvalue(), rows
+
+
+def unit_headings(name):
+    # Here each caption is mandatory, irrespective of recognition or spelling.
+    variants = {
+        "header": [("База", "Ед. Изм.")],
+        "pipe": [("База|West", "Ед. Изм.")],
+        "case": [("Север", "ЕД. ИЗМ."), ("Юг", "ед. изм."), ("Dock", "Unit of measure")],
+        "short": [("Gate", "Unit"), ("Pier", "Units"), ("Port", "UNIT")],
+    }
+    data = BytesIO()
+    rows = {}
+    with xlsxwriter.Workbook(data, {"in_memory": True}) as book:
+        book.set_properties({"created": datetime(2024, 1, 1)})
+        for title, caption in variants[name]:
+            axis = Axis(title, 3, "Y", "Z", ("AA", "AB", "AC"))
+            sheet = book.add_worksheet(title)
+            label, metric = ("Metric", "Energy") if title.isascii() else ("Показатель", "Энергия")
+            sheet.write_row("Y3", [label, caption, 2024, 2025, 2026])
+            for row in range(4, 7):
+                sheet.write_row(f"Y{row}", [f"{metric} {row}", "MWh", 17, 17, 17])
+                rows[axis, row] = Measure("MWh", "energy", "count")
+    return data.getvalue(), rows
+
+
+def cash_sample(precision):
+    """Each denomination occurs in the first 24 points and again after point 48."""
+    data = BytesIO()
+    rows = {}
+    axis = Axis("Cash", 3, "Y", "Z", ("AA", "AB", "AC", "AD", "AE", "AF"))
+    measures = (
+        Measure("млн. руб.", "million roubles", "money", "RUB", scale="m"),
+        Measure("USDm", "million dollars", "money", "USD", scale="m"),
+        Measure("млрд руб.", "billion roubles", "money", "RUB", scale="bn"),
+        Measure("USD bn", "billion dollars", "money", "USD", scale="bn"),
+    )
+    with xlsxwriter.Workbook(data, {"in_memory": True}) as book:
+        book.set_properties({"created": datetime(2024, 1, 1)})
+        sheet = book.add_worksheet("Cash")
+        sheet.write_row("Y3", ["Показатель", "Ед. изм.", *range(2021, 2027)])
+        for row, measure in enumerate(measures * 3, start=4):
+            values = [17, -0.125, -1e-6, 0, 1e-6, 1e-5]
+            if precision:
+                measure = Measure("USD m", "million dollars", "money", "USD", scale="m")
+                values = [1e-17, 0.000000123456789123, 0.123456789012345, 17, 0, -1e-17]
+            sheet.write_row(f"Y{row}", [f"Отгрузка {row}", measure.caption, *values])
+            rows[axis, row] = measure
     return data.getvalue(), rows
 
 
 def sample(name):
+    if name in ("flight", "regular"):
+        return flights(name == "regular")
+    if name in ("header", "pipe", "case", "short"):
+        return unit_headings(name)
+    if name in ("money", "precision"):
+        return cash_sample(name == "precision")
     if name == "transit":
         return transit_sample()
     if name in PORT_TABLES:
@@ -260,15 +338,15 @@ def sample(name):
             Axis("Склад", 2, "H", "I", ("J", "K", "L")),
         )
         first_rows = [3]
-        price = Measure("EUR per pallet", "handling price", "price", "EUR", "pallet")
+        price = Measure("EUR per pallet", "handling price", "price", "EUR", "pallet", scale="unit")
     else:
         assert name == "wide"
         axes = (
-            Axis("Warehouse", 7, "D", "E", ("F", "G", "H")),
-            Axis("Warehouse", 7, "Y", "Z", ("AA", "AB", "AC")),
+            Axis("Warehouse", 7, "D", "E", ("F", "G", "H"), require_unit_header=False),
+            Axis("Warehouse", 7, "Y", "Z", ("AA", "AB", "AC"), require_unit_header=False),
         )
         first_rows = [8, 11, 14]
-        price = Measure("USD per crate", "crate price", "price", "USD", "crate")
+        price = Measure("USD per crate", "crate price", "price", "USD", "crate", scale="unit")
     rows = {}
     for axis in axes:
         for n in first_rows:

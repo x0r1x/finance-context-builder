@@ -49,32 +49,55 @@ def physical_years(book, axis):
     return tuple(book.source[axis.sheet, f"{c}{axis.header}"].value for c in axis.columns)
 
 
-def check_markdown(book, ids):
-    """Verify year grids and physical columns in the rendered yearly tables."""
-    text = render_markdown(ContextDocument.model_validate(book.context))
+def calendar_groups(book, axes):
+    """Only regular annual grids in these samples have a shared calendar."""
+    groups = defaultdict(list)
+    for a in axes:
+        key = (a.grain, physical_years(book, a)) if a.grain == "year" else a
+        groups[key].append(a)
+    return groups.values()
+
+
+def check_period(period, year, location):
+    # A bare year may be restated as calendar_year. The fixtures declare
+    # neither interval bounds, period groups nor event flags.
+    assert period.get("calendar_year") in (None, year), (location, "calendar_year", year)
+    for field in ("start_date", "end_date", "group_key"):
+        assert period.get(field) is None, (location, field, year)
+    assert not period.get("flags"), (location, "flags")
+
+
+def check_markdown(book, ids, *, text=None):
+    """Compare complete tables, including the escaped cells of each local grid."""
+    def line(*fields):
+        return "| " + " | ".join(field.replace("|", r"\|") for field in fields) + " |"
+
+    if text is None:
+        text = render_markdown(ContextDocument.model_validate(book.context))
     grid = text.split("## Axes\n", 1)[1].split("\n## ", 1)[0]
-    actual = Counter(
-        tuple(line[2:-2].split(" | ")) for line in grid.splitlines()
-        if line.startswith("| ") and not line.startswith("| ---")
-    )
+    actual = Counter()
+    for table in grid.strip().split("\n\n"):
+        if table.startswith("| "):
+            header, separator, *rows = table.splitlines()
+            actual[header, separator, tuple(sorted(rows))] += 1
     expected = Counter()
-    grouped = defaultdict(list)
-    for axis, axis_id in ids.items():
-        years = physical_years(book, axis)
-        grouped[years].append(axis)
-        section = text.split(f"## {axis.sheet} / `{axis_id}`\n", 1)[1].split("\n## ", 1)[0]
-        header, = (line for line in section.splitlines() if line.startswith("| Label |"))
-        assert header[2:-2].split(" | ")[7:] == [
-            f"{year} ({col})" for year, col in zip(years, axis.columns, strict=True)
-        ], axis
-    for years, axes in grouped.items():
-        if len(axes) == 1:
-            expected[ids[axes[0]], *years] += 1
-        else:
-            expected["Axis", *years] += 1
-            for axis in axes:
-                expected[ids[axis], *axis.columns] += 1
+    for group in calendar_groups(book, ids):
+        a = group[0]
+        years = physical_years(book, a)
+        header = line("Axis" if len(group) > 1 else ids[a], *years)
+        separator = line(*(["---"] * (1 + len(years))))
+        rows = [line(ids[m], *m.columns) for m in group] if len(group) > 1 else []
+        expected[header, separator, tuple(sorted(rows))] += 1
     assert actual == expected, "Markdown calendar"
+
+    for a, axis_id in ids.items():
+        heading = f"## {a.sheet} / `{axis_id}`\n"
+        assert text.count(heading) == 1, a
+        section = text.split(heading)[1].split("\n## ", 1)[0]
+        header, = (row for row in section.splitlines() if row.startswith("| Label |"))
+        assert header[2:-2].split(" | ")[7:] == [
+            f"{y} ({c})" for y, c in zip(physical_years(book, a), a.columns, strict=True)
+        ], a
 
 
 def check_header(book, axis, col, period):
@@ -106,23 +129,23 @@ def check_axes(book: Publication, axes: set[Axis]):
     catalog = unique(book.catalog["axes"], lambda a: a["id"])
     context = unique(book.context["axes"], lambda a: a["id"])
     assert layout.keys() == catalog.keys() == context.keys()
-    calendars = {i: physical_years(book, a) for a, i in ids.items()}
+    for group in calendar_groups(book, axes):
+        members = {ids[a] for a in group}
+        roots = {context[i]["timeline_id"] for i in members}
+        assert len(roots) == 1 and roots <= members, ("foreign calendar", members, roots)
     for a, axis_id in ids.items():
         sheet, axis = layout[axis_id]
         assert sheet == catalog[axis_id]["sheet"] == a.sheet
         assert axis["header_row"] == a.header
-        years = list(calendars[axis_id])
-        canonical = context[axis_id]["timeline_id"]
-        assert canonical in calendars and calendars[canonical] == calendars[axis_id], (
-            "foreign calendar", a, canonical,
-        )
-        assert context[canonical]["timeline_id"] == canonical
+        years = list(physical_years(book, a))
         for col in (a.label_col, a.unit_col):
             check_header(book, a, col, None)
         for doc in (axis, context[axis_id], catalog[axis_id]):
             assert doc["grain"] == a.grain, a
             periods = doc["periods"]
             assert [p["period_key"] for p in periods] == years, a
+            for period, year in zip(periods, years, strict=True):
+                check_period(period, year, a)
             if doc is not catalog[axis_id]:
                 assert [p["col"] for p in periods] == list(map(column, a.columns)), a
                 assert [p["text"] for p in periods] == years, a
@@ -156,6 +179,7 @@ def check_blocks(book, ids):
         assert len(axis["headers"]) == len(a.columns)
         for c, h in zip(a.columns, axis["headers"], strict=True):
             year = book.source[sheet, f"{c}{a.header}"].value
+            check_period(h, year, (sheet, c, a.header))
             assert (h["col"], h["period_key"], h["text"], h["kind"]) == (
                 column(c), year, year, "period",
             )
@@ -199,11 +223,12 @@ def check_binding(book, p, owner, layout, row):
         assert (cell["col"], cell["role"]) == (column(a.unit_col), "unit"), (key, stage)
         if stage == "context":
             assert (cell["addr"], cell["cached_value"]) == (key[1], p.measure.caption), key
-        # English "Unit" may be implicit. The explicit Russian header is required.
-        if cell["header"] is None and header == "Ед. изм.":
-            raise AssertionError((key, stage, "missing unit header"))
-        if cell["header"] not in (None, header):
+        if a.require_unit_header:
+            assert cell.get("header") is not None, (key, stage, "missing unit header", header)
+        if cell.get("header") not in (None, header):
             problems.append(f"{key} {stage}: header {cell['header']!r} instead of {header!r}")
+    if layout["cells"]:
+        assert layout["cells"][0].get("header") == row["cells"][0].get("header"), key
     return problems
 
 
@@ -226,7 +251,11 @@ def check_row(points, axis_id, layout, row, catalog):
     for projection in (row, series):
         assert projection["values"] == [x.value for x in points], p
         assert projection["value_statuses"] == [x.status for x in points], p
-        assert projection["normalized_values"] == [x.normalized for x in points], p
+        assert len(projection["normalized_values"]) == len(points), p
+        for point, amount in zip(points, projection["normalized_values"], strict=True):
+            assert amount == point.normalized, (
+                "Context", point.axis.sheet, point.addr, point.value, amount, point.normalized,
+            )
 
 
 def check_response(doc, points, ids, owners, limit):
@@ -241,6 +270,7 @@ def check_response(doc, points, ids, owners, limit):
         p = expected.pop(key)
         m = p.measure
         assert item["timeline"]["axis_id"] == ids[p.axis], key
+        check_period(item["timeline"], p.year, key)
         assert item["row_key"] == owners[p.axis, p.row], key
         assert item["label"] == p.label and item["period_id"] == p.year, key
         assert (item["value"], item["value_status"]) == (p.value, p.status), key
@@ -281,25 +311,39 @@ def check_projections(book: Publication):
             assert (node["row_key"], node["period_id"]) == (owner, p.year), p
 
     direct = check_response(book.direct, book.expected, ids, owners, len(book.expected))
-    for doc, limit in ((book.limited, 24), (book.full, 48)):
+    assert book.limited_query.keys() == {"row_key"}
+    assert book.full_query.keys() == {"row_key", "limit"} and book.full_query["limit"] == ["48"]
+    for query, doc, limit in (
+        (book.limited_query, book.limited, 24), (book.full_query, book.full, 48),
+    ):
+        assert Counter(query["row_key"]) == Counter(owners.values())
         assert check_response(doc, book.expected, ids, owners, limit) == direct[:limit]
     if len(direct) <= 48:
-        assert book.full == book.direct
+        assert not book.batches and book.full == book.direct
     else:
-        # Reassemble actual HTTP items. A list of requested keys alone cannot
-        # prove coverage, particularly when one row spans multiple requests.
-        combined = []
-        for keys, doc in book.batches:
-            items = doc["observations"]
-            assert not doc["truncated"] and len(items) <= 48
-            assert len(set(keys)) == len(keys) and set(keys) <= catalog.keys()
-            assert all(item["row_key"] in keys for item in items)
-            combined.extend(items)
-        check_response(
-            {"observations": combined, "truncated": False},
-            book.expected, ids, owners, len(book.expected),
-        )
+        check_batches(book, ids, owners)
     return issues
+
+
+def check_batches(book, ids, owners):
+    """Validate each requested subset first, then the union of actual addresses."""
+    received = Counter()
+    for query, doc in book.batches:
+        assert {"row_key", "limit"} <= query.keys() <= {"row_key", "period_id", "limit"}
+        assert query["limit"] == ["48"] and not doc["truncated"], query
+        keys = query["row_key"]
+        assert keys and len(set(keys)) == len(keys) and set(keys) <= set(owners.values())
+        years = query.get("period_id")
+        if years is not None:
+            assert years and len(set(years)) == len(years)
+            assert set(years) <= {p.year for p in book.expected}
+        selected = [
+            p for p in book.expected
+            if owners[p.axis, p.row] in keys and (years is None or p.year in years)
+        ]
+        items = check_response(doc, selected, ids, owners, 48)
+        received.update((o["source"]["sheet"], o["source"]["cell"]) for o in items)
+    assert received == Counter((p.axis.sheet, p.addr) for p in book.expected)
 
 
 def check_complete(book):

@@ -41,7 +41,9 @@ class Publication:
     limited: dict
     full: dict
     traces: dict
-    batches: list[tuple[list[str], dict]]
+    limited_query: dict
+    full_query: dict
+    batches: list[tuple[dict, dict]]
 
 
 def observation_batches(get, keys, expected):
@@ -51,14 +53,12 @@ def observation_batches(get, keys, expected):
         size = 48 // width
         for start in range(0, len(keys), size):
             selected = keys[start:start + size]
-            yield selected, get("observations", row_key=selected, limit=48)
+            yield get(row_key=selected, limit=48)
     else:
         years = sorted({p.year for p in expected})
         for key in keys:
             for start in range(0, len(years), 48):
-                yield [key], get(
-                    "observations", row_key=[key], period_id=years[start:start + 48], limit=48,
-                )
+                yield get(row_key=[key], period_id=years[start:start + 48], limit=48)
 
 
 def publish(
@@ -101,9 +101,20 @@ def publish(
         catalog = get("catalog")
         # Use opaque keys only as selectors. Expectations predate the pipeline run.
         keys = [r["row_key"] for r in catalog["rows"]]
-        limited = get("observations", row_key=keys)
-        full = get("observations", row_key=keys, limit=48)
-        batches = list(observation_batches(get, keys, expected)) if len(expected) > 48 else []
+
+        def observations(**params):
+            response = client.get(f"/v1/context-jobs/{job}/observations", params=params)
+            response.raise_for_status()
+            sent = response.request.url.params
+            # Preserve repeated selectors from the actual request, including period_id.
+            query = {key: sent.get_list(key) for key in sent}
+            return query, response.json()
+
+        limited_query, limited = observations(row_key=keys)
+        full_query, full = observations(row_key=keys, limit=48)
+        batches = []
+        if len(expected) > 48:
+            batches = list(observation_batches(observations, keys, expected))
         addresses = {
             (a.sheet, f"{col}{row}") for a, row in rows for col in (a.label_col, a.unit_col)
         }
@@ -127,5 +138,6 @@ def publish(
         by_address(shared / "ir/cells.parquet"),
         json.loads((shared / "layout/layout.json").read_bytes()),
         by_address(dest / "graph/index.parquet"), context,
-        direct.model_dump(mode="json", by_alias=True), catalog, limited, full, traces, batches,
+        direct.model_dump(mode="json", by_alias=True), catalog, limited, full, traces,
+        limited_query, full_query, batches,
     )

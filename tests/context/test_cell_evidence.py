@@ -138,11 +138,7 @@ def test_session_from_environment_and_wrong_reader(tmp_path, monkeypatch, stream
         assert other.get(f"/v1/context-jobs/{job.name}/context.json").status_code == 404
 
 
-def test_opaque_keys_can_change_without_changing_meaning(tables):
-    book = deepcopy(tables)
-    tokens = [r["row_key"] for r in book.catalog["rows"]] + [a["id"] for a in book.context["axes"]]
-    mapping = {token: f"opaque-{i}" for i, token in enumerate(tokens)}
-
+def rename_keys(book, mapping):
     def rename(obj):
         if isinstance(obj, dict):
             return {k: rename(v) for k, v in obj.items()}
@@ -152,10 +148,37 @@ def test_opaque_keys_can_change_without_changing_meaning(tables):
 
     # Relabel only the outputs. OOXML and manual annotations remain untouched.
     for name in ("context", "catalog", "index", "layout", "traces", "direct", "limited",
-                 "full", "batches"):
+                 "full", "limited_query", "full_query", "batches"):
         setattr(book, name, rename(getattr(book, name)))
+
+
+def test_opaque_keys_can_change_without_changing_meaning(tables):
+    book = deepcopy(tables)
+    tokens = [r["row_key"] for r in book.catalog["rows"]] + [a["id"] for a in book.context["axes"]]
+    rename_keys(book, {token: f"opaque-{i}" for i, token in enumerate(tokens)})
     assert book.catalog["rows"][0]["row_key"] == "opaque-0"
     check_complete(book)
+
+
+def change_catalog_year(book):
+    # Locate both observations from the annotated physical tables, regardless
+    # of the order of either catalog axes or returned observations.
+    left, right = dict.fromkeys(p.axis for p in book.expected)
+    ids = check_axes(book, {left, right})
+    axis, = (a for a in book.catalog["axes"] if a["id"] == ids[left])
+    period = axis["periods"][0]
+    before = period["period_key"]
+    period["period_key"] = book.source[right.sheet, f"{right.columns[0]}{right.header}"].value
+    assert period["period_key"] != before
+
+
+def test_reordered_catalog_year(tables):
+    book = deepcopy(tables)
+    book.catalog["axes"].reverse()
+    check_complete(book)
+    change_catalog_year(book)
+    with pytest.raises(AssertionError):
+        check_complete(book)
 
 
 @pytest.mark.parametrize("change", ["owner", "axis", "year", "label", "duplicate", "missing"])
@@ -171,7 +194,7 @@ def test_same_keys_cannot_hide_changed_evidence(tables, change):
     elif change == "axis":
         left["rows"][0]["series"][0]["axis_id"] = right["axis_ids"][0]
     elif change == "year":
-        book.catalog["axes"][0]["periods"][0]["period_key"] = b["period_id"]
+        change_catalog_year(book)
     elif change == "label":
         left["label_col"] = right["label_col"]
     elif change == "duplicate":
@@ -186,7 +209,8 @@ def test_same_keys_cannot_hide_changed_evidence(tables, change):
 def test_past_z_and_past_http_cap(tables, change):
     book = deepcopy(tables)
     if book.batches:
-        keys, doc = book.batches[-1]
+        query, doc = book.batches[-1]
+        keys = query["row_key"]
     else:
         keys, doc = book.catalog["rows"], book.full
     if change == "tail":
@@ -356,9 +380,15 @@ def test_calendar_swap_reaches_markdown(tables):
         check_markdown(book, ids)
 
 
-def test_shared_calendar_keeps_both_local_grids(tmp_path, stream):
-    book = publish(tmp_path, stream, "shared")
+@pytest.fixture(scope="module")
+def shared(tmp_path_factory, stream):
+    book = publish(tmp_path_factory.mktemp("shared"), stream, "shared")
     check_complete(book)
+    return book
+
+
+def test_shared_calendar_keeps_both_local_grids(shared):
+    book = deepcopy(shared)
     a, b = book.context["axes"]
     assert a["timeline_id"] == b["timeline_id"]
     assert a["id"] != b["id"]
@@ -433,7 +463,7 @@ def test_decimal_lexemes_and_unknown_measure(tmp_path, stream):
 
 
 def test_decimal_precision_does_not_depend_on_float_or_default_context():
-    m = Measure("USD m", "million dollars", "money", "USD")
+    m = Measure("USD m", "million dollars", "money", "USD", scale="m")
     assert m.normalize("-0.000000") == "0"
     assert m.normalize("-1.235E-07") == "-0.1235"
     assert m.normalize("12345678901234567890123456789.012345") == (
@@ -496,6 +526,30 @@ def test_foreign_header_binding_reaches_trace(tmp_path, stream):
         check_complete(book)
 
 
+def check_split_requests(book):
+    for batch, offset, first, last in ((0, 0, "AA7", "BW7"), (4, -1, "BV9", "BW9")):
+        broken = deepcopy(book)
+        (q1, d1), (q2, d2) = broken.batches[batch:batch + 2]
+        assert q1["row_key"] == q2["row_key"]
+        a, b = d1["observations"], d2["observations"]
+        assert a[offset]["source"]["cell"] == first and b[0]["source"]["cell"] == last
+        assert a[offset]["period_id"] in q1["period_id"]
+        assert b[0]["period_id"] == "2075" and q2["period_id"] == ["2075"]
+        a[offset], b[0] = b[0], a[offset]
+        with pytest.raises(AssertionError, match="foreign observation"):
+            check_complete(broken)
+
+    # Each individual request and response still agree here. Only their union is wrong.
+    for change in ("omitted", "repeated"):
+        broken = deepcopy(book)
+        if change == "omitted":
+            broken.batches.pop()
+        else:
+            broken.batches.append(broken.batches[-1])
+        with pytest.raises(AssertionError):
+            check_complete(broken)
+
+
 @pytest.mark.parametrize("name,total", [("six", 24), ("large", 56), ("mixed", 53), ("long", 147)])
 def test_http_coverage_at_different_widths(tmp_path, stream, name, total):
     book = publish(tmp_path, stream, name, f"check-{name}")
@@ -517,6 +571,7 @@ def test_http_coverage_at_different_widths(tmp_path, stream, name, total):
                 assert item_at(book.full, "Порт", addr)["value_status"] == "empty"
         else:
             assert item_at(tail, "Порт", "BW9")["period_id"] == "2075"
+            check_split_requests(book)
         for change in ("omission", "duplicate", "truncated"):
             broken = deepcopy(book)
             last = broken.batches[-1][1]
@@ -559,4 +614,174 @@ def test_irregular_calendar_and_money_beyond_cap(tmp_path, stream):
     item["unit"]["scale"] = "unit"
     item["scale_factor"] = 1
     with pytest.raises(AssertionError):
+        check_complete(book)
+
+
+@pytest.mark.parametrize("representative", ["G", "AA"])
+@pytest.mark.parametrize("layer", [
+    "layout", "context", "catalog", "direct", "limited", "full", "synchronized", "year",
+])
+def test_shared_dates_belong_to_each_physical_period(shared, representative, layer):
+    book = deepcopy(shared)
+    ids = check_axes(book, {p.axis for p in book.expected})
+    by_col = {a.columns[0]: i for a, i in ids.items()}
+    sheet, = book.layout["sheets"]
+    for axis in book.context["axes"]:
+        axis["timeline_id"] = by_col[representative]
+    for block in sheet["blocks"]:
+        block["timeline_ids"] = [by_col[representative]]
+    check_complete(book)
+
+    def period(doc):
+        axis, = (a for a in doc["axes"] if a["id"] == by_col["AA"])
+        p = axis["periods"][0]
+        assert p["period_key"] == "2027"
+        return p
+
+    if layer == "year":
+        target = period(book.context)
+        target["calendar_year"] = "2027"
+        check_complete(book)
+        target["calendar_year"] = "2091"
+    else:
+        dates = {"start_date": "2091-01-01", "end_date": "2091-12-31"}
+        for name, doc in (("layout", sheet), ("context", book.context), ("catalog", book.catalog)):
+            if layer in (name, "synchronized"):
+                period(doc).update(dates)
+        for name in ("direct", "limited", "full"):
+            if layer in (name, "synchronized"):
+                for row in range(7, 10):
+                    item = item_at(getattr(book, name), "Порт", f"AA{row}")
+                    assert item["period_id"] == "2027"
+                    item["timeline"].update(dates)
+    with pytest.raises(AssertionError, match="calendar_year|start_date"):
+        check_complete(book)
+
+
+@pytest.mark.parametrize("name", ["flight", "regular"])
+def test_cross_sheet_grids_require_a_common_cadence(tmp_path, stream, name):
+    book = publish(tmp_path, stream, name)
+    check_complete(book)
+    assert len(book.expected) == 54
+    ids = check_axes(book, {p.axis for p in book.expected})
+    axes = {a["sheet"]: a for a in book.context["axes"]}
+    left, right = axes["Рейс"], axes["Freight"]
+    assert (left["timeline_id"] == right["timeline_id"]) == (name == "regular")
+    end = item_at(book.batches[-1][1], "Freight", "AQ8")
+    assert end["period_id"] == ("2038" if name == "regular" else "2030")
+
+    for sheet in book.layout["sheets"]:
+        axis = axes[sheet["name"]]
+        root = left["id"] if name == "flight" else axis["id"]
+        axis["timeline_id"] = root
+        sheet["blocks"][0]["timeline_ids"] = [root]
+    with pytest.raises(AssertionError, match="foreign calendar"):
+        check_complete(book)
+    with pytest.raises(AssertionError, match="Markdown calendar"):
+        check_markdown(book, ids)
+
+
+@pytest.mark.parametrize("name", ["header", "pipe", "case"])
+def test_mandatory_captions_and_escaped_axes(tmp_path, stream, name):
+    book = publish(tmp_path, stream, name)
+    check_complete(book)
+    if name == "pipe":
+        axis, = book.context["axes"]
+        assert axis["sheet"] == "База|West"
+        rename_keys(book, {axis["id"]: "port|B"})
+        check_complete(book)
+        ids = check_axes(book, {p.axis for p in book.expected})
+        text = render_markdown(ContextDocument.model_validate(book.context))
+        assert r"| port\|B | 2024 |" in text
+        wrong = text.replace(r"| port\|B | 2024 |", r"| port\|B | 2091 |")
+        with pytest.raises(AssertionError, match="Markdown calendar"):
+            check_markdown(book, ids, text=wrong)
+    for sheet in book.layout["sheets"]:
+        broken = deepcopy(book)
+        title = sheet["name"]
+        layout, = (s for s in broken.layout["sheets"] if s["name"] == title)
+        context, = (b for b in broken.context["blocks"] if b["sheet"] == title)
+        for block in (layout["blocks"][0], context):
+            cell, = block["rows"][0]["cells"]
+            assert cell["col"] == 26 and cell["header"] == book.source[title, "Z3"].value
+            cell["header"] = None
+        with pytest.raises(AssertionError, match="missing unit header"):
+            check_complete(broken)
+
+
+def test_scale_is_independent_of_currency_and_caption():
+    assert Measure("USD", "currency only", "money", "USD").factor is None
+    assert Measure("ящ./смену", "unknown").factor is None
+    assert Measure("USD m", "unverified").normalize("1E-06") == "0.000001"
+    explicit = Measure("€ millions", "million euros", "money", "EUR", scale="m")
+    assert explicit.normalize("1E-06") == "1"
+    assert explicit.normalize("-1.25E+2") == "-125000000"
+
+
+@pytest.fixture(scope="module")
+def cash(tmp_path_factory, stream):
+    book = publish(tmp_path_factory.mktemp("cash"), stream, "money")
+    check_complete(book)
+    return book
+
+
+@pytest.mark.parametrize("row,caption,currency,scale,factor", [
+    (4, "млн. руб.", "RUB", "m", 1_000_000),
+    (5, "USDm", "USD", "m", 1_000_000),
+    (6, "млрд руб.", "RUB", "bn", 1_000_000_000),
+    (7, "USD bn", "USD", "bn", 1_000_000_000),
+])
+def test_explicit_orders_of_magnitude(cash, row, caption, currency, scale, factor):
+    values = {
+        "m": ["17000000", "-125000", "-1", "0", "1", "10"],
+        "bn": ["17000000000", "-125000000", "-1000", "0", "1000", "10000"],
+    }
+    for n, doc in ((row, cash.limited), (row + 8, cash.batches[-1][1])):
+        assert cash.source["Cash", f"Z{n}"].value == caption
+        actual = row_at(cash, "Cash", n, 25)
+        assert actual["values"] == ["17", "-0.125", "-1E-06", "0", "1E-06", "1E-05"]
+        assert actual["normalized_values"] == values[scale]
+        first = item_at(doc, "Cash", f"AA{n}")
+        assert first["unit"] == {"kind": "money", "currency": currency, "scale": scale}
+        assert first["scale_factor"] == factor
+
+
+@pytest.mark.parametrize("layer", [
+    "row", "series", "catalog", "direct", "limited", "full", "batches", "tail", "all",
+])
+def test_downgrade_money_including_batches(cash, layer):
+    book = deepcopy(cash)
+    # Changing the scale also changes the canonical decimal spelling of exponents.
+    unit = Measure(None, None, scale="unit")
+    for row in book.context["blocks"][0]["rows"]:
+        if layer in ("row", "all"):
+            row["hints"]["scale"] = "unit"
+            row["scale_factor"] = 1
+            row["normalized_values"] = [unit.normalize(v) for v in row["values"]]
+        if layer in ("series", "all"):
+            series, = row["series"]
+            series["normalized_values"] = [unit.normalize(v) for v in series["values"]]
+    if layer in ("catalog", "all"):
+        for entry in book.catalog["rows"]:
+            entry["hints"]["scale"] = "unit"
+    docs = [("direct", book.direct), ("limited", book.limited), ("full", book.full)]
+    docs.extend(("batches", doc) for _, doc in book.batches)
+    for name, doc in docs:
+        if layer in (name, "all") or (layer == "tail" and doc is book.batches[-1][1]):
+            for item in doc["observations"]:
+                item["unit"]["scale"] = "unit"
+                item["scale_factor"] = 1
+                item["normalized_value"] = unit.normalize(item["value"])
+    if layer in ("batches", "tail", "all"):
+        assert item_at(book.batches[-1][1], "Cash", "AA12")["normalized_value"] == "17"
+    with pytest.raises(AssertionError):
+        check_complete(book)
+
+
+def test_only_the_last_http_period_has_a_foreign_end_date(cash):
+    book = deepcopy(cash)
+    item = item_at(book.batches[-1][1], "Cash", "AF15")
+    assert item["period_id"] == "2026"
+    item["timeline"]["end_date"] = "2037-12-31"
+    with pytest.raises(AssertionError, match="end_date"):
         check_complete(book)
