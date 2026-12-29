@@ -10,22 +10,24 @@ MAX_ADDRESS_DIGITS = 255
 _SHEET = re.compile(r"(?<![\w.])[\w.]+!")
 # Match the whole pair for both the scanner and shared-formula shifts. The
 # qualifier on a second axis (E:Ops!G) must move with neither coordinate.
-_AXIS_QUALIFIER = r"((?:'(?:[^']|'')+'|(?:\[[^\]]+\])?[\w.]+)!)?"
+_AXIS_QUALIFIER = r"""((?:'(?:[^']|'')*'|""|(?:\[[^\]]+\])?[\w.]+)!)?"""
 COL_RANGE = re.compile(
     r"(?<![\w.])(\$?)([A-Za-z]{1,3}):" + _AXIS_QUALIFIER + r"(\$?)([A-Za-z]{1,3})(?![\w.(!\[])"
 )
 ROW_RANGE = re.compile(
-    r"(?<![\w.])(\$?)(\d+):" + _AXIS_QUALIFIER + r"(\$?)(\d+)(?![\w.!])"
+    r"(?<![\w.])(\$?)([0-9]+):" + _AXIS_QUALIFIER + r"(\$?)([0-9]+)(?![\w.!])"
 )
 
-_ADDR = re.compile(r"\$?([A-Za-z]+)\$?(\d+)")
+CELL_ADDRESS = re.compile(r"\$?([A-Za-z]+)\$?([0-9]+)")
 # A cell in formula text is not part of a longer token: not after a word character or
 # a dot (`Rate_A1`, `1E5`, `_xlfn.LOG10`), not before one or `(` / `[` (`LOG10(`,
 # `DEC2HEX`, `Table1[`).
-_REF = re.compile(
+# Use the same token in the scanner and shifter. Unicode IGNORECASE also
+# accepts non-column letters in names (for example İ6), but the surrounding
+# word boundaries must remain Unicode-aware.
+CELL_TOKEN = re.compile(
     r"(?<![\w.])"
-    r"(?P<abscol>\$)?(?P<col>[A-Z]{1,3})(?P<absrow>\$)?(?P<row>\d+)(?![\w.(\[])",
-    re.IGNORECASE,
+    r"(?P<abscol>\$)?(?P<col>[A-Za-z]{1,3})(?P<absrow>\$)?(?P<row>[0-9]+)(?![\w.(\[])"
 )
 
 
@@ -61,7 +63,7 @@ def index_to_col(n: int) -> str:
 
 
 def parse_addr(addr: str) -> tuple[int, int]:
-    match = _ADDR.fullmatch(addr)
+    match = CELL_ADDRESS.fullmatch(addr)
     if match is None:
         raise ValueError(addr)
     return col_to_index(match.group(1)), int(match.group(2))
@@ -94,7 +96,7 @@ def is_derived_addr(addr: str, col: int, row: int) -> bool:
     if len(addr) <= width or not addr.startswith(letters):
         return False
     tail = addr[width:]
-    if not tail.isdigit() or (len(tail) > 1 and tail[0] == "0"):
+    if not tail.isascii() or not tail.isdigit() or (len(tail) > 1 and tail[0] == "0"):
         return False
     return int(tail) == row
 
@@ -148,7 +150,7 @@ def shift_formula(formula: str, from_col: int, from_row: int, to_col: int, to_ro
             out.append(start + ":" + (rows.group(3) or "") + end)
             i = rows.end()
             continue
-        match = _REF.match(formula, i)
+        match = CELL_TOKEN.match(formula, i)
         if match is None:
             out.append(ch)
             i += 1

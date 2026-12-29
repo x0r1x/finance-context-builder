@@ -4,7 +4,14 @@ import re
 from dataclasses import dataclass
 from typing import Any
 
-from finance_context.excel.a1 import COL_RANGE, MAX_ADDRESS_DIGITS, ROW_RANGE, col_to_index, in_grid
+from finance_context.excel.a1 import (
+    CELL_TOKEN,
+    COL_RANGE,
+    MAX_ADDRESS_DIGITS,
+    ROW_RANGE,
+    col_to_index,
+    in_grid,
+)
 from finance_context.formulas.bounds import FormulaLimit
 
 _ERRORS = (
@@ -17,11 +24,6 @@ _ERRORS = (
     "#N/A",
     "#REF!",
 )
-
-
-# Up to three column letters and nothing word-like after the row: `LOG10(`, `DEC2HEX`
-# and `Table1[` are not cells. `in_grid` then drops `Rate1` and `XFE1`.
-_CELL_BODY = re.compile(r"(\$?)([A-Za-z]{1,3})(\$?)(\d+)(?![\w.(\[])")
 
 
 _UNQUOTED_SHEET = re.compile(r"[^\W\d][\w.]*!")
@@ -50,7 +52,7 @@ def _tokenize(text: str, decimal: str, sep: str) -> list[Token]:
         if ch.isspace():
             i += 1
             continue
-        if ch == '"':
+        if ch == '"' and not text.startswith('""!', i):
             value, i = _scan_string(text, i)
             tokens.append(Token("STRING", value, i))
             continue
@@ -72,7 +74,7 @@ def _tokenize(text: str, decimal: str, sep: str) -> list[Token]:
             value, i = _scan_number(text, i, decimal)
             tokens.append(Token("NUMBER", value, i))
             continue
-        if ch in "'[$" or ch.isalpha() or ch == "_":
+        if ch in "\"'[$" or ch.isalpha() or ch == "_":
             scanned = _scan_reference(text, i)
             if scanned is not None:
                 node, j = scanned
@@ -176,7 +178,7 @@ def _scan_reference(text: str, i: int) -> tuple[dict[str, Any], int] | None:
     # Classify before falling back to a name: [2]!XFE6 can be a workbook
     # name, but [2]!XFD6 is a coordinate missing its sheet, even without $.
     body = _scan_range_body(text, j)
-    if body is not None and not sheet:
+    if body is not None and external and not sheet:
         raise FormulaSyntaxError("coordinate requires a sheet")
     if body is None:
         if deleted := _scan_deleted_ref(text, j):
@@ -187,7 +189,9 @@ def _scan_reference(text: str, i: int) -> tuple[dict[str, Any], int] | None:
     node, end = body
     if external:
         node["external"] = external
-    if sheet:
+    # An explicitly empty local qualifier must survive until edge collection.
+    # A book-only external name ([2]!Rate) has no sheet by design.
+    if sheet or not external:
         node["sheet"] = sheet
     return node, end
 
@@ -198,6 +202,10 @@ def _qualifier(text: str, i: int) -> tuple[str | None, str, int] | None:
         return None
     if text[i] == "'":
         return _quoted_qualifier(text, i)
+    # The empty string followed by ! is also a malformed qualifier.
+    # Keep it local to this operand, without interpreting quoted text as a sheet.
+    if text.startswith('""!', i):
+        return None, "", i + 3
     if text[i] == "[":
         close = text.find("]", i)
         if close <= i + 1:
@@ -264,18 +272,18 @@ def _scan_deleted_ref(text: str, i: int) -> tuple[dict[str, Any], int] | None:
 def _cell_node(match: re.Match[str]) -> dict[str, Any]:
     return {
         "op": "ref",
-        "col": col_to_index(match.group(2)),
-        "row": int(match.group(4)),
-        "abs_col": match.group(1) == "$",
-        "abs_row": match.group(3) == "$",
+        "col": col_to_index(match.group("col")),
+        "row": int(match.group("row")),
+        "abs_col": bool(match.group("abscol")),
+        "abs_row": bool(match.group("absrow")),
     }
 
 
 def _grid_cell(text: str, i: int) -> re.Match[str] | None:
-    cell = _CELL_BODY.match(text, i)
-    if cell and len(cell.group(4)) > MAX_ADDRESS_DIGITS:
+    cell = CELL_TOKEN.match(text, i)
+    if cell and len(cell.group("row")) > MAX_ADDRESS_DIGITS:
         raise FormulaLimit("address")
-    if cell and in_grid(col_to_index(cell.group(2)), int(cell.group(4))):
+    if cell and in_grid(col_to_index(cell.group("col")), int(cell.group("row"))):
         return cell
     return None
 
@@ -289,7 +297,7 @@ def _scan_range_body(text: str, i: int) -> tuple[dict[str, Any], int] | None:
             qualifier = _qualifier(text, j + 1)
             k = qualifier[2] if qualifier else j + 1
             cell2 = _grid_cell(text, k)
-            if cell2 is None and _CELL_BODY.match(text, k):
+            if cell2 is None and CELL_TOKEN.match(text, k):
                 raise FormulaLimit("address")
             if cell2:
                 end = _cell_node(cell2)
@@ -327,7 +335,7 @@ def _axis_range(pair: re.Match[str], axis: str) -> dict[str, Any]:
 
 def _qualify_end(end: dict[str, Any], qualifier: tuple[str | None, str, int]) -> None:
     external, sheet, _ = qualifier
-    if not sheet:
+    if external and not sheet:
         raise FormulaSyntaxError("range end requires a sheet")
     end["sheet"] = sheet
     if external:

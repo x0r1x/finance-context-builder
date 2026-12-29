@@ -8,8 +8,9 @@ from contextvars import ContextVar, Token
 from dataclasses import dataclass
 from typing import Any, NamedTuple, Protocol
 
-from finance_context.excel.a1 import col_to_index, format_addr, index_to_col
-from finance_context.formulas.models import Edge, sheet_aliases
+from finance_context.excel.a1 import CELL_ADDRESS, col_to_index, format_addr, index_to_col
+from finance_context.formulas.identifiers import identifier_key, unique_aliases
+from finance_context.formulas.models import Edge
 from finance_context.settings import DEFAULT_RANGE_EXPAND_CAP, DEFAULT_RANGE_NODE_MIN_CELLS
 
 _LOGGER = logging.getLogger("finance_context.pipeline")
@@ -23,9 +24,9 @@ _NODE_MIN: ContextVar[int | None] = ContextVar("finance_range_node_min_cells", d
 _EXCEL_MAX_ROW = 1_048_576
 _EXCEL_MAX_COL = 16_384
 
-_CELL = re.compile(r"^\$?([A-Za-z]+)\$?(\d+)$", re.I)
-_COLS = re.compile(r"^\$?([A-Za-z]+):\$?([A-Za-z]+)$", re.I)
-_ROWS = re.compile(r"^\$?(\d+):\$?(\d+)$")
+_RECTANGLE = re.compile(CELL_ADDRESS.pattern + ":" + CELL_ADDRESS.pattern)
+_COLS = re.compile(r"^\$?([A-Za-z]+):\$?([A-Za-z]+)$")
+_ROWS = re.compile(r"^\$?([0-9]+):\$?([0-9]+)$")
 
 
 def split_sheet_ref(target: str) -> tuple[str, str]:
@@ -42,7 +43,7 @@ def split_sheet_ref(target: str) -> tuple[str, str]:
 
 def _rectangle(body: str) -> tuple[int, int, int, int] | None:
     """Inclusive column/row bounds of a range body, or None when it is not a range."""
-    cells_range = re.fullmatch(r"\$?([A-Za-z]+)\$?(\d+):\$?([A-Za-z]+)\$?(\d+)", body, re.I)
+    cells_range = _RECTANGLE.fullmatch(body)
     if cells_range:
         c1 = col_to_index(cells_range.group(1))
         r1 = int(cells_range.group(2))
@@ -75,7 +76,7 @@ def _rectangle(body: str) -> tuple[int, int, int, int] | None:
 class SheetUsage:
     """Cells that exist on each sheet, as row runs per column.
 
-    Sheet names compare case-insensitively. ``canonical`` maps the lowercase name to
+    Sheet names compare case-insensitively. ``canonical`` maps the case key to
     the spelling stored on the cell, which is the id ``known_nodes`` uses.
     """
 
@@ -85,7 +86,7 @@ class SheetUsage:
     canonical: dict[str, str]
 
     def sheet_name(self, sheet: str) -> str:
-        return self.canonical.get(sheet.lower(), sheet)
+        return self.canonical.get(identifier_key(sheet), sheet)
 
 
 def bind_range_expand_cap(cap: int) -> Token[int | None]:
@@ -138,11 +139,6 @@ def sheet_usage(nodes: Iterable[str]) -> SheetUsage:
     return sheet_usage_spans(spans)
 
 
-def canonical_sheets(names: Iterable[str]) -> dict[str, str]:
-    """Folded lookup for value-source checks on already resolved graph references."""
-    return sheet_aliases(names, str.casefold)
-
-
 def sheet_usage_spans(spans: Iterable[tuple[str, int, int, int]]) -> SheetUsage:
     """Index ``(sheet, col, row_start, row_end)`` runs. Adjacent runs merge."""
     by_col: dict[str, dict[int, list[tuple[int, int]]]] = {}
@@ -155,7 +151,7 @@ def sheet_usage_spans(spans: Iterable[tuple[str, int, int, int]]) -> SheetUsage:
             sheet: {col: _merge_spans(items) for col, items in cols.items()}
             for sheet, cols in by_col.items()
         },
-        canonical=sheet_aliases(by_col),
+        canonical=unique_aliases(by_col),
     )
 
 
@@ -216,7 +212,7 @@ def _node_coord(node: str) -> tuple[str, int, int] | None:
         sheet, body = split_sheet_ref(node)
     except ValueError:
         return None
-    cell = _CELL.fullmatch(body)
+    cell = CELL_ADDRESS.fullmatch(body)
     if cell is None:
         return None
     return sheet, col_to_index(cell.group(1)), int(cell.group(2))
@@ -369,7 +365,7 @@ def expansion_count(target: str, cap: int | None = None, usage: SheetUsage | Non
         sheet, body = split_sheet_ref(target)
     except ValueError:
         return 1
-    if _CELL.fullmatch(body):
+    if CELL_ADDRESS.fullmatch(body):
         return 1
     rect = _rectangle(body)
     if rect is None:
@@ -419,7 +415,7 @@ def expand_range(
     sheet, body = split_sheet_ref(target)
     if usage is not None:
         sheet = usage.sheet_name(sheet)
-    cell = _CELL.fullmatch(body)
+    cell = CELL_ADDRESS.fullmatch(body)
     if cell:
         return [f"{sheet}!{format_addr(col_to_index(cell.group(1)), int(cell.group(2)))}"], False
     rect = _rectangle(body)

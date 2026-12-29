@@ -7,7 +7,14 @@ from typing import Any, NamedTuple
 from finance_context.excel.a1 import format_addr
 from finance_context.formulas.bounds import too_long
 from finance_context.formulas.engine import FormulaEngine
-from finance_context.formulas.models import Edge, SheetNames
+from finance_context.formulas.identifiers import IdentifierIndex, SheetNames
+from finance_context.formulas.models import Edge
+
+
+class _Binding(NamedTuple):
+    scope: str | None
+    name: str
+    formula: str | None  # None means that the spelling cannot identify a unique target.
 
 
 class _Definition(NamedTuple):
@@ -34,37 +41,37 @@ def _has_external_operand(ast: dict[str, Any] | None) -> bool:
 class NameIndex:
     """Workbook names and sheet-local names, built once and reused for every chunk.
 
-    A name on the formula's sheet hides the workbook name. A later definition
-    replaces an earlier one only inside the same scope.
+    A local definition shadows the workbook namespace. An ambiguous match in
+    that scope cannot select either the last definition or a global fallback.
     """
 
     def __init__(
         self, defined_names: list[Any] | None, *, sheets: SheetNames | None = None
     ) -> None:
-        self._local: dict[tuple[str, str], tuple[str, str]] = {}
-        self._workbook: dict[str, str] = {}
         self._engine = FormulaEngine(sheets=sheets)
         self._parsed: dict[tuple[str, str | None], _Definition] = {}
+        self._entries: dict[str | None, dict[str, str | None]] = {}
         for item in defined_names or []:
             fields = _defined_fields(item)
             if fields is None:
                 continue
             name, formula, scope = fields
-            key = name.casefold()
-            if scope:
-                self._local[(scope, key)] = (formula, scope)
-            else:
-                self._workbook[key] = formula
-        self._scopes = sheets or SheetNames(scope for scope, _ in self._local)
+            entries = self._entries.setdefault(scope, {})
+            if entries.setdefault(name, formula) != formula:
+                entries[name] = None
+        self._names = {scope: IdentifierIndex(entries) for scope, entries in self._entries.items()}
+        self._scopes = sheets or SheetNames(scope for scope in self._entries if scope)
 
     def apply(self, edge: Edge) -> str | None:
         """Resolve one edge and retain the reason a definition could not be parsed."""
         if not _is_open_name(edge):
             return
-        found = self._formula(str(edge.target), _source_sheet(edge.source))
+        found = self._binding(str(edge.target), _source_sheet(edge.source))
         if found is None:
             return
-        formula, home = found
+        home, _, formula = found
+        if formula is None:
+            return "ambiguous_name"
         # A bracket or #REF! inside an Excel string is just text. Parse first
         # so every definition goes through the same budgets and tokenization.
         ast, reason, external = self._definition(formula, home)
@@ -79,24 +86,43 @@ class NameIndex:
 
     def operand_stop(self, target: str, source_sheet: str) -> str | None:
         """Check the same one-level definition without constructing a dependency."""
-        found = self._formula(target, source_sheet)
-        return self._definition(*found).reason if found is not None else None
+        found = self._binding(target, source_sheet)
+        if found is None:
+            return None
+        if found.formula is None:
+            return "ambiguous_name"
+        return self._definition(found.formula, found.scope).reason
 
-    def _formula(self, target: str, source_sheet: str) -> tuple[str, str | None] | None:
+    def diagnostic_key(self, target: str, source_sheet: str) -> tuple[str | None, str]:
+        """Deduplicate aliases only after binding to a physical definition."""
+        found = self._binding(target, source_sheet)
+        return (found.scope, found.name) if found else (None, target)
+
+    def _binding(self, target: str, source_sheet: str) -> _Binding | None:
         sheet, qualified, name = target.rpartition("!")
         if not qualified:
             sheet = source_sheet
-        key = name.casefold()
-        if sheet and (scope := self._scopes.resolve(sheet)):
-            local = self._local.get((scope, key))
-            if local is not None:
-                return local
-        if qualified:
+        home = self._scopes.resolve(sheet)
+        if qualified and home is None:
+            if self._scopes.collides(sheet):
+                return _Binding(sheet, name, None)
             return None
-        workbook = self._workbook.get(key)
-        if workbook is not None:
-            return workbook, None
-        return None
+        scopes = (home,) if qualified or home is None else (home, None)
+        collision = None
+        for scope in scopes:
+            index = self._names.get(scope)
+            if index is None:
+                continue
+            spelling = index.resolve(name)
+            if spelling is not None:
+                return _Binding(scope, spelling, self._entries[scope][spelling])
+            if index.ambiguous(name):
+                return _Binding(scope, name, None)
+            # A full-fold collision is not a definition in this scope. A
+            # genuinely matching workbook name can still be visible.
+            if index.collides(name):
+                collision = _Binding(scope, name, None)
+        return collision
 
     def _definition(self, formula: str, home: str | None) -> _Definition:
         if too_long(formula):

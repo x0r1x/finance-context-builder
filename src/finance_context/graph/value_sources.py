@@ -5,8 +5,8 @@ from decimal import Decimal, InvalidOperation
 from pathlib import Path
 
 from finance_context.excel.a1 import format_addr
-from finance_context.formulas.csr import canonical_sheets
 from finance_context.formulas.engine import FormulaEngine
+from finance_context.formulas.identifiers import identifier_key, unique_aliases
 from finance_context.store.fs import cache_columns
 
 _LOGGER = logging.getLogger("finance_context.pipeline")
@@ -16,7 +16,7 @@ def _ref(node: dict, sheet: str, names: dict[str, str]) -> str | None:
     if node['op'] != 'ref' or node.get('external'):
         return None
     name = node.get("sheet") or sheet
-    resolved = names.get(name.casefold(), name)
+    resolved = names.get(identifier_key(name), name)
     return f"{resolved}!{format_addr(node['col'], node['row'])}"
 
 
@@ -143,7 +143,7 @@ def value_sources(
         if ast is None:
             continue
         # Имена берём из уже разрешённых рёбер, в том числе при повторной проверке копии.
-        names = canonical_sheets(ref.rpartition("!")[0] for ref in refs)
+        names = unique_aliases(ref.rpartition("!")[0] for ref in refs)
         target = _copy_ref(ast, sheet, names)
         if target in refs:
             direct[cell] = target

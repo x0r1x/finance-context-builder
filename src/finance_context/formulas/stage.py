@@ -18,13 +18,13 @@ from finance_context.formulas.csr import (
     expand_cell_edges_column_batches,
 )
 from finance_context.formulas.engine import FormulaEngine, shift_parsed
+from finance_context.formulas.identifiers import SheetNames
 from finance_context.formulas.known import KnownNodes
 from finance_context.formulas.models import (
     CompileResult,
     Edge,
     IrCell,
     ParsedFormula,
-    SheetNames,
     ast_json_text,
     cell_parquet_row,
 )
@@ -413,7 +413,7 @@ def _take_cell(
                     ast_json = zlib.compress(ast_json.encode("utf-8"), 1)
                 edges.extend(parsed.edges)
         elif parsed.partial_ast is not None:
-            # Only the conflicting range was suppressed. Keep independent
+            # Only operands with invalid qualifiers were suppressed. Keep independent
             # references and name diagnostics without publishing a partial AST.
             _intern_resolved_edges(parsed, names, pool, stops, sheet_s, addr_s)
             edges.extend(parsed.edges)
@@ -450,19 +450,21 @@ def _intern_resolved_edges(
     addr: str,
 ) -> bool:
     # Resolve in cell order so the diagnostics don't depend on the chunk size.
-    failures: dict[str, tuple[str, str]] = {}
+    failures: dict[tuple[str | None, str], tuple[str, str]] = {}
     for edge in parsed.edges:
         if edge.named and edge.target and (reason := names.apply(edge)):
-            failures.setdefault(parsed.name_key(edge.target), (edge.target, reason))
+            key = names.diagnostic_key(edge.target, sheet)
+            failures.setdefault(key, (edge.target, reason))
         if pool is None:
             continue
         edge.source = pool.setdefault(edge.source, edge.source)
         if edge.target:
             edge.target = pool.setdefault(edge.target, edge.target)
     if parsed.operand_names:
-        for key, target in parsed.operand_names.items():
-            if key not in failures and (reason := names.operand_stop(target, sheet)):
-                failures[key] = (target, reason)
+        for target in parsed.operand_names:
+            if reason := names.operand_stop(target, sheet):
+                key = names.diagnostic_key(target, sheet)
+                failures.setdefault(key, (target, reason))
     for target, reason in failures.values():
         stop = {"sheet": sheet, "addr": addr, "defined_name": target, "reason": reason}
         stops.write(json.dumps(stop, ensure_ascii=False) + "\n")
@@ -599,9 +601,9 @@ def compile_schema_id() -> str:
     # RANGE_NODE_MIN_CELLS decides which ranges compile to one node edge, so IR
     # compiled under another threshold is stale.
     node_min = f"range-node-min={active_range_node_min_cells()}"
-    # Older IR can merge distinct sheets in range endpoints and name scopes,
-    # even on books without shared formulas that can keep their raw tables.
-    payload = "\n".join([*names, "name-edges-4", "range-nodes-4", node_min])
+    # The old index merged distinct names and dropped some sheet aliases.
+    # Reject its IR even if both publisher stage maps are missing.
+    payload = "\n".join([*names, "name-edges-5", "range-nodes-5", node_min])
     return hashlib.sha256(payload.encode()).hexdigest()
 
 

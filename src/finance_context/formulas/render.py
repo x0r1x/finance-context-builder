@@ -4,7 +4,8 @@ from typing import Any
 
 from finance_context.excel.a1 import in_grid, index_to_col
 from finance_context.formulas.bounds import FormulaLimit
-from finance_context.formulas.models import Edge, ParsedFormula, SheetNames
+from finance_context.formulas.identifiers import SheetNames, identifier_key
+from finance_context.formulas.models import Edge, ParsedFormula
 from finance_context.formulas.parse import _canonical_func_name
 from finance_context.formulas.scan import FormulaSyntaxError
 
@@ -75,6 +76,12 @@ def _collect_edges(
     if op in {"unary", "percent"}:
         _collect_edges(node["expr"], current_sheet, source, parsed, suppress=suppress)
         return
+    # Validate before suppressing dynamic operands or defaulting to the
+    # current sheet. Other operands of the expression are still visited.
+    if node.get("sheet") == "" or (op == "range" and node.get("end", {}).get("sheet") == ""):
+        parsed.unparsed = True
+        parsed.reason = "empty_qualifier"
+        return
     if op == "range":
         if node.get("named"):
             parsed.note_operand(node["start_name"])
@@ -128,7 +135,7 @@ def _range_sheet(
         return None
     if node.get("external") or sheets is None:
         # Standalone parsing and external books have no local sheet index.
-        return start if start.lower() == end["sheet"].lower() else None
+        return start if identifier_key(start) == identifier_key(end["sheet"]) else None
     first = sheets.resolve(start)
     return first if first == sheets.resolve(end["sheet"]) else None
 

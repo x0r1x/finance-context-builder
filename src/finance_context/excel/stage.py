@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import hashlib
 import json
 from pathlib import Path
 
@@ -27,19 +28,10 @@ PRESENCE_COLUMNS = (
 
 # A shared member is materialized in raw, before formula IR is compiled.
 # Bump this when the text produced by shift_formula changes.
-_SHARED_FORMULA_VERSION = "qualified-axes-1"
+_SHARED_FORMULA_VERSION = "shared-refs-2"
 
 
-def shared_formulas_need_reparse(cells: pq.ParquetFile, meta: Path) -> bool:
-    """An older writer is harmless if it never expanded a shared formula."""
-    try:
-        data = json.loads(meta.read_bytes())
-    except (OSError, ValueError):
-        return True
-    if not isinstance(data, dict):
-        return True
-    if data.get("shared_formula_version") == _SHARED_FORMULA_VERSION:
-        return False
+def _may_have_shared_formulas(cells: pq.ParquetFile) -> bool:
     # Check all row groups using only the footer. Without proof that shared_si
     # is entirely null, regenerate from the source instead of using stale text.
     if "shared_si" not in cells.schema.names:
@@ -53,13 +45,34 @@ def shared_formulas_need_reparse(cells: pq.ParquetFile, meta: Path) -> bool:
     return False
 
 
+def _cells_digest(path: Path) -> str:
+    with path.open("rb") as stream:
+        return hashlib.file_digest(stream, "sha256").hexdigest()
+
+
+def shared_formulas_need_reparse(cells: pq.ParquetFile, raw: Path) -> bool:
+    """The shift version applies only to the table written by that parser."""
+    try:
+        data = json.loads((raw / "workbook.json").read_bytes())
+        if not isinstance(data, dict):
+            return True
+        if "shared_formula_cells_sha256" not in data:
+            return _may_have_shared_formulas(cells)
+        return (
+            data.get("shared_formula_version") != _SHARED_FORMULA_VERSION
+            or data["shared_formula_cells_sha256"] != _cells_digest(raw / "cells.parquet")
+        )
+    except (OSError, ValueError):
+        return True
+
+
 def parse_workbook(
     source: Path, dest_dir: Path, settings: Settings | None = None
 ) -> WorkbookMeta:
     chosen = settings if isinstance(settings, Settings) else Settings()
     zf = open_xlsx_zip(source, streaming=chosen.parse_streaming)
+    cells_path = dest_dir / "raw" / "cells.parquet"
     if chosen.parse_streaming:
-        cells_path = dest_dir / "raw" / "cells.parquet"
         presence_path = dest_dir / "raw" / "cell_presence.parquet"
         cells = DuckDBBatch(Path(str(cells_path) + ".build.duckdb"), RAW_CELL_TYPES)
         presence = DuckDBBatch(Path(str(presence_path) + ".build.duckdb"), PRESENCE_COLUMNS)
@@ -82,7 +95,7 @@ def parse_workbook(
         finally:
             zf.close()
         write_cells_parquet(
-            dest_dir / "raw" / "cells.parquet",
+            cells_path,
             [cell.model_dump() for cell in cells],
         )
         write_parquet(
@@ -94,9 +107,14 @@ def parse_workbook(
             ],
             row_group_rows=0,
         )
+    payload = meta.model_dump(mode="json")
+    payload["shared_formula_version"] = _SHARED_FORMULA_VERSION
+    with pq.ParquetFile(cells_path) as table:
+        if _may_have_shared_formulas(table):
+            payload["shared_formula_cells_sha256"] = _cells_digest(cells_path)
     write_json(
         dest_dir / "raw" / "workbook.json",
-        {**meta.model_dump(mode="json"), "shared_formula_version": _SHARED_FORMULA_VERSION},
+        payload,
         stream=chosen.json_stream,
     )
     return meta

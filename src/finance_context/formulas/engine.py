@@ -2,7 +2,8 @@ from __future__ import annotations
 
 from finance_context.excel.a1 import format_addr, parse_addr
 from finance_context.formulas.bounds import FormulaLimit, check_ast, too_long
-from finance_context.formulas.models import ParsedFormula, SheetNames
+from finance_context.formulas.identifiers import SheetNames
+from finance_context.formulas.models import ParsedFormula
 from finance_context.formulas.parse import _Parser
 from finance_context.formulas.render import _collect_edges, _render, _shift_ast
 from finance_context.formulas.scan import FormulaSyntaxError as FormulaSyntaxError

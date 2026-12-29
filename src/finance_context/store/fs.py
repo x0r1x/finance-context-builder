@@ -385,7 +385,7 @@ def raw_needs_reparse(raw: Path) -> bool:
     try:
         with pq.ParquetFile(cells) as table:
             if "cache_type" in table.schema.names:
-                return shared_formulas_need_reparse(table, meta)
+                return shared_formulas_need_reparse(table, raw)
     except pa.ArrowInvalid:
         logger.warning("cache_rebuild reason=invalid_raw_schema")
         return True
