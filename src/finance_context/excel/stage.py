@@ -1,6 +1,9 @@
 from __future__ import annotations
 
+import json
 from pathlib import Path
+
+import pyarrow.parquet as pq
 
 from finance_context.excel.models import WorkbookMeta
 from finance_context.excel.ooxml import parse_ooxml, parse_ooxml_columns
@@ -20,6 +23,34 @@ PRESENCE_COLUMNS = (
     ("presence", "VARCHAR"),
     ("row_end", "INTEGER"),
 )
+
+
+# A shared member is materialized in raw, before formula IR is compiled.
+# Bump this when the text produced by shift_formula changes.
+_SHARED_FORMULA_VERSION = "qualified-axes-1"
+
+
+def shared_formulas_need_reparse(cells: pq.ParquetFile, meta: Path) -> bool:
+    """An older writer is harmless if it never expanded a shared formula."""
+    try:
+        data = json.loads(meta.read_bytes())
+    except (OSError, ValueError):
+        return True
+    if not isinstance(data, dict):
+        return True
+    if data.get("shared_formula_version") == _SHARED_FORMULA_VERSION:
+        return False
+    # Check all row groups using only the footer. Without proof that shared_si
+    # is entirely null, regenerate from the source instead of using stale text.
+    if "shared_si" not in cells.schema.names:
+        return True
+    index = cells.schema.names.index("shared_si")
+    for i in range(cells.num_row_groups):
+        group = cells.metadata.row_group(i)
+        stats = group.column(index).statistics
+        if stats is None or stats.null_count != group.num_rows:
+            return True
+    return False
 
 
 def parse_workbook(
@@ -45,32 +76,27 @@ def parse_workbook(
             cells.abort()
             presence.abort()
             raise
-        write_json(
-            dest_dir / "raw" / "workbook.json",
-            meta.model_dump(mode="json"),
-            stream=chosen.json_stream,
+    else:
+        try:
+            cells, meta, presence_rows = parse_ooxml(zf)
+        finally:
+            zf.close()
+        write_cells_parquet(
+            dest_dir / "raw" / "cells.parquet",
+            [cell.model_dump() for cell in cells],
         )
-        return meta
-    try:
-        cells, meta, presence_rows = parse_ooxml(zf)
-    finally:
-        zf.close()
-    write_cells_parquet(
-        dest_dir / "raw" / "cells.parquet",
-        [cell.model_dump() for cell in cells],
-    )
-    write_parquet(
-        dest_dir / "raw" / "cell_presence.parquet",
-        PRESENCE_COLUMNS,
-        [
-            (row.sheet, row.addr, row.presence, row.row_end)
-            for row in presence_rows
-        ],
-        row_group_rows=0,
-    )
+        write_parquet(
+            dest_dir / "raw" / "cell_presence.parquet",
+            PRESENCE_COLUMNS,
+            [
+                (row.sheet, row.addr, row.presence, row.row_end)
+                for row in presence_rows
+            ],
+            row_group_rows=0,
+        )
     write_json(
         dest_dir / "raw" / "workbook.json",
-        meta.model_dump(mode="json"),
+        {**meta.model_dump(mode="json"), "shared_formula_version": _SHARED_FORMULA_VERSION},
         stream=chosen.json_stream,
     )
     return meta

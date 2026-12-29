@@ -7,7 +7,7 @@ from typing import Any, NamedTuple
 from finance_context.excel.a1 import format_addr
 from finance_context.formulas.bounds import too_long
 from finance_context.formulas.engine import FormulaEngine
-from finance_context.formulas.models import Edge
+from finance_context.formulas.models import Edge, SheetNames
 
 
 class _Definition(NamedTuple):
@@ -38,10 +38,12 @@ class NameIndex:
     replaces an earlier one only inside the same scope.
     """
 
-    def __init__(self, defined_names: list[Any] | None) -> None:
+    def __init__(
+        self, defined_names: list[Any] | None, *, sheets: SheetNames | None = None
+    ) -> None:
         self._local: dict[tuple[str, str], tuple[str, str]] = {}
         self._workbook: dict[str, str] = {}
-        self._engine: FormulaEngine | None = None
+        self._engine = FormulaEngine(sheets=sheets)
         self._parsed: dict[tuple[str, str | None], _Definition] = {}
         for item in defined_names or []:
             fields = _defined_fields(item)
@@ -50,9 +52,10 @@ class NameIndex:
             name, formula, scope = fields
             key = name.casefold()
             if scope:
-                self._local[(scope.casefold(), key)] = (formula, scope)
+                self._local[(scope, key)] = (formula, scope)
             else:
                 self._workbook[key] = formula
+        self._scopes = sheets or SheetNames(scope for scope, _ in self._local)
 
     def apply(self, edge: Edge) -> str | None:
         """Resolve one edge and retain the reason a definition could not be parsed."""
@@ -84,8 +87,8 @@ class NameIndex:
         if not qualified:
             sheet = source_sheet
         key = name.casefold()
-        if sheet:
-            local = self._local.get((sheet.casefold(), key))
+        if sheet and (scope := self._scopes.resolve(sheet)):
+            local = self._local.get((scope, key))
             if local is not None:
                 return local
         if qualified:
@@ -103,8 +106,6 @@ class NameIndex:
         key = (formula, home if ":" in formula and "!" in formula else None)
         if key in self._parsed:
             return self._parsed[key]
-        if self._engine is None:
-            self._engine = FormulaEngine()
         text = formula if formula.startswith("=") else f"={formula}"
         parsed = self._engine.parse(text, sheet=home or "", addr="A1")
         self._parsed[key] = _Definition(

@@ -9,7 +9,7 @@ from dataclasses import dataclass
 from typing import Any, NamedTuple, Protocol
 
 from finance_context.excel.a1 import col_to_index, format_addr, index_to_col
-from finance_context.formulas.models import Edge
+from finance_context.formulas.models import Edge, sheet_aliases
 from finance_context.settings import DEFAULT_RANGE_EXPAND_CAP, DEFAULT_RANGE_NODE_MIN_CELLS
 
 _LOGGER = logging.getLogger("finance_context.pipeline")
@@ -75,7 +75,7 @@ def _rectangle(body: str) -> tuple[int, int, int, int] | None:
 class SheetUsage:
     """Cells that exist on each sheet, as row runs per column.
 
-    Sheet names compare case-insensitively. ``canonical`` maps the folded name to
+    Sheet names compare case-insensitively. ``canonical`` maps the lowercase name to
     the spelling stored on the cell, which is the id ``known_nodes`` uses.
     """
 
@@ -85,7 +85,7 @@ class SheetUsage:
     canonical: dict[str, str]
 
     def sheet_name(self, sheet: str) -> str:
-        return self.canonical.get(sheet.casefold(), sheet)
+        return self.canonical.get(sheet.lower(), sheet)
 
 
 def bind_range_expand_cap(cap: int) -> Token[int | None]:
@@ -139,17 +139,8 @@ def sheet_usage(nodes: Iterable[str]) -> SheetUsage:
 
 
 def canonical_sheets(names: Iterable[str]) -> dict[str, str]:
-    """Индекс однозначных имён. Пробелы входят в имя листа."""
-    unique = {}
-    ambiguous = set()
-    for name in names:
-        key = name.casefold()
-        if unique.setdefault(key, name) != name:
-            ambiguous.add(key)
-    for key in ambiguous:
-        _LOGGER.warning("sheet_alias_skip reason=ambiguous_case")
-        del unique[key]
-    return unique
+    """Folded lookup for value-source checks on already resolved graph references."""
+    return sheet_aliases(names, str.casefold)
 
 
 def sheet_usage_spans(spans: Iterable[tuple[str, int, int, int]]) -> SheetUsage:
@@ -164,7 +155,7 @@ def sheet_usage_spans(spans: Iterable[tuple[str, int, int, int]]) -> SheetUsage:
             sheet: {col: _merge_spans(items) for col, items in cols.items()}
             for sheet, cols in by_col.items()
         },
-        canonical=canonical_sheets(by_col),
+        canonical=sheet_aliases(by_col),
     )
 
 

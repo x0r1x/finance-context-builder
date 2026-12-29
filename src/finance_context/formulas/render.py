@@ -4,7 +4,7 @@ from typing import Any
 
 from finance_context.excel.a1 import in_grid, index_to_col
 from finance_context.formulas.bounds import FormulaLimit
-from finance_context.formulas.models import Edge, ParsedFormula
+from finance_context.formulas.models import Edge, ParsedFormula, SheetNames
 from finance_context.formulas.parse import _canonical_func_name
 from finance_context.formulas.scan import FormulaSyntaxError
 
@@ -75,20 +75,23 @@ def _collect_edges(
     if op in {"unary", "percent"}:
         _collect_edges(node["expr"], current_sheet, source, parsed, suppress=suppress)
         return
-    if op == "range" and not node.get("named"):
-        end = node["end"]
-        # An implicit end inherits the first qualifier. An explicit end
-        # must agree with the first book and effective sheet, even in OFFSET.
-        if "sheet" in end and (
-            end.get("external") != node.get("external")
-            or end["sheet"].casefold() != (node.get("sheet") or current_sheet).casefold()
-        ):
+    if op == "range":
+        if node.get("named"):
+            parsed.note_operand(node["start_name"])
+            parsed.note_operand(node["end_name"])
+            if not suppress:
+                target = f"{node['start_name']}:{node['end_name']}"
+                parsed.edges.append(
+                    Edge(kind="range", source=source, target=target, unresolved=True, named=True)
+                )
+            return
+        sheet = _range_sheet(node, current_sheet, parsed.sheets)
+        if sheet is None:
             parsed.unparsed = True
             parsed.reason = "range_qualifier"
-            return
-    if op == "range" and node.get("named"):
-        parsed.note_operand(node["start_name"])
-        parsed.note_operand(node["end_name"])
+        elif not suppress:
+            parsed.edges.append(_range_edge(node, sheet, source))
+        return
     if suppress:
         if op == "name" and not node.get("external"):
             parsed.note_operand(_sheet_prefix(node) + node["value"])
@@ -109,15 +112,25 @@ def _collect_edges(
         return
     if op == "ref":
         parsed.edges.append(_ref_edge(node, current_sheet, source))
-        return
-    if op == "range":
-        if node.get("named"):
-            target = f"{node['start_name']}:{node['end_name']}"
-            parsed.edges.append(
-                Edge(kind="range", source=source, target=target, unresolved=True, named=True)
-            )
-            return
-        parsed.edges.append(_range_edge(node, current_sheet, source))
+
+
+def _range_sheet(
+    node: dict[str, Any], current_sheet: str, sheets: SheetNames | None
+) -> str | None:
+    """An implicit end inherits the start. Explicit ends need the same book and sheet."""
+    start = node.get("sheet") or current_sheet
+    end = node["end"]
+    if "sheet" not in end:
+        if node.get("sheet") and not node.get("external") and sheets is not None:
+            return sheets.range_start(start)
+        return start
+    if node.get("external") != end.get("external"):
+        return None
+    if node.get("external") or sheets is None:
+        # Standalone parsing and external books have no local sheet index.
+        return start if start.lower() == end["sheet"].lower() else None
+    first = sheets.resolve(start)
+    return first if first == sheets.resolve(end["sheet"]) else None
 
 
 def _ref_edge(node: dict[str, Any], current_sheet: str, source: str) -> Edge:
@@ -156,8 +169,7 @@ def _range_target(node: dict[str, Any], sheet: str) -> str:
     return f"{sheet}!{a}:{b}"
 
 
-def _range_edge(node: dict[str, Any], current_sheet: str, source: str) -> Edge:
-    sheet = node.get("sheet") or current_sheet
+def _range_edge(node: dict[str, Any], sheet: str, source: str) -> Edge:
     target = _range_target(node, sheet)
     start = node.get("start") or {}
     end = node.get("end") or {}

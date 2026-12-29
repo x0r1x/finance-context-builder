@@ -1,11 +1,53 @@
 from __future__ import annotations
 
+import logging
 import zlib
-from collections.abc import Mapping
+from collections.abc import Callable, Iterable, Mapping
 from dataclasses import dataclass, field
 from typing import Any, Literal
 
 EdgeKind = Literal["ref", "range", "cross_sheet", "external", "dynamic"]
+
+
+def sheet_aliases(
+    names: Iterable[str], normalize: Callable[[str], str] = str.lower
+) -> dict[str, str]:
+    """Only a unique spelling can be reached by an alias. Spaces are significant."""
+    unique = {}
+    ambiguous = set()
+    for name in names:
+        key = normalize(name)
+        if unique.setdefault(key, name) != name:
+            ambiguous.add(key)
+    for key in ambiguous:
+        logging.getLogger("finance_context.pipeline").warning(
+            "sheet_alias_skip reason=ambiguous_case"
+        )
+        del unique[key]
+    return unique
+
+
+class SheetNames:
+    """Resolve a spelling only when it identifies one physical worksheet."""
+
+    def __init__(self, names: Iterable[str]) -> None:
+        self._exact = set(names)
+        # casefold expands distinct spellings such as Maße and Masse. Use it
+        # only to detect a collision, never to prove that two sheets agree.
+        self._folded = {name.casefold() for name in self._exact}
+        self.aliases = sheet_aliases(self._exact)
+
+    def resolve(self, name: str) -> str | None:
+        if name in self._exact:
+            return name
+        return self.aliases.get(name.lower())
+
+    def range_start(self, name: str) -> str | None:
+        # Keep ordinary dangling references, but diagnose an ambiguous
+        # qualifier even when the second endpoint inherits it.
+        if name.casefold() not in self._folded:
+            return name
+        return self.resolve(name)
 
 
 @dataclass(slots=True)
@@ -34,12 +76,21 @@ class ParsedFormula:
     # Only for shifting shared formulas with an unrepresentable range.
     # Consumers must never treat this tree as a complete parsed formula.
     partial_ast: dict[str, Any] | None = field(default=None, repr=False)
+    # Shared shifts must use the same physical sheet index as their master.
+    sheets: SheetNames | None = field(default=None, repr=False, compare=False)
+
+    def name_key(self, target: str) -> str:
+        """Deduplicate a defined name only within the same physical scope."""
+        scope, sep, name = target.rpartition("!")
+        if scope and self.sheets is not None:
+            scope = self.sheets.resolve(scope) or scope
+        return scope + sep + name.casefold()
 
     def note_operand(self, target: str) -> None:
         """Check this name once per formula, retaining the first spelling."""
         if self.operand_names is None:
             self.operand_names = {}
-        self.operand_names.setdefault(target.casefold(), target)
+        self.operand_names.setdefault(self.name_key(target), target)
 
     @classmethod
     def stopped(cls, reason: str) -> ParsedFormula:

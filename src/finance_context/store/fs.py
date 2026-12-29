@@ -371,7 +371,9 @@ RAW_CELL_TYPES = (
 
 
 def raw_needs_reparse(raw: Path) -> bool:
-    """Без типа исходной ячейки кэш нельзя использовать для новой сборки."""
+    """Require cache types and compatible shared-formula text before reuse."""
+    from finance_context.excel.stage import shared_formulas_need_reparse
+
     cells = raw / "cells.parquet"
     meta = raw / "workbook.json"
     if not cells.is_file() and not meta.is_file():
@@ -381,8 +383,9 @@ def raw_needs_reparse(raw: Path) -> bool:
         logger.warning("cache_rebuild reason=incomplete_raw")
         return True
     try:
-        if "cache_type" in pq.read_schema(cells).names:
-            return False
+        with pq.ParquetFile(cells) as table:
+            if "cache_type" in table.schema.names:
+                return shared_formulas_need_reparse(table, meta)
     except pa.ArrowInvalid:
         logger.warning("cache_rebuild reason=invalid_raw_schema")
         return True

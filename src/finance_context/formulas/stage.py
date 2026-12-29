@@ -14,7 +14,6 @@ from finance_context.formulas.bounds import too_long
 from finance_context.formulas.csr import (
     SheetUsage,
     active_range_node_min_cells,
-    canonical_sheets,
     expand_cell_edges,
     expand_cell_edges_column_batches,
 )
@@ -25,6 +24,7 @@ from finance_context.formulas.models import (
     Edge,
     IrCell,
     ParsedFormula,
+    SheetNames,
     ast_json_text,
     cell_parquet_row,
 )
@@ -138,7 +138,12 @@ def _compile_workbook(
     dest_dir: Path, usage: object | None, chosen: Settings, stops: TextIO
 ) -> CompileResult:
     meta = json.loads((dest_dir / "raw" / "workbook.json").read_text(encoding="utf-8"))
-    engine = FormulaEngine(locale_hint=meta.get("locale_hint"))
+    sheets = {
+        str(item["name"] if isinstance(item, dict) else item.name)
+        for item in (meta.get("sheets") or [])
+    }
+    sheet_names = SheetNames(sheets)
+    engine = FormulaEngine(locale_hint=meta.get("locale_hint"), sheets=sheet_names)
     raw_path = dest_dir / "raw" / "cells.parquet"
     spill: Path | None = None
     if chosen.parse_streaming:
@@ -151,16 +156,12 @@ def _compile_workbook(
         )
         cell_count = len(cells)
         edge_count = len(edges)
-    sheets = {
-        str(item["name"] if isinstance(item, dict) else item.name)
-        for item in (meta.get("sheets") or [])
-    }
     presence = load_presence(dest_dir / "raw" / "cell_presence.parquet", pool=pool)
     if usage is None:
         usage = usage_from_presence(presence)
     if sheets and isinstance(usage, SheetUsage):
         # У пустого листа нет интервалов, но его имя тоже участвует в разрешении ссылок.
-        usage = SheetUsage(usage.rows_by_col, canonical_sheets(sheets))
+        usage = SheetUsage(usage.rows_by_col, sheet_names.aliases)
     try:
         if spill is not None and chosen.graph_stream:
             # The spill is the edge list. Expand from it, then publish edges.
@@ -243,7 +244,7 @@ def _compile_cells_loaded(
     known = KnownNodes()
     formula_count = 0
     pool: dict[str, str] | None = {} if chosen.compile_string_pool else None
-    name_index = NameIndex(meta.get("defined_names"))
+    name_index = NameIndex(meta.get("defined_names"), sheets=engine.sheets)
     for row, (parsed, release) in zip(raw_rows, _iter_parsed(engine, raw_rows), strict=True):
         cell, added = _take_cell(
             row, parsed, release, pool=pool, edges=edges, known=known, chosen=chosen,
@@ -307,7 +308,7 @@ def _compile_cells_streaming(
     cell_count = 0
     edge_count = 0
     pool: dict[str, str] | None = {} if chosen.compile_string_pool else None
-    name_index = NameIndex(meta.get("defined_names"))
+    name_index = NameIndex(meta.get("defined_names"), sheets=engine.sheets)
     published = False
     try:
         try:
@@ -452,7 +453,7 @@ def _intern_resolved_edges(
     failures: dict[str, tuple[str, str]] = {}
     for edge in parsed.edges:
         if edge.named and edge.target and (reason := names.apply(edge)):
-            failures.setdefault(edge.target.casefold(), (edge.target, reason))
+            failures.setdefault(parsed.name_key(edge.target), (edge.target, reason))
         if pool is None:
             continue
         edge.source = pool.setdefault(edge.source, edge.source)
@@ -598,9 +599,9 @@ def compile_schema_id() -> str:
     # RANGE_NODE_MIN_CELLS decides which ranges compile to one node edge, so IR
     # compiled under another threshold is stale.
     node_min = f"range-node-min={active_range_node_min_cells()}"
-    # Older IR may omit dynamic name stops or attribute both range endpoints
-    # to the first sheet. It cannot be reused even when stage maps are missing.
-    payload = "\n".join([*names, "name-edges-3", "range-nodes-3", node_min])
+    # Older IR can merge distinct sheets in range endpoints and name scopes,
+    # even on books without shared formulas that can keep their raw tables.
+    payload = "\n".join([*names, "name-edges-4", "range-nodes-4", node_min])
     return hashlib.sha256(payload.encode()).hexdigest()
 
 

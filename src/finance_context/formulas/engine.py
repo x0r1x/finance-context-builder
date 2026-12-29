@@ -2,7 +2,7 @@ from __future__ import annotations
 
 from finance_context.excel.a1 import format_addr, parse_addr
 from finance_context.formulas.bounds import FormulaLimit, check_ast, too_long
-from finance_context.formulas.models import ParsedFormula
+from finance_context.formulas.models import ParsedFormula, SheetNames
 from finance_context.formulas.parse import _Parser
 from finance_context.formulas.render import _collect_edges, _render, _shift_ast
 from finance_context.formulas.scan import FormulaSyntaxError as FormulaSyntaxError
@@ -10,7 +10,10 @@ from finance_context.formulas.scan import _tokenize
 
 
 class FormulaEngine:
-    def __init__(self, locale_hint: str | None = None) -> None:
+    def __init__(
+        self, locale_hint: str | None = None, *, sheets: SheetNames | None = None
+    ) -> None:
+        self.sheets = sheets
         hint = (locale_hint or "en").lower()
         self.locale = "ru" if hint.startswith("ru") else "en"
         self.decimal = "," if self.locale == "ru" else "."
@@ -28,7 +31,9 @@ class FormulaEngine:
                 raise FormulaSyntaxError("trailing tokens")
             check_ast(ast)
             origin_col, origin_row = parse_addr(addr)
-            return _from_ast(ast, sheet, addr, origin_col, origin_row, self.sep, self.decimal)
+            return _from_ast(
+                ast, sheet, addr, origin_col, origin_row, self.sep, self.decimal, self.sheets
+            )
         except FormulaLimit as exc:
             return ParsedFormula.stopped(str(exc))
         except RecursionError:
@@ -58,7 +63,7 @@ def shift_parsed(
         dr = to_row - from_row
         ast = tree if dc == 0 and dr == 0 else _shift_ast(tree, dc, dr)
         addr = format_addr(to_col, to_row)
-        return _from_ast(ast, sheet, addr, to_col, to_row, sep, decimal)
+        return _from_ast(ast, sheet, addr, to_col, to_row, sep, decimal, parsed.sheets)
     except FormulaLimit as exc:
         return ParsedFormula.stopped(str(exc))
     except RecursionError:
@@ -66,9 +71,16 @@ def shift_parsed(
 
 
 def _from_ast(
-    ast: dict, sheet: str, addr: str, col: int, row: int, sep: str, decimal: str
+    ast: dict,
+    sheet: str,
+    addr: str,
+    col: int,
+    row: int,
+    sep: str,
+    decimal: str,
+    sheets: SheetNames | None,
 ) -> ParsedFormula:
-    parsed = ParsedFormula(ast=ast, template=None, unparsed=False)
+    parsed = ParsedFormula(ast=ast, template=None, unparsed=False, sheets=sheets)
     _collect_edges(ast, sheet, f"{sheet}!{addr}", parsed, suppress=False)
     if parsed.unparsed:
         parsed.partial_ast, parsed.ast = ast, None
