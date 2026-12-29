@@ -49,7 +49,7 @@ router = APIRouter()
 _NOT_MODIFIED = {304: {"description": "Not modified"}}
 _OWN_LABEL = "Case-insensitive substring of the row's own label."
 # Bump when the observation body can change for unchanged input artifacts.
-_OBSERVATION_REPRESENTATION_VERSION = 18
+_OBSERVATION_REPRESENTATION_VERSION = 19
 # Only validators of successful deep projections, never workbook data.
 _CHECKED_TRACES: deque[str] = deque(maxlen=128)
 
@@ -253,6 +253,15 @@ def _observations(
             for item in raw_links
             if isinstance(raw_links, list) and isinstance(item, dict)
         ]
+        changes = inputs.publication.corrections(inputs.copy_cells, inputs.graph_json)
+        for link in links:
+            if link.cell in changes:
+                # A corrected link cannot prove the previously inherited unit.
+                link.value_source_cell = None
+                if change := changes[link.cell]:
+                    link.formula = change.formula
+                    link.refs = [change.target]
+                    link.formula_class = None
         lookup = (
             _precedents(dest, inputs.trace, ctx.settings.trace_range_members)
             if inputs.trace is not None else None
@@ -268,6 +277,10 @@ def _observations(
             precedents=lookup,
             cell_cache=inputs.copy_cells.path if inputs.copy_cells.identity is not None else None,
         )
+        for item in doc.observations:
+            cell = f"{item.source.sheet}!{item.source.cell}"
+            if cell in changes and not changes[cell]:
+                raise TraceInputsChanged
         return doc.model_dump(mode="json", by_alias=True)
 
     schema = _schema_id(ObservationDocument)
@@ -295,9 +308,12 @@ def _observations(
             # Only the selected walk can tell whether it crosses a stopped
             # formula or needs a missing range input. Check before the first 304.
             trace = inputs.trace
-            if trace and etag not in _CHECKED_TRACES and (
-                not trace.index.identity or not trace.presence.identity
-                or trace.publication.stops.identity or may_have_stops(inputs.copy_cells)
+            if etag not in _CHECKED_TRACES and (
+                inputs.publication.corrections(inputs.copy_cells, inputs.graph_json)
+                or (trace and (
+                    not trace.index.identity or not trace.presence.identity
+                    or trace.publication.stops.identity or may_have_stops(inputs.copy_cells)
+                ))
             ):
                 read(inputs)
             return cached if cached is not None else _stat_head(etag)
@@ -311,7 +327,7 @@ def _observations(
                 dest, book, lambda inputs=inputs, digest=digest: respond(inputs, digest)
             )
             if _content_sha256(dest) == digest:
-                if inputs.trace and response.headers["etag"] not in _CHECKED_TRACES:
+                if response.headers["etag"] not in _CHECKED_TRACES:
                     _CHECKED_TRACES.append(response.headers["etag"])
                 return response
         except TraceInputsChanged:

@@ -10,6 +10,7 @@ from pathlib import Path
 import pyarrow.parquet as pq
 
 from finance_context.formulas.csr import SheetUsage, _span_has, present_count, whole_axis
+from finance_context.graph.corrections import Correction, formula_changes
 from finance_context.graph.models import TraceDocument, TraceEdge, TraceNode
 from finance_context.graph.ownership import GraphCells
 from finance_context.graph.ranges import CellGrid, CoverIndex, range_nodes
@@ -81,6 +82,19 @@ class _Publication:
             if any(receipt.get(k) != stamp.get(k) for k in (COMPILE, LAYOUT)):
                 return FileSnapshot(part.path, None)
         return part if part.published(receipt, book) else FileSnapshot(part.path, None)
+
+    def corrections(
+        self, cells: FileSnapshot, graph: FileSnapshot,
+    ) -> dict[str, Correction | None]:
+        if not self.stamp.identity:
+            return {}
+        stamp = _marker(self.stamp)
+        if cells.published(stamp, self.compile.path.parents[1]):
+            return {}
+        try:
+            return formula_changes(cells, graph)
+        except (OSError, ValueError, KeyError, TypeError) as exc:
+            raise TraceInputsChanged from exc
 
     def check(
         self, cells: FileSnapshot, context: FileSnapshot, graph: FileSnapshot,
@@ -313,6 +327,19 @@ class TraceGraph:
         )
         edges = read_parquet(chosen.edges.path) if chosen.edges.identity is not None else []
 
+        changes = chosen.publication.corrections(chosen.cells, chosen.graph_json)
+        self._invalid = set()
+        if changes:
+            # Never traverse the previous edge, in either direction. Only a
+            # direct physical target can be reconstructed without recompiling.
+            edges = [edge for edge in edges if edge["source"] not in changes]
+            for source, change in changes.items():
+                if not change or change.target not in cells:
+                    self._invalid.add(source)
+                    continue
+                cells[source]["formula_template"] = change.template
+                edges.append({"source": source, "target": change.target, "kind": "ref"})
+
         fwd: dict[str, list[dict]] = defaultdict(list)
         rev: dict[str, list[dict]] = defaultdict(list)
         for edge in edges:
@@ -347,6 +374,9 @@ class TraceGraph:
         if direction not in {"precedents", "dependents"}:
             direction = "precedents"
         depth = max(1, min(int(depth), 32))
+        if self._invalid and direction == "dependents":
+            # A new expression may read any origin.
+            raise TraceInputsChanged
         cells = self._cells
         index = self._index
         fwd = self._fwd
@@ -385,6 +415,8 @@ class TraceGraph:
             if current in seen:
                 stopped = "cycle"
                 continue
+            if current in self._invalid:
+                raise TraceInputsChanged
             seen.add(current)
             meta = index.get(current) or (ranges.blank_meta(current) if ranges is not None else {})
             nodes.append(_node(current, cells.get(current, {}), meta, level))

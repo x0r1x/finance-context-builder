@@ -165,8 +165,8 @@ def _structure(part: FileSnapshot) -> str:
                 ])
             fields = rows.to_pydict()
             if "formula_raw" in fields:
-                # Copy validation uses the current expression. Allow corrections
-                # without silently turning a formula into an input or vice versa.
+                # Structural membership only. The reader also checks expressions
+                # against its own committed graph before projecting a revision.
                 fields["formula_raw"] = [bool(value) for value in fields["formula_raw"]]
             if "target" in fields:
                 # Direct links can be retargeted. Preserve target presence and
