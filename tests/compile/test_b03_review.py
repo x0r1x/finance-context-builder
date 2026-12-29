@@ -62,9 +62,10 @@ def test_paths_keep_their_sources_in_graph_and_observations(tmp_path, settings):
     }
     cells = [C("B5", "Показатель", type="str"), C("C5", "2034"), C("D5", "2035"), C("E5", "2036")]
     for row in range(6, 20):
+        label = "План" if row < 17 else "Контроль"
         cells.extend(
             [
-                C(f"B{row}", f"План {row}", type="str"),
+                C(f"B{row}", f"{label} {row}", type="str"),
                 C(f"C{row}", "7"),
                 C(f"D{row}", "7", formulas.get(f"D{row}")),
                 C(f"E{row}", "7"),
@@ -96,6 +97,7 @@ def test_paths_keep_their_sources_in_graph_and_observations(tmp_path, settings):
         precedents=_precedents(tmp_path, TraceInputs.capture(tmp_path, tmp_path), 0),
     )
     by_addr = {item.source.cell: item for item in doc.observations}
+    assert {a for a in by_addr if a.startswith("D")} == {f"D{n}" for n in range(6, 17)}
     for row, via in [(9, 7), (12, 8)]:
         addr = f"D{row}"
         trace = trace_graph(tmp_path, origin=f"Расчёт!{addr}")
@@ -104,8 +106,19 @@ def test_paths_keep_their_sources_in_graph_and_observations(tmp_path, settings):
         assert by_addr[addr].formula.formula_class == "same_period"
         assert by_addr[f"D{via}"].formula.formula_class == "rollforward"
         assert by_addr[addr].value == "7"
-    assert by_addr["D17"].formula.formula_class is None
-    assert by_addr["D17"].value == "7"
+
+    # D17 stops and D18 depends on it. Check the published values without
+    # requesting a complete dependency walk through either formula.
+    controls = build_observations(ctx, graph.links, q="Контроль", limit=100, precedent_depth=0)
+    control = {item.source.cell: item for item in controls.observations}
+    assert {a for a in control if a.startswith("D")} == {"D17", "D18", "D19"}
+    assert links["Расчёт!D18"].refs == ["Расчёт!D17"]
+    assert control["D17"].formula.formula_class is None
+    assert control["D18"].formula.formula_class == "same_period"
+    assert control["D19"].formula.formula_class == "hardcoded"
+    for addr in ("D17", "D18", "D19"):
+        assert control[addr].value == "7"
+        assert control[addr].formula.text == formulas[addr]
 
 
 def _shared(formula):

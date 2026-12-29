@@ -80,14 +80,13 @@ def _collect_edges(
     if op == "name":
         token = str(node.get("value") or "")
         if token:
-            if sheet := node.get("sheet"):
-                token = f"{sheet}!{token}"
+            external = bool(node.get("external"))
             edges.append(
                 Edge(
-                    kind="ref",
+                    kind="external" if external else "ref",
                     source=source,
-                    target=token,
-                    unresolved=True,
+                    target=_sheet_prefix(node) + token,
+                    unresolved=not external,
                     named=True,
                 )
             )
@@ -257,6 +256,8 @@ def _sheet_prefix(node: dict[str, Any]) -> str:
     sheet = node.get("sheet")
     if sheet:
         return f"{extra}{sheet}!"
+    if extra and node.get("op") == "name":
+        return extra + "!"
     return extra
 
 

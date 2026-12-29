@@ -219,13 +219,14 @@ def _scan_quoted_ref(text: str, i: int) -> tuple[dict[str, Any], int] | None:
     if body is None:
         if deleted := _scan_deleted_ref(text, j):
             return deleted
-        if not quoted.startswith("["):
-            body = _scan_named_body(text, j)
+        body = _scan_named_body(text, j)
         if body is None:
             return None
     node, k = body
-    if quoted.startswith("[") and "]" in quoted:
-        close = quoted.index("]")
+    if quoted.startswith("["):
+        close = quoted.find("]")
+        if close <= 1:
+            return None
         node["external"] = quoted[1:close]
         rest = quoted[close + 1 :]
         if rest:
@@ -237,7 +238,7 @@ def _scan_quoted_ref(text: str, i: int) -> tuple[dict[str, Any], int] | None:
 
 def _scan_bracket_ref(text: str, i: int) -> tuple[dict[str, Any], int] | None:
     close = text.find("]", i)
-    if close < 0:
+    if close <= i + 1:
         return None
     external = text[i + 1 : close]
     j = close + 1
@@ -251,9 +252,12 @@ def _scan_bracket_ref(text: str, i: int) -> tuple[dict[str, Any], int] | None:
         j += 1
         bang = True
     body = _scan_range_body(text, j)
+    if body is None and bang:
+        if deleted := _scan_deleted_ref(text, j):
+            return deleted
+        # [1]!TaxRate is a reference to a workbook-level name.
+        body = _scan_named_body(text, j)
     if body is None:
-        if bang:
-            return _scan_deleted_ref(text, j)
         return None
     node, k = body
     node["external"] = external

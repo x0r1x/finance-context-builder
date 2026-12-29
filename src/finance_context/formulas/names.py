@@ -16,6 +16,21 @@ class _Definition(NamedTuple):
     external: bool
 
 
+def _has_external_operand(ast: dict[str, Any] | None) -> bool:
+    """Inspect the validated tree, including operands hidden by dynamic edges."""
+    pending: list[dict[str, Any] | list] = [ast] if ast is not None else []
+    while pending:
+        node = pending.pop()
+        if isinstance(node, dict):
+            if node.get("op") in {"ref", "range", "name"} and node.get("external"):
+                return True
+            children = node.values()
+        else:
+            children = node
+        pending.extend(child for child in children if isinstance(child, (dict, list)))
+    return False
+
+
 class NameIndex:
     """Workbook names and sheet-local names, built once and reused for every chunk.
 
@@ -84,7 +99,7 @@ class NameIndex:
         text = formula if formula.startswith("=") else f"={formula}"
         parsed = self._engine.parse(text, sheet="_", addr="A1")
         self._parsed[formula] = _Definition(
-            parsed.ast, parsed.reason, any(edge.kind == "external" for edge in parsed.edges)
+            parsed.ast, parsed.reason, _has_external_operand(parsed.ast)
         )
         return self._parsed[formula]
 
