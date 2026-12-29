@@ -146,6 +146,9 @@ def _precedents(dest: Path, inputs: TraceInputs, range_members: int):
             traced = graph.walk(origin, depth=depth, range_members=range_members)
         except FileNotFoundError as exc:
             raise ApiError(409, "report_not_ready") from exc
+        if traced.stopped == "unparsed":
+            # observation-2 cannot distinguish partial from complete precedents.
+            raise ApiError(409, "report_not_ready")
         return [
             ObservationPrecedent(
                 row_key=node.row_key,

@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+from collections import deque
 from collections.abc import Callable
 from hashlib import sha256
 from pathlib import Path
@@ -31,7 +32,12 @@ from finance_context.context.catalog import build_catalog
 from finance_context.context.observations import build_observations
 from finance_context.context.summary import build_summary
 from finance_context.graph.models import FormulaLink
-from finance_context.graph.trace import TRACE_READ_ATTEMPTS, ObservationInputs, TraceInputsChanged
+from finance_context.graph.trace import (
+    TRACE_READ_ATTEMPTS,
+    ObservationInputs,
+    TraceInputsChanged,
+    may_have_stops,
+)
 from finance_context.models.catalog import CatalogDocument
 from finance_context.models.context import ContextDocument
 from finance_context.models.observation import ObservationDocument
@@ -43,7 +49,9 @@ router = APIRouter()
 _NOT_MODIFIED = {304: {"description": "Not modified"}}
 _OWN_LABEL = "Case-insensitive substring of the row's own label."
 # Bump when the observation body can change for unchanged input artifacts.
-_OBSERVATION_REPRESENTATION_VERSION = 16
+_OBSERVATION_REPRESENTATION_VERSION = 17
+# Only validators of successful deep projections, never workbook data.
+_CHECKED_TRACES: deque[str] = deque(maxlen=128)
 
 
 def _stat_head(etag: str) -> Response:
@@ -283,10 +291,12 @@ def _observations(
         variant = sha256(json_bytes(key)).hexdigest()
         etag = strong_etag(schema, digest, variant=variant)
         cached = _not_modified_or_none(request, etag)
-        if cached is not None:
-            return cached
-        if head:
-            return _stat_head(etag)
+        if cached is not None or head:
+            # A selector crossing a stopped formula has no observation-2 body.
+            # Verify it once even if the first request is HEAD or If-None-Match: *.
+            if inputs.trace and etag not in _CHECKED_TRACES and may_have_stops(inputs.copy_cells):
+                read(inputs)
+            return cached if cached is not None else _stat_head(etag)
         return cached_json(read(inputs), etag)
 
     for _ in range(TRACE_READ_ATTEMPTS):
@@ -297,6 +307,8 @@ def _observations(
                 dest, book, lambda inputs=inputs, digest=digest: respond(inputs, digest)
             )
             if _content_sha256(dest) == digest:
+                if inputs.trace and response.headers["etag"] not in _CHECKED_TRACES:
+                    _CHECKED_TRACES.append(response.headers["etag"])
                 return response
         except TraceInputsChanged:
             continue

@@ -4,7 +4,10 @@ import json
 from collections import defaultdict, deque
 from collections.abc import Callable
 from dataclasses import dataclass
+from functools import lru_cache
 from pathlib import Path
+
+import pyarrow.parquet as pq
 
 from finance_context.formulas.csr import SheetUsage, _span_has, present_count, whole_axis
 from finance_context.graph.models import TraceDocument, TraceEdge, TraceNode
@@ -18,9 +21,13 @@ from finance_context.store.fs import read_parquet
 from finance_context.store.publication import (
     COMPILE,
     LAYOUT,
+    PRESENCE,
     PUBLICATION,
+    STOPS,
     FileSnapshot,
+    published_documents,
     read_stamp,
+    valid_stops,
 )
 
 _FILLED = {"calculated", "input"}
@@ -45,22 +52,28 @@ def _input_root(dest: Path, book: Path) -> Path:
 class _Publication:
     stamp: FileSnapshot
     compile: FileSnapshot
+    stops: FileSnapshot
 
     @classmethod
     def capture(cls, dest: Path, book: Path) -> _Publication:
-        return cls(FileSnapshot.capture(dest / PUBLICATION), FileSnapshot.capture(book / COMPILE))
+        return cls(
+            FileSnapshot.capture(dest / PUBLICATION), FileSnapshot.capture(book / COMPILE),
+            FileSnapshot.capture(book / STOPS),
+        )
 
     def check(
         self, cells: FileSnapshot, context: FileSnapshot, graph: FileSnapshot,
         trace: TraceInputs | None,
     ) -> None:
+        dest = self.stamp.path.parents[1]
+        if trace is not None and self.compile.identity:
+            if not valid_stops(self.compile, self.stops):
+                raise TraceInputsChanged
         if self.stamp.identity is None:
-            # Standalone legacy reports may only have JSON and raw edges.
-            if "stages" in read_stamp(self.stamp.path.with_name("meta.json")):
+            if not published_documents(dest, context, graph):
                 raise TraceInputsChanged
             return
         stamp = read_stamp(self.stamp.path)
-        dest = self.stamp.path.parents[1]
         if not context.published(stamp, dest) or not graph.published(stamp, dest):
             raise TraceInputsChanged
         if not self.compile.identity or stamp.get(COMPILE) != list(self.compile.identity):
@@ -74,6 +87,16 @@ class _Publication:
             return
         if not trace.layout.identity or stamp.get(LAYOUT) != list(trace.layout.identity):
             raise TraceInputsChanged
+        if trace.presence.identity:
+            # Earlier publications bound the presence map through the shared
+            # layout receipt. It must name the same compile and layout.
+            receipt = stamp
+            if PRESENCE not in stamp:
+                receipt = read_stamp(book / "layout/inputs.json")
+                if any(receipt.get(k) != stamp[k] for k in (COMPILE, LAYOUT)):
+                    raise TraceInputsChanged
+            if not trace.presence.published(receipt, book):
+                raise TraceInputsChanged
         raw_edges = trace.edges.path.name == "cell_edges.parquet"
         if not trace.edges.projection(stamp, book if raw_edges else dest):
             raise TraceInputsChanged
@@ -109,7 +132,7 @@ class TraceInputs:
             index=FileSnapshot.capture(dest / "graph" / "index.parquet"),
             edges=edges,
             layout=FileSnapshot.capture(book / "layout" / "layout.json"),
-            presence=FileSnapshot.capture(book / "raw" / "cell_presence.parquet"),
+            presence=FileSnapshot.capture(book / PRESENCE),
             context=FileSnapshot.capture(dest / "context" / "context.json"),
             graph_json=FileSnapshot.capture(dest / "graph" / "graph.json"),
         )
@@ -136,6 +159,25 @@ class TraceInputs:
         """
         self.publication.check(self.cells, self.context, self.graph_json, self)
         return _read_consistently(lambda: self != self.capture(dest, book), read)
+
+
+@lru_cache(maxsize=128)
+def may_have_stops(cells: FileSnapshot) -> bool:
+    """A negative footer check keeps ordinary HEAD and 304 on the metadata path."""
+    if not cells.identity:
+        return False
+    try:
+        meta = pq.read_metadata(cells.path)
+        if "unparsed" not in meta.schema.names:
+            return False
+        column = meta.schema.names.index("unparsed")
+        for i in range(meta.num_row_groups):
+            stats = meta.row_group(i).column(column).statistics
+            if not stats or not stats.has_min_max or stats.max:
+                return True
+        return False
+    except (ValueError, OSError) as exc:
+        raise TraceInputsChanged from exc
 
 
 @dataclass(frozen=True, slots=True)
@@ -382,7 +424,11 @@ class TraceGraph:
                     continue
                 queue.append((reader, level + 1))
 
-        if stopped is None:
+        # A later input, depth limit or cycle cannot make a visited, stopped
+        # formula complete. Preserve all known nodes and their cached values.
+        if any(cells.get(node, {}).get("unparsed") for node in seen):
+            stopped = "unparsed"
+        elif stopped is None:
             stopped = "depth" if hit_depth else ("leaf" if not used_edges else "complete")
         return TraceDocument(
             origin=origin,

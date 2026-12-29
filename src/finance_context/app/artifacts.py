@@ -15,7 +15,9 @@ from finance_context.store.publication import (
     CONTEXT,
     GRAPH,
     LAYOUT,
+    PROJECTION_VERSION,
     PUBLICATION,
+    diagnostics_current,
     identities,
     matches,
     read_stamp,
@@ -44,12 +46,16 @@ def commit_layout(book: Path, settings: Settings) -> None:
     # Do not commit a layout over an incomplete or incompatible compilation.
     required = {"sheet", "addr", "cached_value", "cache_type", "number_format"}
     columns = pq.read_schema(book / "ir/cells.parquet").names
-    if not ir_is_current(book) or not required.issubset(columns):
+    if not ir_is_current(book) or not diagnostics_current(book) or not required.issubset(columns):
         raise ValueError("incomplete compilation")
     inputs = identities(book, (*_INPUTS, LAYOUT))
     if not all(inputs.values()):
         raise FileNotFoundError("incomplete layout inputs")
-    write_json(book / _LAYOUT_STAMP, {**inputs, "range_expand_cap": settings.range_expand_cap})
+    write_json(book / _LAYOUT_STAMP, {
+        **inputs,
+        "range_expand_cap": settings.range_expand_cap,
+        "projection_version": PROJECTION_VERSION,
+    })
 
 
 def stale_artifacts(dest: Path, book: Path, settings: Settings) -> str | None:
@@ -58,7 +64,7 @@ def stale_artifacts(dest: Path, book: Path, settings: Settings) -> str | None:
         return "parse"
     token = bind_range_node_min_cells(settings.range_node_min_cells)
     try:
-        current = ir_is_current(book)
+        current = ir_is_current(book) and diagnostics_current(book)
     except (TypeError, UnicodeError):
         current = False
     finally:
@@ -66,6 +72,7 @@ def stale_artifacts(dest: Path, book: Path, settings: Settings) -> str | None:
     layout = read_stamp(book / _LAYOUT_STAMP)
     if (
         not current or layout.get("range_expand_cap") != settings.range_expand_cap
+        or layout.get("projection_version") != PROJECTION_VERSION
         or not matches(layout, book, _INPUTS)
     ):
         return "compile"

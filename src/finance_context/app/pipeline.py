@@ -146,7 +146,10 @@ class Pipeline:
         shared = book != dest_dir
         with (
             bind_log_context(job_id, source_filename or _owner_name(dest_dir)),
-            parquet_book(job_id),
+            parquet_book(
+                job_id, stamped_stages(), self.settings.range_expand_cap,
+                self.settings.range_node_min_cells,
+            ),
         ):
             dest_dir.mkdir(parents=True, exist_ok=True)
             book.mkdir(parents=True, exist_ok=True)

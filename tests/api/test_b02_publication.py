@@ -36,7 +36,7 @@ def _source(path: Path, moved: bool) -> bytes:
     return build_xlsx(path, sheets=[SheetSpec("Budget" if moved else "Бюджет", cells)]).read_bytes()
 
 
-def _publish(root, data, session="alpha", *, stream=False, generation=1, threshold=64):
+def _publish(root, data, session="alpha", *, stream=False, generation=1, threshold=64, **options):
     digest = sha256_bytes(data)
     job = job_id_for(digest)
     book = shared_book_dir(root, job)
@@ -48,7 +48,7 @@ def _publish(root, data, session="alpha", *, stream=False, generation=1, thresho
     settings = Settings(
         _env_file=None, data_dir=root, session_id=session, embedded_worker=False,
         parse_streaming=stream, graph_stream=stream, json_stream=stream,
-        range_node_min_cells=threshold,
+        range_node_min_cells=threshold, **options,
     )
     pipeline.Pipeline(settings).run(
         dest, job_id=job, shared_dir=book, generation=generation, content_sha256=digest,

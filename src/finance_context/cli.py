@@ -54,6 +54,20 @@ def _read_owner(dest: Path) -> dict:
     return payload if isinstance(payload, dict) else {}
 
 
+def _interrupted_build(meta: dict, same_source: bool) -> bool:
+    """Identify a CLI claim under .lock. RUN_LOCK still fences a live CLI."""
+    if meta.get("status") != "queued" or meta.get("stage") != "queued":
+        return False
+    if meta.get("generation") and meta.get("cli_generation") == meta["generation"]:
+        return True
+    # The first build of an older CLI left just this minimal record. POST
+    # always adds job_id and source fields under .lock before enqueueing.
+    return (
+        same_source and meta.get("rebuild_from") == "compile"
+        and set(meta) == {"stage", "status", "generation", "rebuild_from"}
+    )
+
+
 @app.command()
 def build(
     source: Path,
@@ -91,13 +105,14 @@ def build(
     with ExitStack() as run:
         with file_lock(dest / ".lock", blocking=False) as locked:
             meta = _read_meta(dest) or {}
+            source_changed = _read_owner(dest).get("content_sha256") != digest
+            busy = meta.get("status") in {"queued", "running"}
             if (
-                not locked or meta.get("status") in {"queued", "running"}
+                not locked or (busy and not _interrupted_build(meta, not source_changed))
                 or horse_lock_held(dest) is not False
                 or not run.enter_context(file_lock(dest / RUN_LOCK, blocking=False))
             ):
                 raise typer.BadParameter("job is already queued or running")
-            source_changed = _read_owner(dest).get("content_sha256") != digest
             if (
                 not source_changed and meta.get("status") == "succeeded"
                 and publisher_matches(meta) and stale_artifacts(dest, book, settings) is None
@@ -126,7 +141,7 @@ def build(
             )
             stale = "compile" if source_changed else stale_from_meta(meta)
             generation = int(meta.get("generation") or 0) + 1
-            record_rebuild_stage(dest, stale, generation=generation)
+            record_rebuild_stage(dest, stale, generation=generation, cli=True)
         try:
             doc = execute_job(
                 Pipeline(settings),

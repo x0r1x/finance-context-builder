@@ -91,7 +91,7 @@ class SharedCacheBusy(Exception):
 
 
 def record_rebuild_stage(
-    dest: Path, stale_from: str | None, *, generation: int | None = None
+    dest: Path, stale_from: str | None, *, generation: int | None = None, cli: bool = False
 ) -> None:
     """Remember which session stage the next run must rebuild.
 
@@ -114,6 +114,11 @@ def record_rebuild_stage(
             _mark_queued(updated)
         if generation is not None:
             updated["generation"] = generation
+            # POST always replaces this claim before enqueueing an RQ job.
+            if cli:
+                updated["cli_generation"] = generation
+            else:
+                updated.pop("cli_generation", None)
             _mark_queued(updated)
         return updated
 
