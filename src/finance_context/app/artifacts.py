@@ -6,7 +6,7 @@ from pathlib import Path
 import pyarrow.parquet as pq
 
 from finance_context.app.publisher import STAGE_ORDER
-from finance_context.excel.legacy import LEGACY_SOURCE, SOURCE, source_name
+from finance_context.excel.legacy import LEGACY_SOURCE, SOURCE, conversion_current, source_name
 from finance_context.formulas.csr import bind_range_node_min_cells, reset_range_node_min_cells
 from finance_context.formulas.stage import COMPILE_FILES, ir_is_current
 from finance_context.settings import Settings
@@ -90,7 +90,8 @@ def stale_artifacts(
     """Check persisted dependencies independently of code fingerprints and queue status."""
     raw = read_stamp(book / _RAW_STAMP)
     if (
-        raw.get("job_id") != (job_id or dest.name)
+        not conversion_current(book)
+        or raw.get("job_id") != (job_id or dest.name)
         or raw.get(LEGACY_SOURCE) != list(FileSnapshot.capture(book / LEGACY_SOURCE).identity or ())
         or not matches(raw, book, (SOURCE, *_RAW_PARTS))
     ):

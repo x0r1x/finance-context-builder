@@ -14,7 +14,12 @@ from finance_context.errors import ContextError
 from finance_context.excel.ole2 import is_ole2, is_ole2_file, ole2_kind
 from finance_context.excel.xls_cache import overlay_xls_cache
 from finance_context.excel.zip_guard import open_xlsx_zip
-from finance_context.store.fs import atomic_replace
+from finance_context.store.fs import atomic_replace, write_json
+from finance_context.store.publication import FileSnapshot, read_stamp
+
+CONVERSION = "source/conversion.json"
+# Bump when the conversion protocol or BIFF cache overlay changes.
+_CONVERSION_VERSION = 1
 
 SOURCE = "source/source.xlsx"
 LEGACY_SOURCE = "source.xls"
@@ -54,26 +59,47 @@ def check_legacy_workbook(path: Path, converter: XlsConverter) -> None:
         raise ContextError("unsupported_media_type", NO_CONVERTER)
 
 
+def conversion_current(book: Path) -> bool:
+    """Only the converter commits this pair, after the Excel cache overlay."""
+    source = FileSnapshot.capture(book / LEGACY_SOURCE)
+    if not source.identity:
+        return True
+    receipt = read_stamp(book / CONVERSION)
+    return (
+        receipt.get("version") == _CONVERSION_VERSION
+        and source.has_digest(receipt.get("xls"))
+        and FileSnapshot.capture(book / SOURCE).has_digest(receipt.get("xlsx"))
+    )
+
+
 def ensure_xlsx(book: Path, converter: XlsConverter) -> Path:
     target = book / SOURCE
     legacy = book / LEGACY_SOURCE
-    if target.is_file() and not is_ole2_file(target):
-        # A converted book keeps both names, with source/source.xlsx written last.
-        # A newer source.xls beside an older zip is a different workbook
-        # (`build -o` used to leave the previous xlsx in place).
-        if not legacy.is_file() or legacy.stat().st_mtime_ns <= target.stat().st_mtime_ns:
+    if legacy.is_file():
+        if conversion_current(book):
             return target
     elif target.is_file():
+        if not is_ole2_file(target):
+            return target
         # Older builds stored `.xls` bytes under the `.xlsx` name.
         atomic_replace(target, legacy)
     if not legacy.is_file():
         raise ContextError("empty_file", f"{SOURCE} missing")
+    source = FileSnapshot.capture(legacy)
+    original = source.digest()
     check_legacy_workbook(legacy, converter)
     with tempfile.TemporaryDirectory(dir=book, prefix=".convert-") as tmp:
         converted = converter.convert(legacy, Path(tmp))
         open_xlsx_zip(converted).close()
         # LibreOffice recalculates. Put Excel's cached values back before parse.
         overlay_xls_cache(legacy, converted)
+        # Hash the private output, never whatever happens to occupy the public path.
+        result = FileSnapshot.capture(converted).digest()
+        if source != FileSnapshot.capture(legacy):
+            raise ContextError("conversion_failed", "source changed during conversion")
         target.parent.mkdir(parents=True, exist_ok=True)
         atomic_replace(converted, target)
+        write_json(book / CONVERSION, {
+            "version": _CONVERSION_VERSION, "xls": original, "xlsx": result,
+        })
     return target

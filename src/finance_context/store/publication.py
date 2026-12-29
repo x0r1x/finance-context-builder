@@ -41,6 +41,9 @@ class FileSnapshot:
         identity = (stat.st_dev, stat.st_ino, stat.st_size, stat.st_mtime_ns, stat.st_ctime_ns)
         return cls(path, identity)
 
+    def digest(self) -> str:
+        return _digest(self)
+
     def has_digest(self, expected: str) -> bool:
         try:
             return self.identity is not None and _digest(self) == expected

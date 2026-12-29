@@ -31,6 +31,7 @@ from finance_context.excel.legacy import (
     LEGACY_SOURCE,
     SOURCE,
     XlsConverter,
+    conversion_current,
     ensure_xlsx,
     has_source,
 )
@@ -353,7 +354,21 @@ class Pipeline:
 
         if not (book / "raw" / "workbook.json").is_file():
             with _stage("parse", root=book, saved=_PARSE_SAVED, settings=self.settings):
-                parse_workbook(ensure_xlsx(book, self.converter), book, settings=self.settings)
+                path = ensure_xlsx(book, self.converter)
+                prepared = FileSnapshot.capture(path)
+                original = FileSnapshot.capture(book / LEGACY_SOURCE)
+                if not conversion_current(book) or (
+                    content_sha256 and not (original if original.identity else prepared).has_digest(
+                        content_sha256
+                    )
+                ):
+                    raise ContextError("zip_rejected", "unverified parse source")
+                parse_workbook(path, book, settings=self.settings)
+                if (
+                    prepared != FileSnapshot.capture(path)
+                    or original != FileSnapshot.capture(book / LEGACY_SOURCE)
+                ):
+                    raise ContextError("zip_rejected", "source changed during parse")
                 commit_parse(book, job_id)
         else:
             _stage_reused("parse", root=book, saved=_PARSE_SAVED)
