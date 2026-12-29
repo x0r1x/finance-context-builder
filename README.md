@@ -41,7 +41,7 @@ cp .env.example .env
 uv run finance-context build path/to/model.xlsx -o ./out
 ```
 
-Writes `context.json`, `context.md`, `graph.json`, and `graph.md`. If those documents are already in the output directory and `meta.json` carries the same `publisher` hash, the command prints `reused` and does not run the pipeline. A missing `publisher`, or a stamp with no `stages` map, deletes layout and the published documents, then builds them again; parse and formula IR stay. `meta.stages` names the first changed stage (`compile`, `layout`, `graph`, `publish`), and only that stage and everything after it are deleted. A `publish` change rewrites context and leaves the graph. A `compile` change also deletes `raw/` and formula IR.
+Writes `context.json`, `context.md`, `graph.json` and `graph.md`. A matching publisher and verified dependencies yield `reused`. Otherwise the build starts from the first stale stage. See [provenance, pinning with FCB-Publication and rollback](docs/en/architecture.md#release-and-consistent-reads).
 
 ### HTTP API
 
@@ -60,7 +60,7 @@ curl -s http://127.0.0.1:8080/healthz
 curl -s http://127.0.0.1:8080/readyz
 ```
 
-Submit a workbook. `POST` returns **202** and enqueues the book on the shared RQ queue. The worker horse starts the pipeline child. A repeated POST while that job is queued or started does not enqueue another, unless `meta.json` has a `publisher` stamp and the code on disk no longer matches it. A missing stamp does not cancel the live job. A repeated POST of a workbook whose snapshot was built by this same code returns that snapshot and does not rebuild. A missing or different `publisher` rebuilds from the first stale stage. With no `stages` map that is layout, graph, and context, and parse plus formula IR stay when `ir/compile.json` matches. Startup does not scan jobs. `GET` writes `failed` with `error` `queue_lost` when `meta.json` is still `queued` or `running`, the run lock is free, and the RQ job is missing or failed, canceled, or finished. The file name, content hash, and warnings stay; `publisher` and `stages` are dropped, and submitting the workbook again starts a run whose generation is above the stored one. Poll until `status` is terminal:
+Submit a workbook. `POST` returns **202** and enqueues the book on the shared RQ queue. The worker horse starts the pipeline child. A repeated POST while that job is queued or started does not enqueue another, unless `meta.json` has a `publisher` stamp and the code on disk no longer matches it. A missing stamp does not cancel the live job. Finished publications are reused after version and provenance checks. Startup does not scan jobs. `GET` writes `failed` with `error` `queue_lost` when `meta.json` is still `queued` or `running`, the run lock is free, and the RQ job is missing or failed, canceled, or finished. The file name, content hash, and warnings stay; `publisher` and `stages` are dropped, and submitting the workbook again starts a run whose generation is above the stored one. Poll until `status` is terminal:
 
 | status | Meaning |
 | --- | --- |
