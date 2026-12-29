@@ -58,14 +58,10 @@ class NameIndex:
         """Resolve one edge and retain the reason a definition could not be parsed."""
         if not _is_open_name(edge):
             return
-        sheet, qualified, name = str(edge.target).rpartition("!")
-        home = sheet if qualified else _source_sheet(edge.source)
-        found = self._formula(name, home, local_only=bool(qualified))
+        found = self._formula(str(edge.target), _source_sheet(edge.source))
         if found is None:
             return
         formula, home = found
-        if too_long(formula):
-            return "length"
         # A bracket or #REF! inside an Excel string is just text. Parse first
         # so every definition goes through the same budgets and tokenization.
         ast, reason, external = self._definition(formula)
@@ -78,13 +74,21 @@ class NameIndex:
             return
         _apply_formula(edge, ast, home=home)
 
-    def _formula(self, name: str, sheet: str, *, local_only: bool) -> tuple[str, str | None] | None:
+    def operand_stop(self, target: str, source_sheet: str) -> str | None:
+        """Check the same one-level definition without constructing a dependency."""
+        found = self._formula(target, source_sheet)
+        return self._definition(found[0]).reason if found is not None else None
+
+    def _formula(self, target: str, source_sheet: str) -> tuple[str, str | None] | None:
+        sheet, qualified, name = target.rpartition("!")
+        if not qualified:
+            sheet = source_sheet
         key = name.casefold()
         if sheet:
             local = self._local.get((sheet.casefold(), key))
             if local is not None:
                 return local
-        if local_only:
+        if qualified:
             return None
         workbook = self._workbook.get(key)
         if workbook is not None:
@@ -92,6 +96,8 @@ class NameIndex:
         return None
 
     def _definition(self, formula: str) -> _Definition:
+        if too_long(formula):
+            return _Definition(None, "length", False)
         if formula in self._parsed:
             return self._parsed[formula]
         if self._engine is None:

@@ -2,7 +2,7 @@ from __future__ import annotations
 
 from finance_context.excel.a1 import format_addr, parse_addr
 from finance_context.formulas.bounds import FormulaLimit, check_ast, too_long
-from finance_context.formulas.models import Edge, ParsedFormula
+from finance_context.formulas.models import ParsedFormula
 from finance_context.formulas.parse import _Parser
 from finance_context.formulas.render import _collect_edges, _render, _shift_ast
 from finance_context.formulas.scan import FormulaSyntaxError as FormulaSyntaxError
@@ -29,10 +29,10 @@ class FormulaEngine:
             check_ast(ast)
             origin_col, origin_row = parse_addr(addr)
             source = f"{sheet}!{addr}"
-            edges: list[Edge] = []
-            _collect_edges(ast, sheet, source, edges, suppress=False)
             template = "=" + _render(ast, origin_col, origin_row, self.sep, self.decimal)
-            return ParsedFormula(ast=ast, template=template, unparsed=False, edges=edges)
+            parsed = ParsedFormula(ast=ast, template=template, unparsed=False)
+            _collect_edges(ast, sheet, source, parsed, suppress=False)
+            return parsed
         except FormulaLimit as exc:
             return ParsedFormula.stopped(str(exc))
         except RecursionError:
@@ -61,10 +61,10 @@ def shift_parsed(
         dr = to_row - from_row
         ast = parsed.ast if dc == 0 and dr == 0 else _shift_ast(parsed.ast, dc, dr)
         source = f"{sheet}!{format_addr(to_col, to_row)}"
-        edges: list[Edge] = []
-        _collect_edges(ast, sheet, source, edges, suppress=False)
         template = "=" + _render(ast, to_col, to_row, sep, decimal)
-        return ParsedFormula(ast=ast, template=template, unparsed=False, edges=edges)
+        shifted = ParsedFormula(ast=ast, template=template, unparsed=False)
+        _collect_edges(ast, sheet, source, shifted, suppress=False)
+        return shifted
     except FormulaLimit as exc:
         return ParsedFormula.stopped(str(exc))
     except RecursionError:

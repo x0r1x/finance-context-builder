@@ -402,7 +402,7 @@ def _take_cell(
                 unparsed = True
                 template = None
             else:
-                name_stopped = _intern_resolved_edges(parsed.edges, names, pool, stops)
+                name_stopped = _intern_resolved_edges(parsed, names, pool, stops, sheet_s, addr_s)
                 if name_stopped:
                     # The outer expression parsed, but a definition stopped.
                     # Keep independent edges and the specific name diagnostics.
@@ -436,22 +436,31 @@ def _take_cell(
 
 
 def _intern_resolved_edges(
-    edges: list[Edge], names: NameIndex, pool: dict[str, str] | None, stops: TextIO
+    parsed: ParsedFormula,
+    names: NameIndex,
+    pool: dict[str, str] | None,
+    stops: TextIO,
+    sheet: str,
+    addr: str,
 ) -> bool:
     # Resolve in cell order so the diagnostics don't depend on the chunk size.
-    stopped = False
-    for edge in edges:
-        if edge.named and (reason := names.apply(edge)):
-            stopped = True
-            sheet, _, addr = edge.source.rpartition("!")
-            stop = {"sheet": sheet, "addr": addr, "defined_name": edge.target, "reason": reason}
-            stops.write(json.dumps(stop, ensure_ascii=False) + "\n")
+    failures: dict[str, tuple[str, str]] = {}
+    for edge in parsed.edges:
+        if edge.named and edge.target and (reason := names.apply(edge)):
+            failures.setdefault(edge.target.casefold(), (edge.target, reason))
         if pool is None:
             continue
         edge.source = pool.setdefault(edge.source, edge.source)
         if edge.target:
             edge.target = pool.setdefault(edge.target, edge.target)
-    return stopped
+    if parsed.operand_names:
+        for key, target in parsed.operand_names.items():
+            if key not in failures and (reason := names.operand_stop(target, sheet)):
+                failures[key] = (target, reason)
+    for target, reason in failures.values():
+        stop = {"sheet": sheet, "addr": addr, "defined_name": target, "reason": reason}
+        stops.write(json.dumps(stop, ensure_ascii=False) + "\n")
+    return bool(failures)
 
 
 def _iter_parsed(
@@ -562,6 +571,7 @@ def _release_parsed(
 
     def release() -> None:
         parsed.edges.clear()
+        parsed.operand_names = None
         if not shared or last:
             parsed.ast = None
         if last:

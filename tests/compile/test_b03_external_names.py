@@ -156,3 +156,98 @@ def test_dynamic_edges_do_not_classify_the_definition(definition, external):
 def test_malformed_external_reference_never_binds_to_a_local_name(bad):
     parsed = FormulaEngine().parse(bad, sheet="Calc", addr="G11")
     assert parsed.reason == "syntax" and not parsed.edges
+
+
+@pytest.mark.parametrize(
+    "text",
+    [
+        "[2]!$G$12",
+        "'[2]'!G12",
+        "[9]!xfd1048576",
+        "[2]G12",
+        "[3]!A1:$Z$22",
+        "'[4]'!$D:G",
+        "[2]!1:8",
+        "OFFSET([2]!A1,0,1)",
+        "SUM('[5]Plan'!A1:'[5]'!B2)",
+    ],
+)
+def test_coordinate_requires_an_external_sheet(text):
+    result = FormulaEngine().parse(text, sheet="Ops", addr="M9")
+    assert result.reason == "syntax" and result.unparsed
+    assert result.ast is result.template is None and not result.edges
+
+
+@pytest.mark.parametrize("stream", [False, True], ids=["loaded", "stream"])
+def test_external_book_alone_only_qualifies_names(tmp_path, stream):
+    src = tmp_path / "source/source.xlsx"
+    formulas = {
+        "N7": "[2]!$G$12",
+        "N8": "[2]!TaxRate",
+        "N9": "[2]Rates!$G$12",
+        "N10": "'[5]O''Brien План'!$C$3:D8",
+        "N11": "OFFSET('[2]'!$G$12,0,1)",
+        "N12": "OFFSET([2]Rates!$G$12,0,1)",
+        "N13": 'LEN("""[2]!$G$12""")',
+        "N14": "BadAlias",
+        "N15": "TaxRate",
+        "N16": "[2]!XFE6",
+        "N17": "'[7]'!A1048577",
+        "N18": "SUM([2]Rates!$G:H)",
+        "N19": "[2]!G12_ставка",
+    }
+    cells = [C("G12", "9")]
+    cells.extend(C(addr, str(i), expr) for i, (addr, expr) in enumerate(formulas.items(), 61))
+    build_xlsx(
+        src,
+        sheets=[SheetSpec("Ops", cells)],
+        defined_names=[("TaxRate", "Ops!$G$12"), ("BadAlias", "[2]!$G$12")],
+    )
+    settings = Settings(
+        data_dir=tmp_path / "data",
+        parse_streaming=stream,
+        graph_stream=stream,
+        json_stream=stream,
+        _env_file=None,
+    )
+    Pipeline(settings).run(tmp_path, job_id="names", source_filename=src.name)
+    ir = tmp_path / "ir"
+    rows = {r["addr"]: r for r in read_parquet(ir / "cells.parquet")}
+    assert {a for a, r in rows.items() if r["unparsed"]} == {"N7", "N11", "N14"}
+    assert rows["N7"]["cached_value"] == "61" and rows["N11"]["cached_value"] == "65"
+    assert [json.loads(line) for line in (ir / "formula_stops.jsonl").read_text().splitlines()] == [
+        {"sheet": "Ops", "addr": "N7", "reason": "syntax"},
+        {"sheet": "Ops", "addr": "N11", "reason": "syntax"},
+        {"sheet": "Ops", "addr": "N14", "reason": "syntax", "defined_name": "BadAlias"},
+    ]
+    expected = {
+        "Ops!N8": "[2]!TaxRate",
+        "Ops!N9": "[2]Rates!G12",
+        "Ops!N10": "[5]O'Brien План!C3:D8",
+        "Ops!N16": "[2]!XFE6",
+        "Ops!N17": "[7]!A1048577",
+        "Ops!N18": "[2]Rates!G:H",
+        "Ops!N19": "[2]!G12_ставка",
+    }
+    for path in ("ir/edges.parquet", "graph/edges.parquet"):
+        edges = read_parquet(tmp_path / path)
+        assert not any(e["source"] in {"Ops!N7", "Ops!N11"} for e in edges)
+        external = [e for e in edges if e["kind"] == "external"]
+        assert {e["source"]: e["target"] for e in external} == expected
+        assert all(e["unresolved"] == path.startswith("graph/") for e in external)
+    graph = json.loads((tmp_path / "graph/graph.json").read_bytes())
+    assert set(graph["external"]["ids"]) == set(expected)
+    assert graph["unresolved"]["ids"] == ["Ops!N14"]
+    assert graph["dynamic"]["ids"] == ["Ops!N12"]
+    links = {link["cell"]: link for link in graph["links"]}
+    for cell, target in expected.items():
+        assert links[cell]["refs"] == [target]
+    assert links["Ops!N15"]["refs"] == ["Ops!G12"]
+    assert links["Ops!N14"]["refs"] == ["BadAlias"]
+    for addr in ("N7", "N11", "N12", "N13"):
+        assert links["Ops!" + addr]["refs"] == []
+    md = (tmp_path / "graph/graph.md").read_text()
+    assert "[2]Ops!" not in md
+    assert "| Ops!N7 |  |  |  | [2]!$G$12 |  |" in md
+    assert all(target in md for target in expected.values())
+    assert ir_is_current(tmp_path)

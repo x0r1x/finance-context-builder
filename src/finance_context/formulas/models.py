@@ -29,6 +29,14 @@ class ParsedFormula:
     unparsed: bool
     edges: list[Edge] = field(default_factory=list)
     reason: str | None = None
+    # Dynamic operands and endpoints of named ranges have no individual edges.
+    operand_names: dict[str, str] | None = None
+
+    def note_operand(self, target: str) -> None:
+        """Check this name once per formula, retaining the first spelling."""
+        if self.operand_names is None:
+            self.operand_names = {}
+        self.operand_names.setdefault(target.casefold(), target)
 
     @classmethod
     def stopped(cls, reason: str) -> ParsedFormula:

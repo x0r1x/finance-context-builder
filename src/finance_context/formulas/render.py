@@ -4,7 +4,7 @@ from typing import Any
 
 from finance_context.excel.a1 import in_grid, index_to_col
 from finance_context.formulas.bounds import FormulaLimit
-from finance_context.formulas.models import Edge
+from finance_context.formulas.models import Edge, ParsedFormula
 from finance_context.formulas.parse import _canonical_func_name
 from finance_context.formulas.scan import FormulaSyntaxError
 
@@ -56,7 +56,7 @@ def _collect_edges(
     node: dict[str, Any],
     current_sheet: str,
     source: str,
-    edges: list[Edge],
+    parsed: ParsedFormula,
     *,
     suppress: bool,
 ) -> None:
@@ -64,24 +64,29 @@ def _collect_edges(
     if op == "func":
         dynamic = _canonical_func_name(node["name"]).upper() in _DYNAMIC_FUNCS
         if dynamic and not suppress:
-            edges.append(Edge(kind="dynamic", source=source, target=None, unresolved=True))
+            parsed.edges.append(Edge(kind="dynamic", source=source, target=None, unresolved=True))
         for arg in node["args"]:
-            _collect_edges(arg, current_sheet, source, edges, suppress=suppress or dynamic)
+            _collect_edges(arg, current_sheet, source, parsed, suppress=suppress or dynamic)
         return
     if op == "bin":
-        _collect_edges(node["left"], current_sheet, source, edges, suppress=suppress)
-        _collect_edges(node["right"], current_sheet, source, edges, suppress=suppress)
+        _collect_edges(node["left"], current_sheet, source, parsed, suppress=suppress)
+        _collect_edges(node["right"], current_sheet, source, parsed, suppress=suppress)
         return
     if op in {"unary", "percent"}:
-        _collect_edges(node["expr"], current_sheet, source, edges, suppress=suppress)
+        _collect_edges(node["expr"], current_sheet, source, parsed, suppress=suppress)
         return
+    if op == "range" and node.get("named"):
+        parsed.note_operand(node["start_name"])
+        parsed.note_operand(node["end_name"])
     if suppress:
+        if op == "name" and not node.get("external"):
+            parsed.note_operand(_sheet_prefix(node) + node["value"])
         return
     if op == "name":
         token = str(node.get("value") or "")
         if token:
             external = bool(node.get("external"))
-            edges.append(
+            parsed.edges.append(
                 Edge(
                     kind="external" if external else "ref",
                     source=source,
@@ -92,16 +97,16 @@ def _collect_edges(
             )
         return
     if op == "ref":
-        edges.append(_ref_edge(node, current_sheet, source))
+        parsed.edges.append(_ref_edge(node, current_sheet, source))
         return
     if op == "range":
         if node.get("named"):
             target = f"{node['start_name']}:{node['end_name']}"
-            edges.append(
+            parsed.edges.append(
                 Edge(kind="range", source=source, target=target, unresolved=True, named=True)
             )
             return
-        edges.append(_range_edge(node, current_sheet, source))
+        parsed.edges.append(_range_edge(node, current_sheet, source))
 
 
 def _ref_edge(node: dict[str, Any], current_sheet: str, source: str) -> Edge:

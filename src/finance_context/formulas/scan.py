@@ -175,28 +175,48 @@ def _scan_number(text: str, i: int, decimal: str) -> tuple[float, int]:
 
 
 def _scan_reference(text: str, i: int) -> tuple[dict[str, Any], int] | None:
-    n = len(text)
-    if i < n and text[i] == "'":
-        return _scan_quoted_ref(text, i)
-    if i < n and text[i] == "[":
-        return _scan_bracket_ref(text, i)
-    sheet_match = _UNQUOTED_SHEET.match(text, i)
-    if sheet_match:
-        body = _scan_range_body(text, sheet_match.end())
+    if text[i] == "'":
+        qualifier = _quoted_qualifier(text, i)
+        if qualifier is None:
+            return None
+        external, sheet, j = qualifier
+    elif text[i] == "[":
+        close = text.find("]", i)
+        if close <= i + 1:
+            return None
+        external = text[i + 1 : close]
+        j = close + 1
+        sheet_match = _BRACKET_SHEET.match(text, j)
+        sheet = sheet_match.group() if sheet_match else ""
+        j += len(sheet)
+        if not text.startswith("!", j):
+            return None
+        j += 1
+    elif sheet_match := _UNQUOTED_SHEET.match(text, i):
+        external, sheet, j = None, sheet_match.group()[:-1], sheet_match.end()
+    else:
+        return _scan_range_body(text, i)
+
+    # Classify before falling back to a name: [2]!XFE6 can be a workbook
+    # name, but [2]!XFD6 is a coordinate missing its sheet, even without $.
+    body = _scan_range_body(text, j)
+    if body is not None and not sheet:
+        raise FormulaSyntaxError("coordinate requires a sheet")
+    if body is None:
+        if deleted := _scan_deleted_ref(text, j):
+            return deleted
+        body = _scan_named_body(text, j)
         if body is None:
-            # Excel keeps the sheet on a deleted cell: Sheet1!#REF!.
-            if deleted := _scan_deleted_ref(text, sheet_match.end()):
-                return deleted
-            body = _scan_named_body(text, sheet_match.end())
-            if body is None:
-                return None
-        node, j = body
-        node["sheet"] = sheet_match.group(0)[:-1]
-        return node, j
-    return _scan_range_body(text, i)
+            return None
+    node, end = body
+    if external:
+        node["external"] = external
+    if sheet:
+        node["sheet"] = sheet
+    return node, end
 
 
-def _scan_quoted_ref(text: str, i: int) -> tuple[dict[str, Any], int] | None:
+def _quoted_qualifier(text: str, i: int) -> tuple[str | None, str, int] | None:
     j = i + 1
     buf: list[str] = []
     while j < len(text):
@@ -215,55 +235,12 @@ def _scan_quoted_ref(text: str, i: int) -> tuple[dict[str, Any], int] | None:
         return None
     j += 1
     quoted = "".join(buf)
-    body = _scan_range_body(text, j)
-    if body is None:
-        if deleted := _scan_deleted_ref(text, j):
-            return deleted
-        body = _scan_named_body(text, j)
-        if body is None:
-            return None
-    node, k = body
     if quoted.startswith("["):
         close = quoted.find("]")
         if close <= 1:
             return None
-        node["external"] = quoted[1:close]
-        rest = quoted[close + 1 :]
-        if rest:
-            node["sheet"] = rest
-    else:
-        node["sheet"] = quoted
-    return node, k
-
-
-def _scan_bracket_ref(text: str, i: int) -> tuple[dict[str, Any], int] | None:
-    close = text.find("]", i)
-    if close <= i + 1:
-        return None
-    external = text[i + 1 : close]
-    j = close + 1
-    sheet = None
-    sheet_match = _BRACKET_SHEET.match(text, j)
-    if sheet_match and (sheet_match.end() < len(text) and text[sheet_match.end()] == "!"):
-        sheet = sheet_match.group(0)
-        j = sheet_match.end()
-    bang = False
-    if j < len(text) and text[j] == "!":
-        j += 1
-        bang = True
-    body = _scan_range_body(text, j)
-    if body is None and bang:
-        if deleted := _scan_deleted_ref(text, j):
-            return deleted
-        # [1]!TaxRate is a reference to a workbook-level name.
-        body = _scan_named_body(text, j)
-    if body is None:
-        return None
-    node, k = body
-    node["external"] = external
-    if sheet:
-        node["sheet"] = sheet
-    return node, k
+        return quoted[1:close], quoted[close + 1 :], j
+    return None, quoted, j
 
 
 def _scan_named_body(text: str, start: int) -> tuple[dict[str, Any], int] | None:
@@ -350,20 +327,13 @@ def _row_range(rows: re.Match[str]) -> dict[str, Any]:
 
 def _skip_sheet_qualifier(text: str, i: int) -> int:
     if i < len(text) and text[i] == "'":
-        j = i + 1
-        while j < len(text):
-            if text[j] == "'" and j + 1 < len(text) and text[j + 1] == "'":
-                j += 2
-                continue
-            if text[j] == "'":
-                j += 1
-                break
-            j += 1
-        else:
+        qualifier = _quoted_qualifier(text, i)
+        if qualifier is None:
             return i
-        if j < len(text) and text[j] == "!":
-            return j + 1
-        return i
+        _, sheet, end = qualifier
+        if not sheet:
+            raise FormulaSyntaxError("range end requires a sheet")
+        return end
     match = _UNQUOTED_SHEET.match(text, i)
     if match:
         return match.end()
