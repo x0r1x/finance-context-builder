@@ -212,7 +212,10 @@ def test_partial_read_and_overlapping_candidates():
         LayoutCell("S", 2, 2, "B2", cached_value="0", cache_type="n"),
         LayoutCell("S", 2, 3, "C2", cached_value="%", cache_type="s"),
     ]
-    index = PhysicalCellIndex(sheet, info, cells, read_ranges=["A1:C8", "F3:F8"])
+    bounds = PhysicalCellIndex.row_bounds(sheet.name, cells)
+    index = PhysicalCellIndex(
+        sheet, info, cells, read_ranges=["A1:C8", "F3:F8"], row_bounds=bounds,
+    )
     assert index.at("D2").kind == "unread" and index.at("D2").owners
     assert index.at("C7").location.merge == "C2:C8"
     assert index.at("F8").kind == "empty"
@@ -223,7 +226,9 @@ def test_partial_read_and_overlapping_candidates():
     assert _sources(owners["V"]) == [("A1", "GBP")]
     assert _sources(owners["H"]) == [("C2", "%")]
     horizontal.excluded_cols = [2]
-    updated = PhysicalCellIndex(sheet, info, cells, read_ranges=[])
+    partial = PhysicalCellIndex(sheet, info, cells, read_ranges=[])
+    assert partial.at("B2").owners[0].units == ()
+    updated = PhysicalCellIndex(sheet, info, cells, read_ranges=[], row_bounds=bounds)
     assert updated.at("B2").owners == (owners["V"],)
 
 
@@ -275,7 +280,10 @@ def _local(rows):
     cells = _records(rows)
     sheet, = detect_layout(cells).sheets
     info = SheetInfo(name=sheet.name, sheet_id=1)
-    return PhysicalCellIndex(sheet, info, cells, read_ranges=["A1:G12"])
+    return PhysicalCellIndex(
+        sheet, info, cells, read_ranges=["A1:J12"],
+        row_bounds=PhysicalCellIndex.row_bounds(sheet.name, cells),
+    )
 
 
 def test_report_caption_above_labels_and_no_leak_from_another_table():
@@ -296,6 +304,20 @@ def test_report_caption_above_labels_and_no_leak_from_another_table():
     ])
     assert _sources(separate.at("E2").owners[0]) == [("B2", "USD")]
     assert _sources(separate.at("B5").owners[0]) == []
+
+
+def test_corner_uses_all_periods_but_no_amounts_beyond_them():
+    for extra in ([], [None, 0.929]):
+        index = _local([
+            ["CHF", "Note", *(["FY 2036", "FY 2037", "FY 2038"] * 2), *extra],
+            ["Rent", None, 13, 14, 15, 16, 17, 18],
+            ["Sales", None, 31, 32, 33, 34, 35, 36],
+        ])
+        for addr, header in (("D2", "D1"), ("G2", "G1")):
+            owner, = index.at(addr).owners
+            assert owner.axis.header.addr == header
+            assert owner.axis.period_key == "2037"
+            assert _sources(owner) == ([] if extra else [("A1", "CHF")])
 
 
 def test_vertical_corner_and_shifted_units():

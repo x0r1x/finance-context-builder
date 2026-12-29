@@ -6,7 +6,7 @@ import re
 from bisect import bisect_left, bisect_right
 from collections import defaultdict
 from collections.abc import Iterable, Iterator, Mapping, Sequence
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from itertools import accumulate
 
 from finance_context.excel.a1 import _MAX_COL, format_addr, in_grid, parse_addr
@@ -135,6 +135,7 @@ class _Band:
     left: int
     right: int
     first_value: int
+    series: list[_Line] = field(default_factory=list)
 
 
 def _floor(bands: list[_Band], bottoms: list[int], i: int, left: int, right: int) -> int:
@@ -207,8 +208,9 @@ class PhysicalCellIndex:
     The layout defines table boundaries independently of the supplied subset.
     A missing declaration cannot be reconstructed from a matching currency.
     Vertically merged measures share one source per physical anchor.
-    For an unprefixed caption, verify both sides of the row. Pass row_bounds
-    from the uncropped source to certify its first and last occupied columns.
+    For an unprefixed caption, including an axis corner, verify both sides
+    of the row. Pass row_bounds from the uncropped source to certify the
+    first and last occupied columns.
     Without that evidence the read must reach an independent table or the
     sheet edge on each side. Bounds never make an unread position readable.
 
@@ -294,8 +296,21 @@ class PhysicalCellIndex:
         bottoms = list(accumulate((band.bottom for band in bands), max))
         bounds = row_bounds or {}
         for i, band in enumerate(bands):
-            if band.slots:
-                self._index_banners(bands, bottoms, i, bounds)
+            # A headerless matrix can be a second reading of one period
+            # of a vertical table. Its inferred label in the margin does
+            # not extend that table across an unrelated merged heading.
+            if band.block.kind == "matrix" and band.header == band.bottom:
+                for j in range(bisect_left(bottoms, band.header), i):
+                    other = bands[j]
+                    if (
+                        other.series and band.header in other.series[0].slots
+                        and {slot.header.col for slot in band.slots}
+                        <= {line.label.col for line in other.series}
+                    ):
+                        band.left = band.first_value
+                        break
+        for i in range(len(bands)):
+            self._index_banners(bands, bottoms, i, bounds)
         self._by_col.clear()
         self._text_cols.clear()
         self._anchors.clear()
@@ -398,37 +413,56 @@ class PhysicalCellIndex:
         # Even a merged caption needs evidence on both sides of its span.
         band = bands[i]
         left, right = bounds.get(row, (1, _MAX_COL))
-        left, right = min(band.left, left), max(band.right, right)
-        for j in range(bisect_left(bottoms, row), i):
+        periods = set()
+        # The occupied interval can be narrower than the table below.
+        # At an axis corner a neighbour may start on this very row.
+        for j in range(bisect_left(bottoms, row), len(bands)):
             other = bands[j]
             if other.header > row:
                 break
+            if other.block is band.block:
+                # Repeated calendars in one block share the corner.
+                if row == other.header:
+                    periods.update(s.header.col for s in other.slots if s.period_key)
+                continue
             if other.bottom < row:
                 continue
-            if other.right < band.left:
+            if other.right < band.left or (row < band.header and other.left <= band.left):
                 left = max(left, other.right + 1)
-            if other.left > band.right:
+            if other.left > band.right or (row < band.header and other.right >= band.right):
                 right = min(right, other.left - 1)
-        if not self._covered_row(row, left, right):
+        singleton = left == right and (row, left) in self._cells
+        if not singleton and not self._covered_row(row, left, right):
             return set()
 
+        # The ruler itself supplies years or series names next to its
+        # corner. They are not free-standing amounts or competing notes.
+        series = {line.label.col for line in band.series}
         candidates = set()
         plain = []
         for col in self._by_col:
-            if not left <= col <= right:
+            if not left <= col <= right or col in periods:
                 continue
             cell = self._cells.get((row, col))
             if not cell or (not cell.value and cell.formula is None):
                 continue
             text = (cell.value or "").strip()
             if (
-                (cell.formula is not None and not text) or cell.type in {"n", "e", "b", "d"}
+                cell.value is None or cell.type in {"n", "e", "b", "d"}
                 or parse_number(text) is not None or has_currency_pair(text)
             ):
                 return set()
+            if col in series:
+                continue
+            role = _caption_role(text)
+            if (
+                band.slots and row == band.header and band.left <= col < band.first_value
+                and role in {"note", "index", "unit"}
+            ):
+                continue
             if (row, col) in self._anchors and self._unit(row, col, banner=True):
                 candidates.add(col)
-            elif text and _caption_role(text) != "label":
+            elif text and role != "label":
                 plain.append(col)
 
         # A merge physically connects a caption to its columns even next
@@ -452,15 +486,29 @@ class PhysicalCellIndex:
                 captions[row] = self._caption_columns(row, bands, bottoms, i, bounds)
             return source.location.col in captions[row]
 
-        floor = _floor(bands, bottoms, i, band.left, band.right)
         block, slots, header = band.block, band.slots, band.header
+        if not slots:
+            first = band.first_value
+            col = block.label_col
+            above = self._above(first, col)
+            corner = self._unit(above, col, banner=True) if above else None
+            if (
+                corner and corner.location.row >= header
+                and self._connected(corner.location.row, first, col) and is_declaration(corner)
+            ):
+                for line in band.series:
+                    if corner.location.row >= line.label.row and corner not in line.units:
+                        line.units += (corner,)
+            return
+
         common = []
         corner = self._unit(header, block.label_col, banner=True)
-        if corner and corner.location.row == header:
+        if corner and corner.location.row == header and is_declaration(corner):
             common.append(corner)
         # A declared report unit can sit over a notes field, with section
         # headings in between. Match its physical text inside this band.
         if block.report_units:
+            floor = _floor(bands, bottoms, i, band.left, band.right)
             for col in sorted(self._by_col):
                 if not band.left <= col <= band.right:
                     continue
@@ -490,10 +538,10 @@ class PhysicalCellIndex:
         for slot in slots:
             col = slot.header.col
             row = self._above(header, col)
-            if row <= floor:
+            if not row:
                 continue
             span = self._merge(row, col)
-            if not span or span.top <= floor or not self._connected(span.top, header, col):
+            if not span or not self._connected(span.top, header, col):
                 continue
             # The anchor may be above an earlier table even when the slot
             # itself is outside it. Check the full span, including its margin.
@@ -638,10 +686,8 @@ class PhysicalCellIndex:
             cols.update(r.value_col for r in block.rows if r.value_col)
             top = min((r.row for r in block.rows if r.value_col), default=first)
             bands.append(_Band(
-                block, [], min(top, first), max(vertical), min(cols), max(cols), min(cols),
+                block, [], min(top, first), max(vertical), min(cols), max(cols), first,
             ))
-        corner_row = self._above(first, block.label_col) if first else 0
-        corner = self._unit(corner_row, block.label_col, banner=True) if corner_row else None
         label_merges = set()
         for row in block.rows:
             col = row.value_col or row.label_col or block.label_col
@@ -657,14 +703,12 @@ class PhysicalCellIndex:
                     and self._connected(source.location.row, first, col)
                 ):
                     units.append(source)
-                if (
-                    corner and corner.location.row >= row.row and corner not in units
-                    and self._connected(corner.location.row, first, block.label_col)
-                ):
-                    units.append(corner)
-                self._cols[col].append(_Line(
+                line = _Line(
                     block.block_id, label, vertical, tuple(units), set(), set(), fields,
-                ))
+                )
+                self._cols[col].append(line)
+                if vertical:
+                    bands[-1].series.append(line)
                 continue
             if label.merge:
                 label_merges.add(label.merge)
