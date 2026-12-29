@@ -28,11 +28,7 @@ class FormulaEngine:
                 raise FormulaSyntaxError("trailing tokens")
             check_ast(ast)
             origin_col, origin_row = parse_addr(addr)
-            source = f"{sheet}!{addr}"
-            template = "=" + _render(ast, origin_col, origin_row, self.sep, self.decimal)
-            parsed = ParsedFormula(ast=ast, template=template, unparsed=False)
-            _collect_edges(ast, sheet, source, parsed, suppress=False)
-            return parsed
+            return _from_ast(ast, sheet, addr, origin_col, origin_row, self.sep, self.decimal)
         except FormulaLimit as exc:
             return ParsedFormula.stopped(str(exc))
         except RecursionError:
@@ -53,19 +49,29 @@ def shift_parsed(
     decimal: str,
 ) -> ParsedFormula:
     """Move a parsed master onto another cell of the same shared group."""
-    if parsed.unparsed or parsed.ast is None:
+    tree = parsed.partial_ast if parsed.unparsed else parsed.ast
+    if tree is None:
         return ParsedFormula.stopped(parsed.reason or "syntax")
     try:
-        check_ast(parsed.ast)
+        check_ast(tree)
         dc = to_col - from_col
         dr = to_row - from_row
-        ast = parsed.ast if dc == 0 and dr == 0 else _shift_ast(parsed.ast, dc, dr)
-        source = f"{sheet}!{format_addr(to_col, to_row)}"
-        template = "=" + _render(ast, to_col, to_row, sep, decimal)
-        shifted = ParsedFormula(ast=ast, template=template, unparsed=False)
-        _collect_edges(ast, sheet, source, shifted, suppress=False)
-        return shifted
+        ast = tree if dc == 0 and dr == 0 else _shift_ast(tree, dc, dr)
+        addr = format_addr(to_col, to_row)
+        return _from_ast(ast, sheet, addr, to_col, to_row, sep, decimal)
     except FormulaLimit as exc:
         return ParsedFormula.stopped(str(exc))
     except RecursionError:
         return ParsedFormula.stopped("recursion")
+
+
+def _from_ast(
+    ast: dict, sheet: str, addr: str, col: int, row: int, sep: str, decimal: str
+) -> ParsedFormula:
+    parsed = ParsedFormula(ast=ast, template=None, unparsed=False)
+    _collect_edges(ast, sheet, f"{sheet}!{addr}", parsed, suppress=False)
+    if parsed.unparsed:
+        parsed.partial_ast, parsed.ast = ast, None
+    else:
+        parsed.template = "=" + _render(ast, col, row, sep, decimal)
+    return parsed

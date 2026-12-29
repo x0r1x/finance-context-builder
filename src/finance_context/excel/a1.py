@@ -8,8 +8,15 @@ _MAX_ROW = 1_048_576
 # Longer digit sequences cannot denote an Excel row or even fit a defined name.
 MAX_ADDRESS_DIGITS = 255
 _SHEET = re.compile(r"(?<![\w.])[\w.]+!")
-_COL_RANGE = re.compile(r"(?<![\w.])(\$?)([A-Za-z]{1,3}):(\$?)([A-Za-z]{1,3})(?![\w.(\[])")
-_ROW_RANGE = re.compile(r"(?<![\w.])(\$?)(\d+):(\$?)(\d+)(?![\w.])")
+# Match the whole pair for both the scanner and shared-formula shifts. The
+# qualifier on a second axis (E:Ops!G) must move with neither coordinate.
+_AXIS_QUALIFIER = r"((?:'(?:[^']|'')+'|(?:\[[^\]]+\])?[\w.]+)!)?"
+COL_RANGE = re.compile(
+    r"(?<![\w.])(\$?)([A-Za-z]{1,3}):" + _AXIS_QUALIFIER + r"(\$?)([A-Za-z]{1,3})(?![\w.(!\[])"
+)
+ROW_RANGE = re.compile(
+    r"(?<![\w.])(\$?)(\d+):" + _AXIS_QUALIFIER + r"(\$?)(\d+)(?![\w.!])"
+)
 
 _ADDR = re.compile(r"\$?([A-Za-z]+)\$?(\d+)")
 # A cell in formula text is not part of a longer token: not after a word character or
@@ -124,21 +131,21 @@ def shift_formula(formula: str, from_col: int, from_row: int, to_col: int, to_ro
             out.append(sheet.group())
             i = sheet.end()
             continue
-        if cols := _COL_RANGE.match(formula, i):
-            first, last = (col_to_index(c) for c in cols.group(2, 4))
+        if cols := COL_RANGE.match(formula, i):
+            first, last = (col_to_index(c) for c in cols.group(2, 5))
             if in_grid(first) and in_grid(last):
                 start = _shift_col(cols.group(1), first, dc)
-                end = _shift_col(cols.group(3), last, dc)
-                out.append(start + ":" + end)
+                end = _shift_col(cols.group(4), last, dc)
+                out.append(start + ":" + (cols.group(3) or "") + end)
             else:
                 out.append(cols.group())  # Pair of names, not grid columns.
             i = cols.end()
             continue
-        rows = _ROW_RANGE.match(formula, i) if ch == "$" or ch.isdigit() else None
+        rows = ROW_RANGE.match(formula, i) if ch == "$" or ch.isdigit() else None
         if rows:
             start = _shift_row(*rows.group(1, 2), dr)
-            end = _shift_row(*rows.group(3, 4), dr)
-            out.append(start + ":" + end)
+            end = _shift_row(*rows.group(4, 5), dr)
+            out.append(start + ":" + (rows.group(3) or "") + end)
             i = rows.end()
             continue
         match = _REF.match(formula, i)

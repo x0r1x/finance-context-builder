@@ -42,7 +42,7 @@ class NameIndex:
         self._local: dict[tuple[str, str], tuple[str, str]] = {}
         self._workbook: dict[str, str] = {}
         self._engine: FormulaEngine | None = None
-        self._parsed: dict[str, _Definition] = {}
+        self._parsed: dict[tuple[str, str | None], _Definition] = {}
         for item in defined_names or []:
             fields = _defined_fields(item)
             if fields is None:
@@ -64,7 +64,7 @@ class NameIndex:
         formula, home = found
         # A bracket or #REF! inside an Excel string is just text. Parse first
         # so every definition goes through the same budgets and tokenization.
-        ast, reason, external = self._definition(formula)
+        ast, reason, external = self._definition(formula, home)
         if ast is None:
             return reason
         if external:
@@ -77,7 +77,7 @@ class NameIndex:
     def operand_stop(self, target: str, source_sheet: str) -> str | None:
         """Check the same one-level definition without constructing a dependency."""
         found = self._formula(target, source_sheet)
-        return self._definition(found[0]).reason if found is not None else None
+        return self._definition(*found).reason if found is not None else None
 
     def _formula(self, target: str, source_sheet: str) -> tuple[str, str | None] | None:
         sheet, qualified, name = target.rpartition("!")
@@ -95,19 +95,22 @@ class NameIndex:
             return workbook, None
         return None
 
-    def _definition(self, formula: str) -> _Definition:
+    def _definition(self, formula: str, home: str | None) -> _Definition:
         if too_long(formula):
             return _Definition(None, "length", False)
-        if formula in self._parsed:
-            return self._parsed[formula]
+        # A range with only its end qualified depends on the definition's
+        # home sheet. Reuse other expressions across scopes as before.
+        key = (formula, home if ":" in formula and "!" in formula else None)
+        if key in self._parsed:
+            return self._parsed[key]
         if self._engine is None:
             self._engine = FormulaEngine()
         text = formula if formula.startswith("=") else f"={formula}"
-        parsed = self._engine.parse(text, sheet="_", addr="A1")
-        self._parsed[formula] = _Definition(
+        parsed = self._engine.parse(text, sheet=home or "", addr="A1")
+        self._parsed[key] = _Definition(
             parsed.ast, parsed.reason, _has_external_operand(parsed.ast)
         )
-        return self._parsed[formula]
+        return self._parsed[key]
 
 
 def resolve_defined_name_edges(

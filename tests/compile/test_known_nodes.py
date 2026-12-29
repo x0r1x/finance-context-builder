@@ -19,7 +19,7 @@ from finance_context.models.context import SCHEMA_VERSION
 from finance_context.settings import Settings
 from finance_context.store.fs import read_parquet
 
-_SCHEMA_ID = "09cb24be58b8af844eed237a85507206bf843c39f26c0f9efced86e78a59a9a8"
+_SCHEMA_ID = "342b0ea6edceccf33066ab79e82fa5c443d83bcde7bf89c915ed59b00aed7d4b"
 
 
 def test_compile_schema_id_includes_canonical_edges_and_cache_type() -> None:

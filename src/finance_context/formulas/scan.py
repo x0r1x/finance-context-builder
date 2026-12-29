@@ -4,7 +4,7 @@ import re
 from dataclasses import dataclass
 from typing import Any
 
-from finance_context.excel.a1 import MAX_ADDRESS_DIGITS, col_to_index, in_grid
+from finance_context.excel.a1 import COL_RANGE, MAX_ADDRESS_DIGITS, ROW_RANGE, col_to_index, in_grid
 from finance_context.formulas.bounds import FormulaLimit
 
 _ERRORS = (
@@ -22,12 +22,6 @@ _ERRORS = (
 # Up to three column letters and nothing word-like after the row: `LOG10(`, `DEC2HEX`
 # and `Table1[` are not cells. `in_grid` then drops `Rate1` and `XFE1`.
 _CELL_BODY = re.compile(r"(\$?)([A-Za-z]{1,3})(\$?)(\d+)(?![\w.(\[])")
-
-
-_COL_PAIR = re.compile(r"(\$?)([A-Za-z]{1,3}):(\$?)([A-Za-z]{1,3})(?![\w.(\[])")
-
-
-_ROW_PAIR = re.compile(r"(\$?)(\d+):(\$?)(\d+)(?!\d)")
 
 
 _UNQUOTED_SHEET = re.compile(r"[^\W\d][\w.]*!")
@@ -67,9 +61,9 @@ def _tokenize(text: str, decimal: str, sep: str) -> list[Token]:
             tokens.append(Token("ERROR", err, i))
             i += len(err)
             continue
-        if ch.isdigit() and (rows := _ROW_PAIR.match(text, i)):
+        if ch.isdigit() and (rows := ROW_RANGE.match(text, i)):
             # Unanchored row ranges (9:10) would otherwise start as a number.
-            tokens.append(Token("REF", _row_range(rows), i))
+            tokens.append(Token("REF", _axis_range(rows, "row"), i))
             i = rows.end()
             continue
         if ch.isdigit() or (
@@ -175,28 +169,10 @@ def _scan_number(text: str, i: int, decimal: str) -> tuple[float, int]:
 
 
 def _scan_reference(text: str, i: int) -> tuple[dict[str, Any], int] | None:
-    if text[i] == "'":
-        qualifier = _quoted_qualifier(text, i)
-        if qualifier is None:
-            return None
-        external, sheet, j = qualifier
-    elif text[i] == "[":
-        close = text.find("]", i)
-        if close <= i + 1:
-            return None
-        external = text[i + 1 : close]
-        j = close + 1
-        sheet_match = _BRACKET_SHEET.match(text, j)
-        sheet = sheet_match.group() if sheet_match else ""
-        j += len(sheet)
-        if not text.startswith("!", j):
-            return None
-        j += 1
-    elif sheet_match := _UNQUOTED_SHEET.match(text, i):
-        external, sheet, j = None, sheet_match.group()[:-1], sheet_match.end()
-    else:
+    qualifier = _qualifier(text, i)
+    if qualifier is None:
         return _scan_range_body(text, i)
-
+    external, sheet, j = qualifier
     # Classify before falling back to a name: [2]!XFE6 can be a workbook
     # name, but [2]!XFD6 is a coordinate missing its sheet, even without $.
     body = _scan_range_body(text, j)
@@ -214,6 +190,29 @@ def _scan_reference(text: str, i: int) -> tuple[dict[str, Any], int] | None:
     if sheet:
         node["sheet"] = sheet
     return node, end
+
+
+def _qualifier(text: str, i: int) -> tuple[str | None, str, int] | None:
+    """Read the same book and sheet syntax on either side of a colon."""
+    if i >= len(text):
+        return None
+    if text[i] == "'":
+        return _quoted_qualifier(text, i)
+    if text[i] == "[":
+        close = text.find("]", i)
+        if close <= i + 1:
+            return None
+        external = text[i + 1 : close]
+        j = close + 1
+        sheet_match = _BRACKET_SHEET.match(text, j)
+        sheet = sheet_match.group() if sheet_match else ""
+        j += len(sheet)
+        if not text.startswith("!", j):
+            return None
+        return external, sheet, j + 1
+    if match := _UNQUOTED_SHEET.match(text, i):
+        return None, match.group()[:-1], match.end()
+    return None
 
 
 def _quoted_qualifier(text: str, i: int) -> tuple[str | None, str, int] | None:
@@ -287,54 +286,49 @@ def _scan_range_body(text: str, i: int) -> tuple[dict[str, Any], int] | None:
         start = _cell_node(cell)
         j = cell.end()
         if j < len(text) and text[j] == ":":
-            k = _skip_sheet_qualifier(text, j + 1)
+            qualifier = _qualifier(text, j + 1)
+            k = qualifier[2] if qualifier else j + 1
             cell2 = _grid_cell(text, k)
             if cell2 is None and _CELL_BODY.match(text, k):
                 raise FormulaLimit("address")
             if cell2:
-                return (
-                    {"op": "range", "start": start, "end": _cell_node(cell2)},
-                    cell2.end(),
-                )
+                end = _cell_node(cell2)
+                if qualifier:
+                    _qualify_end(end, qualifier)
+                return {"op": "range", "start": start, "end": end}, cell2.end()
         return start, j
-    cols = _COL_PAIR.match(text, i)
-    if cols and in_grid(col_to_index(cols.group(2))) and in_grid(col_to_index(cols.group(4))):
-        return (
-            {
-                "op": "range",
-                "col_only": True,
-                "start": {"col": col_to_index(cols.group(2)), "abs_col": cols.group(1) == "$"},
-                "end": {"col": col_to_index(cols.group(4)), "abs_col": cols.group(3) == "$"},
-            },
-            cols.end(),
-        )
-    if rows := _ROW_PAIR.match(text, i):
-        return _row_range(rows), rows.end()
+    cols = COL_RANGE.match(text, i)
+    if cols and in_grid(col_to_index(cols.group(2))) and in_grid(col_to_index(cols.group(5))):
+        return _axis_range(cols, "col"), cols.end()
+    if rows := ROW_RANGE.match(text, i):
+        return _axis_range(rows, "row"), rows.end()
     return None
 
 
-def _row_range(rows: re.Match[str]) -> dict[str, Any]:
-    for digits in rows.group(2, 4):
-        if len(digits) > MAX_ADDRESS_DIGITS or not in_grid(1, int(digits)):
-            raise FormulaLimit("address")
-    return {
-        "op": "range",
-        "row_only": True,
-        "start": {"row": int(rows.group(2)), "abs_row": rows.group(1) == "$"},
-        "end": {"row": int(rows.group(4)), "abs_row": rows.group(3) == "$"},
-    }
+def _axis_range(pair: re.Match[str], axis: str) -> dict[str, Any]:
+    def point(anchor: str, coord: str) -> dict[str, Any]:
+        if axis == "row":
+            if len(coord) > MAX_ADDRESS_DIGITS or not in_grid(1, int(coord)):
+                raise FormulaLimit("address")
+            value = int(coord)
+        else:
+            value = col_to_index(coord)
+        return {axis: value, f"abs_{axis}": bool(anchor)}
+
+    start = point(*pair.group(1, 2))
+    end = point(*pair.group(4, 5))
+    if pair.group(3):
+        qualifier = _qualifier(pair.string, pair.start(3))
+        if qualifier is None or qualifier[2] != pair.end(3):
+            raise FormulaSyntaxError("invalid axis qualifier")
+        _qualify_end(end, qualifier)
+    return {"op": "range", f"{axis}_only": True, "start": start, "end": end}
 
 
-def _skip_sheet_qualifier(text: str, i: int) -> int:
-    if i < len(text) and text[i] == "'":
-        qualifier = _quoted_qualifier(text, i)
-        if qualifier is None:
-            return i
-        _, sheet, end = qualifier
-        if not sheet:
-            raise FormulaSyntaxError("range end requires a sheet")
-        return end
-    match = _UNQUOTED_SHEET.match(text, i)
-    if match:
-        return match.end()
-    return i
+def _qualify_end(end: dict[str, Any], qualifier: tuple[str | None, str, int]) -> None:
+    external, sheet, _ = qualifier
+    if not sheet:
+        raise FormulaSyntaxError("range end requires a sheet")
+    end["sheet"] = sheet
+    if external:
+        end["external"] = external

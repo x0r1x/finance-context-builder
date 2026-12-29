@@ -411,6 +411,11 @@ def _take_cell(
                 elif chosen.compile_ast_zlib and not chosen.parse_streaming:
                     ast_json = zlib.compress(ast_json.encode("utf-8"), 1)
                 edges.extend(parsed.edges)
+        elif parsed.partial_ast is not None:
+            # Only the conflicting range was suppressed. Keep independent
+            # references and name diagnostics without publishing a partial AST.
+            _intern_resolved_edges(parsed, names, pool, stops, sheet_s, addr_s)
+            edges.extend(parsed.edges)
         if unparsed and not name_stopped:
             stop = {"sheet": sheet_s, "addr": addr_s, "reason": parsed.reason or "serialization"}
             stops.write(json.dumps(stop, ensure_ascii=False) + "\n")
@@ -573,9 +578,9 @@ def _release_parsed(
         parsed.edges.clear()
         parsed.operand_names = None
         if not shared or last:
-            parsed.ast = None
+            parsed.ast = parsed.partial_ast = None
         if last:
-            master.ast = None
+            master.ast = master.partial_ast = None
             if master is not parsed:
                 master.edges.clear()
             if key is not None:
@@ -593,8 +598,9 @@ def compile_schema_id() -> str:
     # RANGE_NODE_MIN_CELLS decides which ranges compile to one node edge, so IR
     # compiled under another threshold is stale.
     node_min = f"range-node-min={active_range_node_min_cells()}"
-    # Прежняя версия сохраняла разное написание цели в двух списках рёбер.
-    payload = "\n".join([*names, "name-edges-2", "range-nodes-2", node_min])
+    # Older IR may omit dynamic name stops or attribute both range endpoints
+    # to the first sheet. It cannot be reused even when stage maps are missing.
+    payload = "\n".join([*names, "name-edges-3", "range-nodes-3", node_min])
     return hashlib.sha256(payload.encode()).hexdigest()
 
 

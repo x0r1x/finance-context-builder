@@ -75,6 +75,17 @@ def _collect_edges(
     if op in {"unary", "percent"}:
         _collect_edges(node["expr"], current_sheet, source, parsed, suppress=suppress)
         return
+    if op == "range" and not node.get("named"):
+        end = node["end"]
+        # An implicit end inherits the first qualifier. An explicit end
+        # must agree with the first book and effective sheet, even in OFFSET.
+        if "sheet" in end and (
+            end.get("external") != node.get("external")
+            or end["sheet"].casefold() != (node.get("sheet") or current_sheet).casefold()
+        ):
+            parsed.unparsed = True
+            parsed.reason = "range_qualifier"
+            return
     if op == "range" and node.get("named"):
         parsed.note_operand(node["start_name"])
         parsed.note_operand(node["end_name"])
@@ -280,14 +291,15 @@ def _render_ref(node: dict[str, Any], ocol: int, orow: int) -> str:
 
 def _render_range(node: dict[str, Any], ocol: int, orow: int) -> str:
     prefix = _sheet_prefix(node)
+    end_prefix = _sheet_prefix(node["end"])
     if node.get("col_only"):
         c1 = _r1c1(node["start"]["col"], 1, node["start"].get("abs_col", False), False, ocol, orow)
         c2 = _r1c1(node["end"]["col"], 1, node["end"].get("abs_col", False), False, ocol, orow)
-        return prefix + c1[c1.index("C") :] + ":" + c2[c2.index("C") :]
+        return prefix + c1[c1.index("C") :] + ":" + end_prefix + c2[c2.index("C") :]
     if node.get("row_only"):
         r1 = _r1c1(1, node["start"]["row"], False, node["start"].get("abs_row", False), ocol, orow)
         r2 = _r1c1(1, node["end"]["row"], False, node["end"].get("abs_row", False), ocol, orow)
-        return prefix + r1[: r1.index("C")] + ":" + r2[: r2.index("C")]
-    a = _render_ref({**node["start"], "sheet": None}, ocol, orow)
-    b = _render_ref({**node["end"], "sheet": None}, ocol, orow)
+        return prefix + r1[: r1.index("C")] + ":" + end_prefix + r2[: r2.index("C")]
+    a = _render_ref(node["start"], ocol, orow)
+    b = _render_ref(node["end"], ocol, orow)
     return prefix + a + ":" + b

@@ -31,6 +31,9 @@ class ParsedFormula:
     reason: str | None = None
     # Dynamic operands and endpoints of named ranges have no individual edges.
     operand_names: dict[str, str] | None = None
+    # Only for shifting shared formulas with an unrepresentable range.
+    # Consumers must never treat this tree as a complete parsed formula.
+    partial_ast: dict[str, Any] | None = field(default=None, repr=False)
 
     def note_operand(self, target: str) -> None:
         """Check this name once per formula, retaining the first spelling."""
