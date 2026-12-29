@@ -1108,8 +1108,10 @@ def _write_meta(dest_dir: Path, **fields: object) -> None:
     meta["generation"] = generation
     if dest_dir.parent.name == "jobs":
         meta["session"] = dest_dir.parent.parent.name
-    if fields.get("release"):
-        meta["release"] = fields["release"]
+        # Standalone exports keep deterministic metadata. Only session jobs
+        # expose an independently restorable status and SSE record.
+        if fields.get("release"):
+            meta["release"] = fields["release"]
     meta["publisher"] = publisher_stamp()
     meta["stages"] = stamped_stages()
     meta["build_commit"] = build_commit()

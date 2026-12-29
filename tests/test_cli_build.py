@@ -18,6 +18,27 @@ def _offline_settings(**kwargs: object) -> Settings:
     )
 
 
+def test_portable_metadata_and_distinct_export_releases(tmp_path: Path, capsys) -> None:
+    source = build_xlsx(
+        tmp_path / "operating.xlsx",
+        sheets=[SheetSpec("Ops", [CellSpec("G8", "91"), CellSpec("H8", "91", "G8")])],
+    )
+    exports = (tmp_path / "one", tmp_path / "two")
+    releases = set()
+    for dest in exports:
+        marker = dest / "meta/publication.json"
+        build(source, output=dest, data_dir=tmp_path)
+        assert capsys.readouterr().out.strip().endswith("succeeded")
+        release = json.loads(marker.read_bytes())["release"]
+        releases.add(release)
+        build(source, output=dest, data_dir=tmp_path)
+        assert capsys.readouterr().out.strip().endswith("reused")
+        assert json.loads(marker.read_bytes())["release"] == release
+    assert len(releases) == 2
+    first, second = (dest / "meta/meta.json" for dest in exports)
+    assert first.read_bytes() == second.read_bytes()
+
+
 def test_build_reuses_a_snapshot_until_the_publisher_changes(
     tmp_path: Path, capsys, monkeypatch
 ) -> None:

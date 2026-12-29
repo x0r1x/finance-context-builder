@@ -384,9 +384,13 @@ def job_matches(dest: Path, meta: dict) -> bool:
     if not marker.exists():
         return "release" not in meta  # Pre-marker job records.
     stamp = read_stamp(marker)
+    if dest.parent.name == "jobs":
+        if stamp.get("release") != meta.get("release"):
+            return False
+    elif stamp.get("job_id") != meta.get("job_id") or stamp.get("session") is not None:
+        return False
     return (
         owns_publication(dest, stamp)
-        and stamp.get("release") == meta.get("release")
         and FileSnapshot.capture(dest / CONTEXT[0]).published(stamp, dest)
         and stamp.get("generation") == meta.get("generation")
         and stamp.get("source_filename") == meta.get("source_filename")
