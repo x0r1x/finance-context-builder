@@ -435,9 +435,11 @@ class PhysicalCellIndex:
         if not singleton and not self._covered_row(row, left, right):
             return set()
 
-        # The ruler itself supplies years or series names next to its
-        # corner. They are not free-standing amounts or competing notes.
+        # Both transposed series and non-calendar value fields have
+        # their own names. Still check these cells for a quote below.
         series = {line.label.col for line in band.series}
+        if row == band.header:
+            series.update(slot.header.col for slot in band.slots if slot.role == "value")
         candidates = set()
         plain = []
         for col in self._by_col:
@@ -508,12 +510,18 @@ class PhysicalCellIndex:
         # A declared report unit can sit over a notes field, with section
         # headings in between. Match its physical text inside this band.
         if block.report_units:
-            floor = _floor(bands, bottoms, i, band.left, band.right)
             for col in sorted(self._by_col):
                 if not band.left <= col <= band.right:
                     continue
                 rows = self._by_col[col]
-                for j in range(bisect_left(rows, header) - 1, -1, -1):
+                stop = bisect_left(rows, header)
+                if not stop:
+                    continue
+                # Only an intervening table in the declaration's own
+                # columns can block it. Stop scanning at the anchor's
+                # barrier and check the remaining span for each merge.
+                floor = _floor(bands, bottoms, i, col, col)
+                for j in range(stop - 1, -1, -1):
                     row = rows[j]
                     if row <= floor or not self._connected(row, header, col):
                         break
@@ -523,7 +531,10 @@ class PhysicalCellIndex:
                     # A merge wholly above the stub can declare a report unit.
                     # A merge over periods only applies to the covered slots.
                     span = self._merge(row, col)
-                    if span and span.right >= band.first_value:
+                    if span and (
+                        span.right >= band.first_value
+                        or row <= _floor(bands, bottoms, i, span.left, span.right)
+                    ):
                         continue
                     text = unit.text.strip()
                     if _DECLARATION.sub("", text) not in block.report_units:
