@@ -52,6 +52,32 @@ def _direct(sheet: str, addr: str, before: str, after: str) -> Correction | None
     return Correction(after, target, parsed.template)
 
 
+def reconcile_targets(edges: list[dict]) -> None:
+    """Resolve the endpoint before indexing either direction of a revised table.
+
+    The structural receipt pins each source, kind and range_ref, including
+    multiplicity. For a single physical reference (even repeated), the
+    committed address is definitive until a formula correction supersedes it.
+    Multi-input expressions retain their supported per-edge corrections.
+    """
+    physical = {"ref", "cross_sheet"}
+    references: dict[str, set[str]] = {}
+    for edge in edges:
+        if edge.get("kind") in physical and (ref := edge.get("range_ref")):
+            references.setdefault(edge["source"], set()).add(ref)
+    for edge in edges:
+        ref = edge.get("range_ref")
+        target = edge.get("target")
+        if not ref or not target or ref == target or edge.get("kind") not in physical:
+            continue
+        if ":" in ref.rsplit("!", 1)[-1]:
+            continue
+        if len(references[edge["source"]]) == 1:
+            edge["target"] = ref
+        else:
+            edge["range_ref"] = target
+
+
 @lru_cache(maxsize=8)
 def formula_changes(cells: FileSnapshot, graph: FileSnapshot) -> dict[str, Correction | None]:
     links = json.loads(graph.path.read_bytes())["links"]

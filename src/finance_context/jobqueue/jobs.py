@@ -73,6 +73,7 @@ def execute_job(payload: dict[str, object]) -> Retry | None:
         current.meta["generation"] = generation
         current.save_meta()
     raw_name = payload.get("source_filename")
+    filename = raw_name if isinstance(raw_name, str) and raw_name else None
     log_event(
         _LOGGER,
         logging.INFO,
@@ -83,7 +84,7 @@ def execute_job(payload: dict[str, object]) -> Retry | None:
         queue=settings.queue_name,
         generation=generation,
         rq_job_id=None if current is None else current.id,
-        source_filename=raw_name if isinstance(raw_name, str) and raw_name else None,
+        source_filename=filename,
     )
     emit_progress(
         settings,
@@ -125,7 +126,7 @@ def execute_job(payload: dict[str, object]) -> Retry | None:
             return Retry(max=seen + 1, interval=interval)
         proc = spawn_child(
             run_child,
-            (data_dir, job_id, generation, session_id, os.getpid()),
+            (data_dir, job_id, generation, session_id, os.getpid(), filename),
             malloc_arena_max=settings.job_malloc_arena_max,
             name=f"finance-job-{job_id[:8]}",
         )

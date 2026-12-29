@@ -1,9 +1,11 @@
-"""Session job list. Reads meta.json only."""
+"""Session jobs with publication ownership checks."""
 
 from __future__ import annotations
 
 import json
 from pathlib import Path
+
+from finance_context.store.publication import job_matches
 
 
 def list_session_jobs(
@@ -28,7 +30,7 @@ def list_session_jobs(
         if resolved != root.joinpath(path.name):
             continue
         meta = _read_meta(path / "meta" / "meta.json")
-        if meta is None or meta.get("job_id", path.name) != path.name:
+        if meta is None or not job_matches(path, meta):
             continue
         if status is not None and meta.get("status") != status:
             continue

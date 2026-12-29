@@ -43,12 +43,12 @@ from finance_context.jobqueue.queue import (
     QueueUnavailable,
     rq_job_id,
 )
-from finance_context.jobqueue.spawn import horse_owner_alive, run_lock_busy
+from finance_context.jobqueue.spawn import HORSE_FILE, horse_owner_alive, run_lock_busy
 from finance_context.models.context import JobStatus
 from finance_context.observability import log_event
 from finance_context.settings import Settings
 from finance_context.store.fs import file_lock, update_json, write_json
-from finance_context.store.publication import PUBLICATION, read_stamp
+from finance_context.store.publication import PUBLICATION, job_matches, next_generation, read_stamp
 
 router = APIRouter()
 
@@ -310,7 +310,7 @@ def _load_meta(dest: Path) -> dict | None:
         meta = json.loads(meta_path.read_text(encoding="utf-8"))
     except (OSError, json.JSONDecodeError):
         return None
-    if not isinstance(meta, dict):
+    if not isinstance(meta, dict) or not job_matches(dest, meta):
         return None
     return meta
 
@@ -352,9 +352,6 @@ def _accept_upload(
                 return _dedup(ctx, job_id, dest)
             if not ensure_upload(shared, data, digest):
                 raise _JobStillRunning
-            owner = dest / "owner.json"
-            if read_stamp(owner).get("content_sha256") != digest:
-                write_json(owner, {"content_sha256": digest, "source_filename": filename})
             return _enqueue_or_reuse(
                 ctx, filename, digest, job_id, dest, shared, rebuild=rebuild
             )
@@ -611,6 +608,9 @@ def _enqueue_or_reuse(
     ):
         ready = None
     if ready is not None and not rebuild:
+        owner = {"content_sha256": digest, "source_filename": ready.get("source_filename")}
+        if read_stamp(dest / "owner.json") != owner:
+            write_json(dest / "owner.json", owner)
         log_event(
             _LOGGER,
             logging.INFO,
@@ -630,7 +630,13 @@ def _enqueue_or_reuse(
         queue.delete(rq_id)
     if queue.session_inflight(settings.session_id) >= settings.job_queue_max_per_session:
         raise ApiError(429, "too_many_jobs", headers=_retry_after(ctx))
-    generation = max(1, _disk_generation(stored) + 1)
+    generation = next_generation(dest, stored)
+    # A restored directory may contain a dead horse record even when its
+    # job metadata is foreign. Do not let that record identify the new run
+    # during the gap between RQ started and the new horse taking its lock.
+    if generation == _disk_generation(read_stamp(dest / HORSE_FILE)):
+        generation += 1
+    write_json(dest / "owner.json", {"content_sha256": digest, "source_filename": filename})
     # Session publications only. Keep meta so the stage map and generation
     # survive. Shared files stay until the child holds shared/books/{job_id}/.lock.
     # Physical damage is evaluated again under the book lock. Do not
@@ -653,6 +659,8 @@ def _enqueue_or_reuse(
     def stamp(current: dict) -> dict:
         updated = dict(current)
         updated["job_id"] = job_id
+        updated.pop("release", None)
+        updated["session"] = settings.session_id
         updated["source_filename"] = filename
         updated["content_sha256"] = digest
         updated["generation"] = generation

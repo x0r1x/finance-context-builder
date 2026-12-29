@@ -558,12 +558,15 @@ class Pipeline:
         outputs.update(identities(dest_dir, CONTEXT[1:]))
         if inputs != provenance(book, self.settings, job_id):
             raise ValueError("shared build changed during publication")
-        commit_publication(dest_dir, book, job_id, inputs, outputs)
+        release = commit_publication(
+            dest_dir, book, job_id, inputs, outputs, generation, source_filename,
+        )
         _write_meta(
             dest_dir,
             job_id=job_id,
             status=status,
             stage="done",
+            release=release,
             source_filename=source_filename,
             content_sha256=content_sha256,
             warnings=doc.warnings,
@@ -624,7 +627,8 @@ def run_job_process(
 
 
 def run_queued_job(
-    data_dir: str, job_id: str, generation: int = 0, session_id: str = "local"
+    data_dir: str, job_id: str, generation: int = 0, session_id: str = "local",
+    source_filename: str | None = None,
 ) -> None:
     """RQ spawn child. One :meth:`Pipeline.run`, then exit.
 
@@ -635,7 +639,10 @@ def run_queued_job(
     """
     token = enable_progress()
     try:
-        _run_pipeline_child(data_dir, job_id, generation, session_id, wait_on_busy=False)
+        _run_pipeline_child(
+            data_dir, job_id, generation, session_id, wait_on_busy=False,
+            source_filename=source_filename,
+        )
     finally:
         reset_progress(token)
 
@@ -647,6 +654,7 @@ def _run_pipeline_child(
     session_id: str,
     *,
     wait_on_busy: bool,
+    source_filename: str | None = None,
 ) -> None:
     """Run one book on this process's main thread."""
     settings = Settings(data_dir=Path(data_dir), session_id=session_id)
@@ -657,7 +665,7 @@ def _run_pipeline_child(
     dest = session_job_dir(settings.data_dir, job_id, settings.session_id)
     shared = shared_book_dir(settings.data_dir, job_id)
     pipeline = Pipeline(settings)
-    with bind_log_context(job_id, _owner_name(dest)):
+    with bind_log_context(job_id, source_filename or _owner_name(dest)):
         try:
             if wait_on_busy:
                 execute_job(
@@ -671,6 +679,7 @@ def _run_pipeline_child(
                 pipeline.run(
                     dest,
                     job_id=job_id,
+                    source_filename=source_filename,
                     generation=generation,
                     shared_dir=shared,
                 )
@@ -1097,6 +1106,10 @@ def _write_meta(dest_dir: Path, **fields: object) -> None:
         error=fields.get("error"),  # type: ignore[arg-type]
     ).model_dump(mode="json")
     meta["generation"] = generation
+    if dest_dir.parent.name == "jobs":
+        meta["session"] = dest_dir.parent.parent.name
+    if fields.get("release"):
+        meta["release"] = fields["release"]
     meta["publisher"] = publisher_stamp()
     meta["stages"] = stamped_stages()
     meta["build_commit"] = build_commit()

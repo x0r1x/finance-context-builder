@@ -95,6 +95,10 @@ A release belongs to one session and book on a local filesystem. Under the book 
 3. Layout and IR feed the graph, then context uses them and the selected copy sources. Catalog reads context, summary uses both documents, observations also uses IR cells and deep queries traverse the graph. The v3 marker records scope, source hashes, stage versions, settings, file identities, projection checksums and a fresh UUIDv4 per commit. Two writers publishing identical bytes at generation 1 get different IDs. Reuse and restart preserve the stored ID.
 4. Readers check inputs before and after reading, including HEAD and 304. Unchanged files use metadata. A revised table requires origin and membership checks and comparison of expressions with published links. Absolute references to the same cell are allowed. A corrected direct physical reference replaces the edge in both directions without inheriting the former unit. A changed range requires rebuilding affected paths. Conflicting static documents are unavailable. Projection edits outside the marker are for unpinned reads only. Pinning requires an intact release. HTTP opens new reports locally because a MinIO export key can outlive its release. Export remains a separate copy.
 
+The marker records the operation's filename and generation. The terminal `meta.json` references the release ID. Job listings, status, the initial SSE snapshot and reuse check the session, job and operation against that marker. Foreign metadata is omitted from listings and makes status and SSE unavailable until repaired. Verified documents keep their own name. RQ passes the name from the POST to the build process. If the job record is lost, the committed generation provides the baseline for a new job. A previous worker record must not identify the new run.
+
+On revised edge tables, the structural receipt pins `range_ref` for a single physical reference. FCB reconciles the endpoint before indexing both directions, including cross-sheet and repeated references. A supported edit to the formula supplies the new target. If a missing graph prevents checking revised cells, static documents remain unavailable. The independent catalog still supports unpinned reads.
+
 ### Reader contract
 
 * Start with `HEAD /v1/context-jobs/{job_id}/catalog`. Echo the opaque `FCB-Publication` response header on every GET and supported HEAD in the operation, including all pages, graph, trace, summary, context and observations. Verify the returned header even on 304.
@@ -103,7 +107,7 @@ A release belongs to one session and book on a local filesystem. Under the book 
 
 ### Migration and rollback
 
-Upgrade API and workers together. Earlier pipeline markers require recovery (409) by POST or CLI build from the original. Early standalone reports without a marker can still serve owner-checked unpinned documents. Keep originals and the previous store. To roll back, disable pinning on clients, stop writers, restore the previous API and workers with their previous store or rebuild from originals into a fresh directory. Do not carry over converted ZIPs for XLS. Older code trusted mtimes.
+Upgrade API and workers together. Earlier pipeline markers require recovery (409) by POST or CLI build from the original. Early standalone XLSX reports without a marker can still serve owner-checked unpinned documents. Markerless XLS reports require a verified conversion and rebuild before serving documents or slices. Older v3 releases without an operation binding keep their document ID, but status and SSE need a POST or CLI build. Keep originals and the previous store. To roll back, disable pinning on clients, stop writers, restore the previous API and workers with their previous store or rebuild from originals into a fresh directory. Do not carry over converted ZIPs for XLS. Older code trusted mtimes.
 
 ## API
 

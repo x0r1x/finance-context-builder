@@ -8,14 +8,20 @@ import sys
 import time
 from pathlib import Path
 
+import pyarrow.parquet as pq
 import pytest
 import xlwt
+from fastapi.testclient import TestClient
 from tests.api.conftest import _app, _book_dir, _job_dir, _wait_for_terminal
+from tests.api.test_b02_publication import _unavailable
 from tests.helpers.xlsx import CellSpec, SheetSpec, build_xlsx
 
+from finance_context import cli
+from finance_context.api.app import create_app
 from finance_context.excel.legacy import CONVERSION, SOURCE
 from finance_context.jobqueue.queue import INFLIGHT_STATUSES, rq_job_id
 from finance_context.jobqueue.spawn import run_lock_busy
+from finance_context.settings import Settings
 
 
 def _pair(root, amount):
@@ -130,3 +136,52 @@ def test_worker_never_adopts_another_conversion(tmp_path, models, stream, monkey
             assert (original / "source.xls").read_bytes() == a.read_bytes()
             _, state = publish(a)
             assert state["generation"] == repaired["generation"]
+
+
+@pytest.mark.parametrize("stream", [False, True])
+def test_markerless_xls_requires_a_verified_rebuild(tmp_path, models, stream, monkeypatch, capsys):
+    for key in ("PARSE_STREAMING", "JSON_STREAM", "GRAPH_STREAM"):
+        monkeypatch.setenv(key, str(stream))
+    a, b = models
+    root = tmp_path / "data"
+
+    def build(status):
+        cli.build(a, data_dir=root)
+        assert capsys.readouterr().out.strip().endswith(status)
+
+    build("succeeded")
+    dest = next((root / "sessions/local/jobs").iterdir())
+    book = _book_dir(tmp_path, dest.name)
+    url = f"/v1/context-jobs/{dest.name}/"
+    with TestClient(create_app(Settings(data_dir=root, embedded_worker=False))) as api:
+        paths = ["catalog", "summary", "observations?q=Долг"]
+        tags = {name: api.get(url + name).headers["etag"] for name in paths}
+        for stripped in (False, True):
+            # Preserve A's identity even inside the report, as the old pipeline
+            # did when it consumed B's converted file at A's path.
+            for name in ("context.json", "context.md"):
+                path = dest / "context" / name
+                assert b"331" in path.read_bytes()
+                path.write_bytes(path.read_bytes().replace(b"331", b"997"))
+            shutil.copyfile(b.with_suffix(".xlsx"), book / SOURCE)
+            (book / CONVERSION).unlink()
+            (dest / "meta/publication.json").unlink()
+            if stripped:
+                (dest / "meta/meta.json").unlink()
+                (dest / "graph/index.parquet").unlink()
+            else:
+                index = dest / "graph/index.parquet"
+                pq.write_table(pq.read_table(index).replace_schema_metadata(None), index)
+            for name in ("context.json", "context.md", "graph.json", "graph.md",
+                         "graph/trace?from=Plan!B2"):
+                response = api.get(url + name)
+                assert response.status_code == 409 and b"997" not in response.content
+            for name in paths:
+                for headers in ({}, {"If-None-Match": "*"}, {"If-None-Match": tags[name]}):
+                    _unavailable(api, url + name, headers)
+            build("succeeded")
+            pin = api.head(url + "catalog").headers["FCB-Publication"]
+            build("reused")
+            response = api.get(url + paths[-1], headers={"FCB-Publication": pin})
+            assert response.json()["observations"][0]["value"] == "331"
+            assert (book / "source.xls").read_bytes() == a.read_bytes()

@@ -18,6 +18,7 @@ from finance_context.store.publication import (
     diagnostics_current,
     owns_publication,
     read_stamp,
+    unverified_conversion,
 )
 
 HEADER = "FCB-Publication"
@@ -37,10 +38,13 @@ class PublicationRead:
         self.marker = FileSnapshot.capture(self.dest / PUBLICATION)
         self.stamp = read_stamp(self.marker.path) if self.marker.identity else {}
         self.book = self.dest if self.stamp.get("colocated") else store.shared_dir(job_id)
+        if not self.marker.identity and unverified_conversion(self.dest, self.book):
+            raise ApiError(409, "report_not_ready")
         if self.marker.identity and not owns_publication(self.dest, self.stamp):
             raise ApiError(409, "report_not_ready")
         self.release = self.stamp.get("release")
         self.pinned = HEADER in request.headers
+        self._document_inputs: tuple[FileSnapshot, ...] = ()
         self.available = self._complete()
         if self.pinned and (
             not self.available or request.headers.getlist(HEADER) != [self.release]
@@ -63,14 +67,15 @@ class PublicationRead:
 
     def check_document(self) -> None:
         """Static reports cannot project a revised expression like a trace can."""
-        if self.available or not self.release:
+        if not self.release:
             return
         cells = FileSnapshot.capture(self.book / "ir/cells.parquet")
-        graph = FileSnapshot.capture(self.dest / GRAPH[0])
-        if (
-            cells.identity and not cells.published(self.stamp, self.book)
-            and graph.published(self.stamp, self.dest)
-        ):
+        self._document_inputs = (cells,)
+        if not cells.published(self.stamp, self.book):
+            graph = FileSnapshot.capture(self.dest / GRAPH[0])
+            self._document_inputs = (cells, graph)
+            if not cells.identity or not graph.published(self.stamp, self.dest):
+                raise ApiError(409, "report_not_ready")
             try:
                 if formula_changes(cells, graph):
                     raise ApiError(409, "report_not_ready")
@@ -78,6 +83,8 @@ class PublicationRead:
                 raise ApiError(409, "report_not_ready") from exc
 
     def finish[T: Response](self, response: T) -> T:
+        if any(FileSnapshot.capture(p.path) != p for p in self._document_inputs):
+            raise ApiError(409, "report_not_ready")
         available = self.available and self._complete()
         if (self.pinned and not available) or FileSnapshot.capture(self.marker.path) != self.marker:
             raise ApiError(409, "report_not_ready")

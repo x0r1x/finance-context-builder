@@ -27,6 +27,7 @@ from finance_context.observability import configure_logging
 from finance_context.settings import DEFAULT_DATA_DIR, Settings
 from finance_context.store.filesystem import ensure_data_dir_local
 from finance_context.store.fs import file_lock, write_json
+from finance_context.store.publication import next_generation
 
 app = typer.Typer(no_args_is_help=True, add_completion=False)
 
@@ -141,7 +142,7 @@ def build(
                 {"content_sha256": digest, "source_filename": source.name},
             )
             stale = "compile" if source_changed else stale_from_meta(meta)
-            generation = int(meta.get("generation") or 0) + 1
+            generation = next_generation(dest, meta)
             record_rebuild_stage(dest, stale, generation=generation, cli=True)
         try:
             doc = execute_job(

@@ -50,7 +50,7 @@ router = APIRouter()
 _NOT_MODIFIED = {304: {"description": "Not modified"}}
 _OWN_LABEL = "Case-insensitive substring of the row's own label."
 # Bump when the observation body can change for unchanged input artifacts.
-_OBSERVATION_REPRESENTATION_VERSION = 19
+_OBSERVATION_REPRESENTATION_VERSION = 20
 # Only validators of successful deep projections, never workbook data.
 _CHECKED_TRACES: deque[str] = deque(maxlen=128)
 

@@ -49,6 +49,7 @@ def run_child(
     generation: int,
     session_id: str,
     horse_pid: int,
+    source_filename: str | None = None,
 ) -> None:
     """Hold the run lock, watch the horse, and run one book.
 
@@ -71,7 +72,7 @@ def run_child(
         # The horse can die while this call is blocked on the previous child.
         if os.getppid() != horse_pid:
             os._exit(1)
-        run_queued_job(data_dir, job_id, generation, session_id)
+        run_queued_job(data_dir, job_id, generation, session_id, source_filename)
     finally:
         fcntl.flock(handle.fileno(), fcntl.LOCK_UN)
         handle.close()

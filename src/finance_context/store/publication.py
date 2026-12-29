@@ -253,6 +253,22 @@ def _legacy_owner(part: FileSnapshot) -> str | None:
     return data.get("job_id") or ""
 
 
+@lru_cache(maxsize=128)
+def _legacy_xls(context: FileSnapshot) -> bool:
+    # A partial restore may leave only the export, without source or owner.
+    data = read_stamp(context.path).get("meta")
+    return isinstance(data, dict) and str(data.get("source_filename")).lower().endswith(".xls")
+
+
+def unverified_conversion(dest: Path, book: Path) -> bool:
+    # A B0 conversion may have been adopted by mtime. Even matching job IDs
+    # in all four documents do not establish which XLS supplied their values.
+    return any(
+        (root / name).is_file()
+        for root in (dest, book) for name in ("source.xls", "source/conversion.json")
+    ) or _legacy_xls(FileSnapshot.capture(dest / CONTEXT[0]))
+
+
 def _legacy_documents(dest: Path, parts: tuple[FileSnapshot, ...]) -> bool:
     meta = read_stamp(dest / "meta/meta.json")
     if dest.parent.name != "jobs":
@@ -355,6 +371,44 @@ def owns_publication(dest: Path, stamp: dict) -> bool:
     return False
 
 
+def job_matches(dest: Path, meta: dict) -> bool:
+    """Visibility of a job and reuse of its result share one operation identity."""
+    if dest.parent.name == "jobs" and (
+        meta.get("job_id", dest.name) != dest.name
+        or meta.get("session", dest.parent.parent.name) != dest.parent.parent.name
+    ):
+        return False
+    if meta.get("status") != "succeeded":
+        return True
+    marker = dest / PUBLICATION
+    if not marker.exists():
+        return "release" not in meta  # Pre-marker job records.
+    stamp = read_stamp(marker)
+    return (
+        owns_publication(dest, stamp)
+        and stamp.get("release") == meta.get("release")
+        and FileSnapshot.capture(dest / CONTEXT[0]).published(stamp, dest)
+        and stamp.get("generation") == meta.get("generation")
+        and stamp.get("source_filename") == meta.get("source_filename")
+        and meta.get("content_sha256") in (None, stamp.get("source_sha256"))
+    )
+
+
+def next_generation(dest: Path, meta: dict | None) -> int:
+    """A restored record from another job cannot advance our generation."""
+    stamp = read_stamp(dest / PUBLICATION)
+    published = stamp.get("generation") if owns_publication(dest, stamp) else None
+    if not isinstance(published, int) or published < 0:
+        published = None
+    if published is not None and (not meta or not job_matches(dest, meta)):
+        return published + 1
+    try:
+        previous = int((meta or {}).get("generation") or 0)
+    except (TypeError, ValueError):
+        previous = 0
+    return max(previous, published or 0) + 1
+
+
 def published_documents(dest: Path, *parts: FileSnapshot) -> bool:
     marker = dest / PUBLICATION
     if not marker.is_file():
@@ -368,7 +422,8 @@ SHARED = ("ir/cells.parquet", "ir/cell_edges.parquet", PRESENCE)
 
 def commit_publication(
     dest: Path, book: Path, job_id: str, provenance: dict, outputs: dict,
-) -> None:
+    generation: int, source_filename: str | None,
+) -> str:
     # compile.json is replaced last by compile_workbook. Its file identity
     # changes even across two runs with identical schemas and edge counts.
     # These identities were captured at the layout boundary. Recapturing
@@ -379,6 +434,8 @@ def commit_publication(
         raise FileNotFoundError("incomplete publication")
     if not diagnostics_current(book):
         raise ValueError("invalid formula diagnostics")
+    parts["generation"] = generation
+    parts["source_filename"] = source_filename
     parts["release"] = uuid4().hex
     parts["job_id"] = job_id
     parts["session"] = dest.parent.parent.name if dest.parent.name == "jobs" else None
@@ -401,3 +458,4 @@ def commit_publication(
     ):
         raise ValueError("inputs changed before publication")
     write_json(dest / PUBLICATION, parts)
+    return parts["release"]

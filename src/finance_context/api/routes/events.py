@@ -23,6 +23,7 @@ from finance_context.jobqueue.progress import (
     read_events,
 )
 from finance_context.jobqueue.queue import QueueUnavailable, redis_client
+from finance_context.store.publication import job_matches
 
 router = APIRouter()
 
@@ -111,7 +112,7 @@ def _read_meta(dest: Path) -> dict | None:
         loaded = json.loads(path.read_text(encoding="utf-8"))
     except (OSError, json.JSONDecodeError):
         return None
-    if not isinstance(loaded, dict) or loaded.get("job_id", dest.name) != dest.name:
+    if not isinstance(loaded, dict) or not job_matches(dest, loaded):
         return None
     return loaded
 

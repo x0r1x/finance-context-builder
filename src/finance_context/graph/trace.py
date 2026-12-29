@@ -10,7 +10,7 @@ from pathlib import Path
 import pyarrow.parquet as pq
 
 from finance_context.formulas.csr import SheetUsage, _span_has, present_count, whole_axis
-from finance_context.graph.corrections import Correction, formula_changes
+from finance_context.graph.corrections import Correction, formula_changes, reconcile_targets
 from finance_context.graph.models import TraceDocument, TraceEdge, TraceNode
 from finance_context.graph.ownership import GraphCells
 from finance_context.graph.ranges import CellGrid, CoverIndex, range_nodes
@@ -30,6 +30,7 @@ from finance_context.store.publication import (
     published_documents,
     read_stamp,
     stop_nodes,
+    unverified_conversion,
     valid_stops,
 )
 
@@ -115,7 +116,7 @@ class _Publication:
                 )
             ):
                 raise TraceInputsChanged
-            if not published_documents(dest, context, graph):
+            if unverified_conversion(dest, book) or not published_documents(dest, context, graph):
                 raise TraceInputsChanged
             return
         stamp = _marker(self.stamp)
@@ -327,6 +328,11 @@ class TraceGraph:
         )
         edges = read_parquet(chosen.edges.path) if chosen.edges.identity is not None else []
 
+        if chosen.publication.stamp.identity:
+            stamp = _marker(chosen.publication.stamp)
+            root = chosen.edges.path.parents[1]
+            if not chosen.edges.published(stamp, root):
+                reconcile_targets(edges)
         changes = chosen.publication.corrections(chosen.cells, chosen.graph_json)
         self._invalid = set()
         if changes:
@@ -338,7 +344,11 @@ class TraceGraph:
                     self._invalid.add(source)
                     continue
                 cells[source]["formula_template"] = change.template
-                edges.append({"source": source, "target": change.target, "kind": "ref"})
+                local = source.rsplit("!", 1)[0] == change.target.rsplit("!", 1)[0]
+                edges.append({
+                    "source": source, "target": change.target,
+                    "kind": "ref" if local else "cross_sheet",
+                })
 
         fwd: dict[str, list[dict]] = defaultdict(list)
         rev: dict[str, list[dict]] = defaultdict(list)

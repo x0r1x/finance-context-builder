@@ -22,6 +22,7 @@ from finance_context.store.publication import (
     FileSnapshot,
     diagnostics_current,
     identities,
+    job_matches,
     matches,
     owns_publication,
     read_stamp,
@@ -164,7 +165,10 @@ def stale_artifacts(
         return "graph"
     if not matches(published, book, (COMPILE, LAYOUT)) or not matches(published, dest, GRAPH):
         return "graph"
-    if stages != stamped_stages() or not matches(published, dest, CONTEXT):
+    if (
+        stages != stamped_stages() or not matches(published, dest, CONTEXT)
+        or not job_matches(dest, read_stamp(dest / "meta/meta.json"))
+    ):
         return "publish"
     return None
 
