@@ -1,6 +1,5 @@
 """Small, deterministic XLSX and its source of truth. No builder imports."""
 
-import re
 from collections import Counter
 from dataclasses import dataclass
 from datetime import datetime
@@ -10,6 +9,8 @@ from xml.etree import ElementTree as ET
 from zipfile import ZipFile
 
 import xlsxwriter
+from tests.context.cell_expression import formula_template as formula_template
+from tests.context.cell_expression import parse, references
 from xlsxwriter.utility import xl_cell_to_rowcol, xl_col_to_name
 
 
@@ -425,7 +426,7 @@ def formula_sample():
     return data.getvalue(), rows
 
 
-def scientific_sample():
+def scientific_sample(grouped=False):
     """The same cache with different numeral spellings and real references to column E."""
     data = BytesIO()
     rows = {}
@@ -441,6 +442,9 @@ def scientific_sample():
             "7.000E00", "0.7E+01", "$E$3+1E3-1000", "7e-07+6.9999993",
         ),
     }
+    if grouped:
+        expressions[rates, 14] = ("(1E3) - 993", *expressions[rates, 14][1:])
+        expressions[sales, 6] = ("(E3)+(2.5e2)-250", *expressions[sales, 6][1:])
     with xlsxwriter.Workbook(data, {"in_memory": True}) as book:
         book.set_properties({"created": datetime(2025, 1, 1)})
         for axis, headers, label, measure, first, count in (
@@ -465,7 +469,37 @@ def scientific_sample():
     return data.getvalue(), rows
 
 
+def meter_sample(*, percent=False):
+    """Two identical readings, repeated arguments, aliases and a shared predecessor."""
+    data = BytesIO()
+    rows = {}
+    with xlsxwriter.Workbook(data, {"in_memory": True}) as book:
+        book.set_properties({"created": datetime(2025, 1, 1)})
+        for title, year, labels in (
+            ("Meter", 2043, ("Meter", "Handling", "Balance")),
+            ("Узел", 2036, ("Meter", "Север", "Юг", "Расход | итог")),
+        ):
+            axis = Axis(title, 12, "AA", "AB", ("AC", "AD", "AE"))
+            sheet = book.add_worksheet(title)
+            sheet.write_row("AA12", ["Metric", "Unit of measure", year, year + 1, year + 2])
+            for n, label in enumerate(labels, 13):
+                sheet.write_row(f"AA{n}", [label, "MWh", 7, 7, 7])
+                rows[axis, n] = Measure("MWh", "energy", "count")
+            if title == "Узел":
+                sheet.write_formula("AC14", "=AC13", None, 7)
+                sheet.write_formula("AC15", "=$AC$13", None, 7)
+                sheet.write_formula("AC16", "=SUM(AC14,AC15,AC14,Meter!AC13)-21", None, 7)
+            else:
+                sheet.write_formula("AE14", "=(300+400)%" if percent else "=(2+5)*1", None, 7)
+                sheet.write_formula("AD15", "=(7E2)%", None, 7)
+    return data.getvalue(), rows
+
+
 def sample(name):
+    if name in ("meter", "percent"):
+        return meter_sample(percent=name == "percent")
+    if name == "grouped":
+        return scientific_sample(grouped=True)
     if name == "scientific":
         return scientific_sample()
     if name in ("slashes", "varied"):
@@ -550,42 +584,6 @@ def expected_points(cells, rows):
             )
 
 
-# Match whole operands. An exponent and its optional sign belong to the number,
-# whereas E3 after an operator is a physical reference.
-_FORMULA_TOKEN = re.compile(
-    r'"(?:[^"]|"")*"|\s+'
-    r"|(?<![\w.$])(?:"
-    r"(?P<number>(?:\d+\.\d+|\.\d+|\d+)(?:[eE][+-]?\d+)?)"
-    r"|(\$?)([A-Za-z]{1,3})(\$?)([1-9]\d*)"
-    r")(?![\w.$(])"
-)
-
-
-def formula_template(addr, expression):
-    """Arithmetic subset used here: numbers and same-sheet A1 references."""
-    if expression is None:
-        return None
-    row, col = xl_cell_to_rowcol(addr)
-
-    def render_token(match):
-        if match[0].startswith('"'):
-            return match[0]
-        if match[0].isspace():
-            return ""
-        if literal := match["number"]:
-            # Only the template uses the canonical numeric spelling. Raw formula
-            # text and the Excel cache are checked separately, without rounding.
-            value = float(literal)
-            return format(value, ".0f") if value.is_integer() else repr(value)
-        _, fixed_col, letters, fixed_row, digits = match.groups()
-        target_col = column(letters.upper())
-        r = digits if fixed_row else f"[{int(digits) - row - 1}]"
-        c = str(target_col) if fixed_col else f"[{target_col - col - 1}]"
-        return f"R{r}C{c}"
-
-    return "=" + _FORMULA_TOKEN.sub(render_token, expression)
-
-
 def row_formula(points):
     """A mode over formula cells in physical order. Missing caches still vote."""
     formulas = [
@@ -597,3 +595,57 @@ def row_formula(points):
     counts = Counter(template for _, template in formulas)
     winner = max(counts, key=counts.get)  # first period wins ties
     return winner, [cell for cell, template in formulas if template != winner][:8]
+
+
+type Key = tuple[str, str]
+
+
+@dataclass(frozen=True)
+class Input:
+    source: Key
+    target: Key
+    abs_col: bool
+    abs_row: bool
+
+    @property
+    def kind(self):
+        return "ref" if self.source[0] == self.target[0] else "cross_sheet"
+
+
+@dataclass(frozen=True)
+class Expectations:
+    """All physical claims exist before any product code reads the file."""
+
+    cells: dict[tuple[str, str], Cell]
+    points: tuple[Point, ...]
+    formulas: dict[Key, dict]
+    inputs: tuple[Input, ...]
+
+    def walks(self):
+        # All roots have a shallow trace. Also probe the full connected subgraph,
+        # including reverse walks from the leaves and from terminal formulas.
+        for key in self.formulas:
+            yield key, "precedents", 1
+        connected = {key for e in self.inputs for key in (e.source, e.target)}
+        for key in sorted(connected):
+            yield key, "precedents", 3
+            yield key, "dependents", 3
+
+    @classmethod
+    def from_xlsx(cls, data, annotations):
+        cells = read_cells(data)
+        formulas = {}
+        for key, cell in cells.items():
+            if cell.formula is not None:
+                try:
+                    formulas[key] = parse(key[1], cell.formula)
+                except AssertionError as error:
+                    raise AssertionError(("OOXML formula", key, cell.formula)) from error
+        inputs = []
+        for key, tree in formulas.items():
+            for operand in references(tree):
+                sheet = operand.get("sheet", key[0])
+                target = sheet, address(operand["col"], operand["row"])
+                assert target in cells, ("unknown physical input", key, target)
+                inputs.append(Input(key, target, operand["abs_col"], operand["abs_row"]))
+        return cls(cells, tuple(expected_points(cells, annotations)), formulas, tuple(inputs))

@@ -1,12 +1,12 @@
 """Check each projection against physical rows and local calendars from the workbook."""
 
-import re
 from collections import Counter, defaultdict
 from decimal import Decimal, localcontext
 
-from lxml import html
-from markdown_it import MarkdownIt
-from tests.context.cell_oracle import Axis, Point, address, column, formula_template, row_formula
+from tests.context.cell_dependencies import check_ast, check_paths, check_precedents
+from tests.context.cell_document import markdown_tables as markdown_tables
+from tests.context.cell_expression import parse
+from tests.context.cell_oracle import Axis, Point, address, column, row_formula
 from tests.context.cell_publication import Publication
 
 from finance_context.models.context import ContextDocument
@@ -23,7 +23,7 @@ def unique(items, key):
 
 
 def check_cells(book):
-    for stage in (book.raw, book.ir, book.index):
+    for layer, stage in (("raw", book.raw), ("IR", book.ir), ("index", book.index)):
         assert stage.keys() == book.source.keys()
         for key, src in book.source.items():
             cell = stage[key]
@@ -34,11 +34,12 @@ def check_cells(book):
                 continue
             assert address(cell["col"], cell["row"]) == key[1], key
             assert cell["cache_type"] == (src.type if src.value is not None else None), key
-            assert cell["cached_value"] == src.value, key
-            assert cell["formula_raw"] == src.formula, key
-            assert cell["number_format"] == src.number_format, key
+            book.compare(layer + " cached_value", key, src.value, cell["cached_value"])
+            book.compare(layer + " formula_raw", key, src.formula, cell["formula_raw"])
+            book.compare(layer + " number_format", key, src.number_format, cell["number_format"])
             if stage is book.ir:
-                assert cell["formula_template"] == formula_template(key[1], src.formula), key
+                book.check_template("IR template", key, cell["formula_template"])
+                check_ast(book, key, cell)
 
     links = unique(book.links, lambda link: link["cell"])
     assert links.keys() == {"!".join(k) for k, src in book.source.items() if src.formula}
@@ -47,7 +48,7 @@ def check_cells(book):
             continue
         assert key in book.traces, key
         link = links["!".join(key)]
-        assert link["formula"] == src.formula, key
+        book.compare("graph formula", key, src.formula, link["formula"])
         for field in ("row_key", "period_id"):
             assert link[field] == book.index[key][field], (key, field)
 
@@ -62,10 +63,11 @@ def check_cells(book):
         assert len(roots) == 1, key
         node = roots[0]
         assert node["formula"] == src.formula, key
-        assert node["formula_template"] == formula_template(key[1], src.formula), key
+        book.check_template("Trace template", key, node["formula_template"])
         for field in ("node_id", "sheet", "addr", "row_key", "period_id", "node_type"):
             assert node[field] == book.index[key][field], (key, field)
         assert node["cached_value"] == book.source[key].value, key
+    check_paths(book)
 
 
 def physical_years(book, axis):
@@ -88,77 +90,6 @@ def check_period(period, year, location):
     for field in ("start_date", "end_date", "group_key"):
         assert period.get(field) is None, (location, field, year)
     assert not period.get("flags"), (location, "flags")
-
-
-_HIDDEN_STYLE = re.compile(
-    r"(?:^|;)\s*(?:display\s*:\s*none|visibility\s*:\s*(?:hidden|collapse))"
-    r"\s*(?:!\s*important\s*)?(?:;|$)", re.IGNORECASE,
-)
-
-
-def visible_document(tokens, parser):
-    """Keep source locations for structural checks, but read the consumer's HTML tree."""
-    for i, token in enumerate(tokens):
-        if token.nesting == 1 and token.tag in ("h2", "table", "p"):
-            token.attrSet("data-md-token", str(i))
-    rendered = parser.renderer.render(tokens, parser.options, {})
-    root = html.fragment_fromstring(rendered, create_parent="main")
-    # Static document only. Comments and escaped markup create no table elements.
-    for node in root.xpath(".//*[@hidden or self::template or self::script or self::style]"):
-        node.drop_tree()
-    for node in root.xpath(".//*[@style]"):
-        if _HIDDEN_STYLE.search(node.get("style")):
-            node.drop_tree()
-    return root
-
-
-def markdown_tables(text):
-    """Every visible table must belong to the Markdown grids, including inside a block."""
-    parser = MarkdownIt().enable("table")
-    tokens = parser.parse(text)
-    root = visible_document(tokens, parser)
-    lines = text.splitlines()
-    sections = {}
-    section = None
-    for node in root.iter("h2", "table", "p"):
-        source = node.get("data-md-token")
-        if node.tag == "p":
-            # A broken header or lone data row becomes a paragraph. Fenced examples,
-            # comments and hidden content are not visible Markdown paragraphs.
-            if source is not None:
-                start, stop = tokens[int(source)].map
-                for line in lines[start:stop]:
-                    assert not line.lstrip().startswith("|"), (
-                        "Markdown header or orphan row", line,
-                    )
-            continue
-        if node.tag == "h2":
-            assert source is not None, "extra Markdown section"
-            section = tokens[int(source) + 1].content
-            assert section not in sections, ("duplicate Markdown section", section)
-            sections[section] = []
-            continue
-
-        assert source is not None, ("extra HTML table in Markdown", section, node.text_content())
-        assert section is not None, "orphan Markdown table"
-        table = [
-            tuple(cell.text_content() for cell in row.iterchildren("th", "td"))
-            for row in node.xpath("./thead/tr | ./tbody/tr | ./tfoot/tr | ./tr")
-        ]
-        assert table and table[0], ("Markdown header", section)
-        width = len(table[0])
-        assert all(len(row) == width for row in table), ("Markdown row width", section)
-        start, stop = tokens[int(source)].map
-        assert lines[start + 1] == "| " + " | ".join(["---"] * width) + " |", (
-            "Markdown header", section,
-        )
-        # Markdown readers can silently pad short rows and drop surplus cells.
-        for line in lines[start:stop]:
-            assert len(re.findall(r"(?<!\\)\|", line)) == width + 1, (
-                "Markdown row width", section, line,
-            )
-        sections[section].append(table)
-    return sections
 
 
 def markdown_point(p):
@@ -192,10 +123,47 @@ def markdown_row(points, owner, *, missing_unit=False):
     )
 
 
+def check_relations(book, axis, axis_id, tables):
+    """The direct-copy rows in these grids have one physical alias per owner."""
+    aliases = set()
+    for e in book.truth.inputs:
+        if e.source[0] != axis.sheet or book.truth.formulas[e.source]["op"] != "ref":
+            continue
+        src, dst = book.index[e.source], book.index[e.target]
+        if any(p.axis == axis and p.addr == e.source[1] for p in book.expected):
+            aliases.add(("alias", src["row_key"], dst["row_key"], ""))
+    block, = (b for b in book.context["blocks"] if b["axis_ids"] == [axis_id])
+    relations = Counter((
+        r["kind"], r["source_row_key"], r.get("target_row_key") or "",
+        ", ".join(r.get("member_row_keys", [])),
+    ) for r in block["relations"])
+    assert relations == Counter(aliases), ("Context Relations", axis, aliases, relations)
+    assert len(tables) == 1 + bool(aliases), ("Markdown header or extra table", axis)
+    if aliases:
+        header, *rows = tables[1]
+        assert header == ("Kind", "Source", "Target", "Members"), ("Markdown Relations", axis)
+        assert Counter(rows) == relations, ("Markdown Relations", axis, aliases, rows)
+
+
+def check_summary(layer, point, expected, actual):
+    key = point.axis.sheet, point.addr
+    if isinstance(actual, str):
+        assert "\n" not in actual and "\r" not in actual, (layer, key, expected, actual)
+    try:
+        tree = parse(point.addr, actual, template=True)
+    except (AssertionError, ValueError) as exc:
+        raise AssertionError((layer, key, expected, actual)) from exc
+    assert tree == parse(point.addr, expected, template=True), (layer, key, expected, actual)
+
+
 def check_markdown(book, ids, *, text=None, missing_units=()):
     """Verify the grids and the full value tables independently of the FCB renderer."""
     if text is None:
-        text = render_markdown(ContextDocument.model_validate(book.context))
+        # The published document and a fresh render are separate observations.
+        text = book.markdown
+        rendered = render_markdown(ContextDocument.model_validate(book.context))
+        if rendered != text:
+            check_markdown(book, ids, text=rendered, missing_units=missing_units)
     sections = markdown_tables(text)
     headings = {a: f"{a.sheet} / `{axis_id}`" for a, axis_id in ids.items()}
     if book.context["warnings"]:
@@ -216,26 +184,27 @@ def check_markdown(book, ids, *, text=None, missing_units=()):
         groups[point.axis, point.row].append(point)
     for a, heading in headings.items():
         tables = sections[heading]
-        assert len(tables) == 1, ("Markdown header or extra table", a)
+        check_relations(book, a, ids[a], tables)
         header, *rows = tables[0]
         years = physical_years(book, a)
         names = [f"{y} ({c})" for y, c in zip(years, a.columns, strict=True)]
         fields = ("Label", "Row", "Path", "Kind", "Unit", "Formula", "Cells", *names)
         assert header == fields, ("Markdown header", a)
-        remaining = Counter(rows)
+        remaining = {row[1]: row for row in rows}
+        assert len(remaining) == len(rows), ("Markdown row duplicate", a)
         for (axis, n), points in groups.items():
             if axis != a:
                 continue
             owner = book.index[a.sheet, f"{a.label_col}{n}"]["row_key"]
             wanted = markdown_row(points, owner)
-            # Only a binding already reported as missing in both projections can
-            # explain an empty unit. Still check every other field of that row.
-            if not remaining[wanted] and (axis, n) in missing_units:
+            got = remaining.pop(owner, None)
+            assert got is not None, ("Markdown row", a.sheet, n, wanted, got)
+            if not got[4] and (axis, n) in missing_units:
                 wanted = markdown_row(points, owner, missing_unit=True)
-            assert remaining[wanted] == 1, (
-                "Markdown row", a.sheet, n, wanted, [r for r in remaining if r[1] == owner],
+            check_summary("Markdown row formula", points[0], wanted[5] or None, got[5] or None)
+            assert got[:5] + got[6:] == wanted[:5] + wanted[6:], (
+                "Markdown row", a.sheet, points[0].addr, wanted, got,
             )
-            del remaining[wanted]
         assert not remaining, ("extra Markdown rows", a, remaining)
 
 
@@ -409,7 +378,7 @@ def check_row(points, axis_id, layout, row, catalog):
     assert series["axis_id"] == axis_id
     formula, exceptions = row_formula(points)
     for projection in (row, series):
-        assert projection["formula"] == formula, (p.axis.sheet, p.row, formula)
+        check_summary("Context formula", p, formula, projection["formula"])
         assert projection["formula_exceptions"] == exceptions, (p.axis.sheet, p.row, exceptions)
         assert projection["values"] == [x.value for x in points], p
         assert projection["value_statuses"] == [x.status for x in points], p
@@ -475,8 +444,11 @@ def check_projections(book: Publication):
             assert (node["row_key"], node["period_id"]) == (owner, p.year), p
 
     check_markdown(book, ids, text=book.markdown, missing_units=missing_units)
-    assert book.markdown == render_markdown(ContextDocument.model_validate(book.context))
+    assert book.markdown == render_markdown(ContextDocument.model_validate(book.context)), (
+        "HTTP Markdown differs from the current render",
+    )
     direct = check_response(book.direct, book.expected, ids, owners, len(book.expected))
+    check_precedents(book, direct, 0, owners)
     assert book.limited_query.keys() == {"row_key"}
     assert book.full_query.keys() == {"row_key", "limit"} and book.full_query["limit"] == ["48"]
     for query, doc, limit in (
@@ -487,14 +459,20 @@ def check_projections(book: Publication):
     if len(direct) <= 48:
         assert not book.batches and book.full == book.direct
     else:
-        check_batches(book, ids, owners)
+        check_batches(book, ids, owners, book.batches, 0)
+    assert set(book.deep) == ({1, 3} if book.truth.formulas else set()), "Observations depths"
+    for depth, batches in book.deep.items():
+        check_batches(book, ids, owners, batches, depth)
     return issues
 
 
-def check_batches(book, ids, owners):
+def check_batches(book, ids, owners, batches, depth):
     """Validate each requested subset first, then the union of actual addresses."""
     received = Counter()
-    for query, doc in book.batches:
+    for sent, doc in batches:
+        query = sent.copy()
+        if depth:
+            assert query.pop("precedent_depth", None) == [str(depth)], sent
         assert {"row_key", "limit"} <= query.keys() <= {"row_key", "period_id", "limit"}
         assert query["limit"] == ["48"] and not doc["truncated"], query
         keys = query["row_key"]
@@ -508,10 +486,15 @@ def check_batches(book, ids, owners):
             if owners[p.axis, p.row] in keys and (years is None or p.year in years)
         ]
         items = check_response(doc, selected, ids, owners, 48)
+        check_precedents(book, items, depth, owners)
         received.update((o["source"]["sheet"], o["source"]["cell"]) for o in items)
     assert received == Counter((p.axis.sheet, p.addr) for p in book.expected)
 
 
 def check_complete(book):
-    issues = check_projections(book)
-    assert not issues, "\n" + "\n".join(issues)
+    try:
+        issues = check_projections(book)
+        assert not issues, "\n" + "\n".join(issues)
+    except AssertionError as error:
+        error.add_note(book.provenance)
+        raise

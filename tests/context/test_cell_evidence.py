@@ -85,7 +85,7 @@ def header_control(publication):
         return publication
     with pytest.raises(AssertionError, match="missing unit header"):
         check_complete(publication)
-    book = deepcopy(publication)
+    book = publication.positive_copy()
     for sheet in book.layout["sheets"]:
         for block in sheet["blocks"]:
             header = block["axis"]["row"]
@@ -108,7 +108,7 @@ def complete(original):
     Keep every original key, axis, point and measure. Never pass this copy off
     as a pipeline result. A mutation test must first pass the full strict check.
     """
-    book = deepcopy(original)
+    book = original.positive_copy()
     plan, = (s for s in book.layout["sheets"] if s["name"] == "План")
     for block in plan["blocks"]:
         header = block["axis"]["row"]
@@ -888,9 +888,9 @@ def test_value_rows_are_not_table_headers(tmp_path, stream):
     check_markdown(book, ids, text="\n".join(lines))
     # Even when the source cell is optional, an existing header must be propagated.
     optional = deepcopy(book)
-    optional.expected = [
+    optional.truth = replace(book.truth, points=tuple(
         replace(p, axis=replace(p.axis, require_unit_header=False)) for p in book.expected
-    ]
+    ))
     check_complete(optional)
     for doc in (optional.layout["sheets"][0], optional.context):
         doc["blocks"][0]["rows"][0]["cells"][0]["header"] = None
@@ -911,9 +911,9 @@ def test_optional_source_header_is_absent_everywhere(tmp_path, stream):
     assert key not in book.source and not book.traces[key]
     assert len(book.expected) == len(book.full["observations"]) == 15
     required = deepcopy(book)
-    required.expected = [
+    required.truth = replace(book.truth, points=tuple(
         replace(p, axis=replace(p.axis, require_unit_header=True)) for p in book.expected
-    ]
+    ))
     with pytest.raises(AssertionError, match="AA13"):
         check_complete(required)
     for stage in ("layout", "context", "both", "trace"):
