@@ -12,7 +12,6 @@ from finance_context.store.publication import (
     CONTEXT,
     GRAPH,
     LAYOUT,
-    PROJECTION_VERSION,
     PUBLICATION,
     SHARED,
     FileSnapshot,
@@ -38,6 +37,8 @@ class PublicationRead:
         self.marker = FileSnapshot.capture(self.dest / PUBLICATION)
         self.stamp = read_stamp(self.marker.path) if self.marker.identity else {}
         self.book = self.dest if self.stamp.get("colocated") else store.shared_dir(job_id)
+        if self.marker.identity and not owns_publication(self.dest, self.stamp):
+            raise ApiError(409, "report_not_ready")
         self.release = self.stamp.get("release")
         self.pinned = HEADER in request.headers
         self.available = self._complete()
@@ -48,11 +49,7 @@ class PublicationRead:
 
     def _complete(self) -> bool:
         stamp = self.stamp
-        if (
-            not isinstance(self.release, str) or len(self.release) != 32
-            or stamp.get("projection_version") != PROJECTION_VERSION
-            or stamp.get("job_id") != self.dest.name or not owns_publication(self.dest, stamp)
-        ):
+        if stamp.get("job_id") != self.dest.name or not owns_publication(self.dest, stamp):
             return False
         # Do not advance revision checkpoints just to offer a pin. Editable
         # projections outside the manifest need a fresh build to be pinned.

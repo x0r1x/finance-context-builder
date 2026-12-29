@@ -383,7 +383,7 @@ class Pipeline:
                     or original != FileSnapshot.capture(book / LEGACY_SOURCE)
                 ):
                     raise ContextError("zip_rejected", "source changed during parse")
-                commit_parse(book, job_id)
+                commit_parse(book, job_id, prepared, original)
         else:
             _stage_reused("parse", root=book, saved=_PARSE_SAVED)
         set_stage("compile")

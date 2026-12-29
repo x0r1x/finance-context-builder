@@ -48,7 +48,7 @@ from finance_context.models.context import JobStatus
 from finance_context.observability import log_event
 from finance_context.settings import Settings
 from finance_context.store.fs import file_lock, update_json, write_json
-from finance_context.store.publication import read_stamp
+from finance_context.store.publication import PUBLICATION, read_stamp
 
 router = APIRouter()
 
@@ -744,7 +744,11 @@ def _ready_meta(dest: Path, book: Path, settings: Settings) -> dict | None:
     if meta.get("status") == "failed" or not publisher_matches(meta):
         return None
     # Pre-stage snapshots have only the four exported documents.
-    if ("stages" in meta or "generation" in meta) and stale_artifacts(dest, book, settings):
+    staged = (
+        "stages" in meta or "generation" in meta or (dest / PUBLICATION).exists()
+        or (dest / "graph/index.parquet").exists() or (book / "source.xls").exists()
+    )
+    if staged and stale_artifacts(dest, book, settings):
         return None
     return meta
 

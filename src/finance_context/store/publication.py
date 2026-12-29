@@ -329,11 +329,19 @@ def diagnostics_current(book: Path) -> bool:
 
 def owns_publication(dest: Path, stamp: dict) -> bool:
     """Moving a complete directory also moves all its recorded file identities."""
+    # A pre-v3 pipeline may have committed an unverified XLS conversion.
+    # Standalone documents without a pipeline marker use _legacy_documents.
+    if stamp.get("projection_version") != PROJECTION_VERSION:
+        return False
+    release = stamp.get("release")
+    if not isinstance(release, str) or len(release) != 32 or any(
+        c not in "0123456789abcdef" for c in release
+    ):
+        return False
     if dest.parent.name != "jobs":
         return True
-    if stamp.get("projection_version") == PROJECTION_VERSION:
-        if stamp.get("session") != dest.parent.parent.name:
-            return False
+    if stamp.get("session") != dest.parent.parent.name:
+        return False
     if "job_id" in stamp:
         return stamp["job_id"] == dest.name
     # Older markers did not name their owner. Use a pinned JSON document.
@@ -363,13 +371,14 @@ def commit_publication(
 ) -> None:
     # compile.json is replaced last by compile_workbook. Its file identity
     # changes even across two runs with identical schemas and edge counts.
-    parts = identities(book, (COMPILE, LAYOUT, *SHARED))
+    # These identities were captured at the layout boundary. Recapturing
+    # them here would legitimize files restored between render and commit.
+    parts = dict(provenance)
     parts.update(outputs)
     if set(outputs) != set(GRAPH + CONTEXT) or not all(parts.values()):
         raise FileNotFoundError("incomplete publication")
     if not diagnostics_current(book):
         raise ValueError("invalid formula diagnostics")
-    parts.update(provenance)
     parts["release"] = uuid4().hex
     parts["job_id"] = job_id
     parts["session"] = dest.parent.parent.name if dest.parent.name == "jobs" else None

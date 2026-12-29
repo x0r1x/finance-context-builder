@@ -18,6 +18,7 @@ from finance_context.store.publication import (
     LAYOUT,
     PROJECTION_VERSION,
     PUBLICATION,
+    SHARED,
     FileSnapshot,
     diagnostics_current,
     identities,
@@ -58,19 +59,19 @@ def ensure_upload(book: Path, data: bytes, digest: str, *, book_locked: bool = F
     return True
 
 
-def commit_parse(book: Path, job_id: str) -> None:
+def commit_parse(
+    book: Path, job_id: str, prepared: FileSnapshot, original: FileSnapshot,
+) -> None:
     # A later layout rebuild must never bless unverified parse output.
-    inputs = identities(book, (SOURCE, *_RAW_PARTS))
+    inputs = identities(book, _RAW_PARTS)
+    inputs[SOURCE] = list(prepared.identity or ())
     if not all(inputs.values()):
         raise FileNotFoundError("incomplete parse")
     inputs["job_id"] = job_id
     inputs["compiler"] = stamped_stages()["compile"]
-    inputs["xlsx_sha256"] = FileSnapshot.capture(book / SOURCE).digest()
-    inputs["source_sha256"] = (
-        FileSnapshot.capture(book / LEGACY_SOURCE).digest()
-        if (book / LEGACY_SOURCE).is_file() else inputs["xlsx_sha256"]
-    )
-    inputs[LEGACY_SOURCE] = list(FileSnapshot.capture(book / LEGACY_SOURCE).identity or ())
+    inputs["xlsx_sha256"] = prepared.digest()
+    inputs["source_sha256"] = original.digest() if original.identity else prepared.digest()
+    inputs[LEGACY_SOURCE] = list(original.identity or ())
     write_json(book / _RAW_STAMP, inputs)
 
 
@@ -94,12 +95,15 @@ def commit_layout(book: Path, settings: Settings) -> None:
 
 def _shared_stale(book: Path, settings: Settings, job_id: str) -> str | None:
     raw = read_stamp(book / _RAW_STAMP)
+    uploaded = FileSnapshot.capture(book / LEGACY_SOURCE)
+    prepared = FileSnapshot.capture(book / SOURCE)
     if (
         not conversion_current(book)
         or raw.get("job_id") != job_id
         or raw.get("compiler") != stamped_stages()["compile"]
-        or not raw.get("source_sha256") or not raw.get("xlsx_sha256")
-        or raw.get(LEGACY_SOURCE) != list(FileSnapshot.capture(book / LEGACY_SOURCE).identity or ())
+        or raw.get(LEGACY_SOURCE) != list(uploaded.identity or ())
+        or not prepared.has_digest(raw.get("xlsx_sha256"))
+        or not (uploaded if uploaded.identity else prepared).has_digest(raw.get("source_sha256"))
         or not matches(raw, book, (SOURCE, *_RAW_PARTS))
     ):
         return "parse"
@@ -127,11 +131,12 @@ def _shared_stale(book: Path, settings: Settings, job_id: str) -> str | None:
 
 def provenance(book: Path, settings: Settings, job_id: str) -> dict:
     """Bind the session output to the exact verified shared build."""
+    shared = identities(book, (_LAYOUT_STAMP, COMPILE, LAYOUT, *SHARED))
     if _shared_stale(book, settings, job_id):
         raise ValueError("shared inputs changed during build")
     raw = read_stamp(book / _RAW_STAMP)
     return {
-        **identities(book, (_LAYOUT_STAMP,)),
+        **shared,
         "source_sha256": raw["source_sha256"],
         "xlsx_sha256": raw["xlsx_sha256"],
         "stages": stamped_stages(),

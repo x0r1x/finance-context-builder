@@ -67,7 +67,9 @@ def test_cli_recovers_conversion_across_processes(tmp_path, models, monkeypatch)
             assert result.returncode == 1 and status in result.stderr
         else:
             assert result.returncode == 0 and result.stdout.strip().endswith(status)
-            assert str(path.stem) in (dest / "context/context.json").read_text()
+            context = json.loads((dest / "context/context.json").read_bytes())
+            row = context["blocks"][0]["rows"][0]
+            assert row["label"] == "Долг" and row["values"][0] == path.stem
         return dest
 
     original = build(a, "succeeded")

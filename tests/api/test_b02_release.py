@@ -175,3 +175,33 @@ def test_migration_and_session_scope(tmp_path):
         assert restored["stages"]["compile"] == json.loads(raw.read_bytes())["compiler"]
         assert restored["stages"]["compile"] != "older"
         assert pin != _pin(api, url)
+
+
+@pytest.mark.parametrize("part", ["ir/cells.parquet", "graph/graph.json"])
+def test_restore_between_render_and_commit_is_not_adopted(tmp_path, monkeypatch, part):
+    data = _source(tmp_path / "budget.xlsx", True)
+    api, dest, book, url = _publish(tmp_path, data)
+    commit = pipeline.commit_publication
+    root = book if part.startswith("ir/") else dest
+    path = root / part
+
+    def restore(*args):
+        temp = path.with_suffix(".new")
+        temp.write_bytes(b"incomplete")
+        temp.replace(path)
+        commit(*args)
+
+    with api:
+        pin = _pin(api, url)
+        record_rebuild_stage(dest, "publish", generation=2)
+        with monkeypatch.context() as patch:
+            patch.setattr(pipeline, "commit_publication", restore)
+            with pytest.raises((OSError, ValueError)):
+                _publish(tmp_path, data, generation=2)
+        assert json.loads((dest / PUBLICATION).read_bytes()) == {}
+        _unavailable(api, url + "catalog", {"If-None-Match": "*"})
+        _publish(tmp_path, data, generation=3)
+        assert pin != _pin(api, url)
+        assert api.get(url + "graph/trace?from=Budget!F11").json()["edges"][0]["target"] == (
+            "Budget!F10"
+        )

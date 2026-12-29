@@ -65,6 +65,8 @@ def test_formula_and_edges_change_together(tmp_path, stream, old, new, amount, c
             assert [p["cell"] for p in item["formula"]["precedents"]] == ["M19"]
             target = "Итог!M19" if "!" in new else "Plan!M19"
             assert [e["target"] for e in api.get(trace).json()["edges"]] == [target]
+        for document in ("graph.json", "graph.md", "context.json", "context.md"):
+            assert api.get(url + document).status_code == 409
         assert api.get(url + "observations?q=Neighbor&precedent_depth=1").status_code == 200
         assert api.get(url + "graph/trace?from=Plan!M21").status_code == 200
         _replace(path, saved)
