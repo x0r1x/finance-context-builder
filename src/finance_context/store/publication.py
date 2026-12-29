@@ -161,6 +161,10 @@ def _structure(part: FileSnapshot) -> str:
                     "source", "target", "kind", "range_ref", "unresolved", "truncated", "dangling",
                 ])
             fields = rows.to_pydict()
+            if "formula_raw" in fields:
+                # Copy validation uses the current expression. Allow corrections
+                # without silently turning a formula into an input or vice versa.
+                fields["formula_raw"] = [bool(value) for value in fields["formula_raw"]]
             if "target" in fields:
                 # Direct links can be retargeted. Preserve target presence and
                 # the identity of compact ranges, including empty ones.

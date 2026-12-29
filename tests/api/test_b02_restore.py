@@ -307,3 +307,36 @@ def test_pre_claim_cli_retry_after_parse(tmp_path, capsys, monkeypatch):
         cli.build(path, data_dir=tmp_path)
         assert capsys.readouterr().out.strip().endswith(status)
         assert json.loads(meta.read_bytes())["generation"] == 2
+
+
+@pytest.mark.parametrize("stream", [False, True])
+def test_atomic_formula_correction_preserves_formula_membership(tmp_path, stream):
+    api, _, book, url = _publish(tmp_path, _source(tmp_path / "edit.xlsx", True), stream=stream)
+    cells = book / "ir/cells.parquet"
+    original = cells.read_bytes()
+    query = url + "observations?q=Copy&precedent_depth=1"
+
+    def change_formula(text):
+        def change(rows):
+            for row in rows:
+                if row["addr"] == "F11":
+                    row["formula_raw"] = text
+            return rows
+
+        _rewrite(cells, change)
+
+    with api:
+        cold = api.get(query)
+        stale = {"If-None-Match": cold.headers["etag"]}
+        change_formula("$F$10")
+        corrected = api.get(query, headers=stale)
+        assert corrected.status_code == 200
+        assert corrected.headers["etag"] != cold.headers["etag"]
+        assert corrected.json()["observations"][0]["formula"]["precedents"][0]["cell"] == "F10"
+        current = {"If-None-Match": corrected.headers["etag"]}
+        assert api.head(query, headers=current).status_code == 304
+        change_formula(None)
+        _unavailable(api, query, current)
+        _unavailable(api, query, {"If-None-Match": "*"})
+        _replace(cells, original)
+        assert api.get(query).content == cold.content
