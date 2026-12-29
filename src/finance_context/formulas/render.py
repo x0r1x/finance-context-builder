@@ -16,9 +16,9 @@ def _shift_point(
 ) -> dict[str, Any]:
     out = dict(point)
     if cols and "col" in out and not out.get("abs_col"):
-        out["col"] = max(int(out["col"]) + dc, 1)
+        out["col"] = int(out["col"]) + dc
     if rows and "row" in out and not out.get("abs_row"):
-        out["row"] = max(int(out["row"]) + dr, 1)
+        out["row"] = int(out["row"]) + dr
     if not in_grid(out.get("col", 1), out.get("row", 1)):
         raise FormulaLimit("address")
     return out

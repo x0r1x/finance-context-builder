@@ -265,7 +265,11 @@ def _value_sources(
     book: Path, formulas: dict[str, _Formula], cells=None, *,
     copy_sources: dict[str, str] | None = None,
 ) -> dict[str, str]:
-    candidates = ((cell, rec.formula, rec.refs) for cell, rec in formulas.items() if rec.formula)
+    candidates = (
+        (cell, rec.formula, rec.refs)
+        for cell, rec in formulas.items()
+        if rec.formula and not rec.unparsed
+    )
     sources = value_sources(book, candidates, cells, include_self=copy_sources is not None)
     if copy_sources is not None:
         # A selected self-reference stops inheritance but is not a published link.

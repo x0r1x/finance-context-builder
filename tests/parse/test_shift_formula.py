@@ -20,7 +20,7 @@ from finance_context.excel.a1 import shift_formula
         ("Table1[Q1]+A1", "Table1[Q1]+B2"),
         ("Table1[[#This Row],[FY2025]]*A1", "Table1[[#This Row],[FY2025]]*B2"),
         ("'A1 Plan'!Rate1+A1", "'A1 Plan'!Rate1+B2"),
-        ("SUM('Q1 2025'!A:A)+A1", "SUM('Q1 2025'!A:A)+B2"),
+        ("SUM('Q1 2025'!A:A)+A1", "SUM('Q1 2025'!B:B)+B2"),
     ],
 )
 def test_shift_moves_cells_and_keeps_names_that_look_like_cells(

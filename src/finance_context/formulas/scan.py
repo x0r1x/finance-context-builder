@@ -67,6 +67,11 @@ def _tokenize(text: str, decimal: str, sep: str) -> list[Token]:
             tokens.append(Token("ERROR", err, i))
             i += len(err)
             continue
+        if ch.isdigit() and (rows := _ROW_PAIR.match(text, i)):
+            # Unanchored row ranges (9:10) would otherwise start as a number.
+            tokens.append(Token("REF", _row_range(rows), i))
+            i = rows.end()
+            continue
         if ch.isdigit() or (
             ch == decimal and i + 1 < n and text[i + 1].isdigit()
         ):
@@ -322,21 +327,21 @@ def _scan_range_body(text: str, i: int) -> tuple[dict[str, Any], int] | None:
             },
             cols.end(),
         )
-    rows = _ROW_PAIR.match(text, i)
-    if rows:
-        for digits in rows.group(2, 4):
-            if len(digits) > MAX_ADDRESS_DIGITS or not in_grid(1, int(digits)):
-                raise FormulaLimit("address")
-        return (
-            {
-                "op": "range",
-                "row_only": True,
-                "start": {"row": int(rows.group(2)), "abs_row": rows.group(1) == "$"},
-                "end": {"row": int(rows.group(4)), "abs_row": rows.group(3) == "$"},
-            },
-            rows.end(),
-        )
+    if rows := _ROW_PAIR.match(text, i):
+        return _row_range(rows), rows.end()
     return None
+
+
+def _row_range(rows: re.Match[str]) -> dict[str, Any]:
+    for digits in rows.group(2, 4):
+        if len(digits) > MAX_ADDRESS_DIGITS or not in_grid(1, int(digits)):
+            raise FormulaLimit("address")
+    return {
+        "op": "range",
+        "row_only": True,
+        "start": {"row": int(rows.group(2)), "abs_row": rows.group(1) == "$"},
+        "end": {"row": int(rows.group(4)), "abs_row": rows.group(3) == "$"},
+    }
 
 
 def _skip_sheet_qualifier(text: str, i: int) -> int:

@@ -7,6 +7,8 @@ _MAX_ROW = 1_048_576
 
 # Longer digit sequences cannot denote an Excel row or even fit a defined name.
 MAX_ADDRESS_DIGITS = 255
+_SHEET = re.compile(r"(?<![\w.])[\w.]+!")
+_COL_RANGE = re.compile(r"(?<![\w.])(\$?)([A-Za-z]{1,3}):(\$?)([A-Za-z]{1,3})(?![\w.(\[])")
 _ROW_RANGE = re.compile(r"(?<![\w.])(\$?)(\d+):(\$?)(\d+)(?![\w.])")
 
 _ADDR = re.compile(r"\$?([A-Za-z]+)\$?(\d+)")
@@ -14,7 +16,7 @@ _ADDR = re.compile(r"\$?([A-Za-z]+)\$?(\d+)")
 # a dot (`Rate_A1`, `1E5`, `_xlfn.LOG10`), not before one or `(` / `[` (`LOG10(`,
 # `DEC2HEX`, `Table1[`).
 _REF = re.compile(
-    r"(?<![\w.])(?P<sheet>[\w.]+!)?"
+    r"(?<![\w.])"
     r"(?P<abscol>\$)?(?P<col>[A-Z]{1,3})(?P<absrow>\$)?(?P<row>\d+)(?![\w.(\[])",
     re.IGNORECASE,
 )
@@ -116,7 +118,22 @@ def shift_formula(formula: str, from_col: int, from_row: int, to_col: int, to_ro
             out.append(formula[i:end])
             i = end
             continue
-        # Row-only ranges can also have a relative end, e.g. $1:9.
+        # Consume the qualifier separately: Q1 in Q1!A:A is a sheet,
+        # even though it would also be a valid cell address.
+        if sheet := _SHEET.match(formula, i):
+            out.append(sheet.group())
+            i = sheet.end()
+            continue
+        if cols := _COL_RANGE.match(formula, i):
+            first, last = (col_to_index(c) for c in cols.group(2, 4))
+            if in_grid(first) and in_grid(last):
+                start = _shift_col(cols.group(1), first, dc)
+                end = _shift_col(cols.group(3), last, dc)
+                out.append(start + ":" + end)
+            else:
+                out.append(cols.group())  # Pair of names, not grid columns.
+            i = cols.end()
+            continue
         rows = _ROW_RANGE.match(formula, i) if ch == "$" or ch.isdigit() else None
         if rows:
             start = _shift_row(*rows.group(1, 2), dr)
@@ -142,22 +159,30 @@ def shift_formula(formula: str, from_col: int, from_row: int, to_col: int, to_ro
             i = match.end()
             continue
         if not match.group("abscol"):
-            col = max(col + dc, 1)
+            col += dc
         if not match.group("absrow"):
-            row = max(row + dr, 1)
-        sheet = match.group("sheet") or ""
+            row += dr
         abscol = "$" if match.group("abscol") else ""
         absrow = "$" if match.group("absrow") else ""
-        out.append(f"{sheet}{abscol}{index_to_col(col)}{absrow}{row}")
+        # In particular, never turn XFD6 into a defined name XFE6.
+        out.append(f"{abscol}{index_to_col(col)}{absrow}{row}" if in_grid(col, row) else "#REF!")
         i = match.end()
     return "".join(out)
+
+
+def _shift_col(anchor: str, col: int, dc: int) -> str:
+    if not anchor:
+        col += dc
+    return anchor + index_to_col(col) if in_grid(col) else "#REF!"
 
 
 def _shift_row(anchor: str, digits: str, dr: int) -> str:
     if anchor or len(digits) > MAX_ADDRESS_DIGITS:
         return anchor + digits
     row = int(digits)
-    return str(max(1, row + dr)) if in_grid(1, row) else digits
+    if not in_grid(1, row):
+        return digits
+    return str(row + dr) if in_grid(1, row + dr) else "#REF!"
 
 
 def _segment_end(formula: str, i: int) -> int:

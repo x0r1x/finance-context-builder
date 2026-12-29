@@ -3,8 +3,9 @@ from __future__ import annotations
 import hashlib
 import json
 import zlib
-from collections.abc import Iterator
+from collections.abc import Callable, Iterator
 from contextlib import contextmanager
+from functools import partial
 from pathlib import Path
 from typing import TextIO
 
@@ -264,6 +265,24 @@ _SPILL_COLUMNS = (
 )
 
 
+_Group = tuple[str, int]
+
+
+def _lookup_shared_masters(reader, raw_path: Path, keys: set[_Group]) -> dict[_Group, dict]:
+    """Read only masters needed for ambiguous members from another chunk."""
+    sheets, groups = zip(*keys, strict=True)
+    # A separate cursor leaves the streaming result in place.
+    with reader.cursor() as other:
+        rows = other.execute(
+            "SELECT sheet, shared_si, addr, col, row, formula_raw "
+            "FROM read_parquet(?) WHERE shared_master AND "
+            "(sheet, shared_si) IN (SELECT unnest(?), unnest(?))",
+            [str(raw_path), list(sheets), list(groups)],
+        )
+        fields = [item[0] for item in rows.description]
+        return {(r[0], r[1]): dict(zip(fields, r, strict=True)) for r in rows.fetchall()}
+
+
 def _compile_cells_streaming(
     dest_dir: Path,
     raw_path: Path,
@@ -293,6 +312,7 @@ def _compile_cells_streaming(
     try:
         try:
             with limited_connection(raw_path) as reader:
+                lookup = partial(_lookup_shared_masters, reader, raw_path)
                 cursor = reader.execute("SELECT * FROM read_parquet(?)", [str(raw_path)])
                 names = [item[0] for item in cursor.description]
                 while True:
@@ -303,7 +323,7 @@ def _compile_cells_streaming(
                     chunk_edges: list[Edge] = []
                     chunk: list[tuple[object, ...]] = []
                     for row, (parsed, release) in zip(
-                        raw_rows, _iter_parsed(engine, raw_rows), strict=True
+                        raw_rows, _iter_parsed(engine, raw_rows, lookup), strict=True
                     ):
                         cell, added = _take_cell(
                             row,
@@ -373,6 +393,7 @@ def _take_cell(
     if parsed is not None:
         template = parsed.template
         unparsed = parsed.unparsed
+        name_stopped = False
         if parsed.ast is not None:
             try:
                 ast_json = json.dumps(parsed.ast, ensure_ascii=False, allow_nan=False)
@@ -381,11 +402,16 @@ def _take_cell(
                 unparsed = True
                 template = None
             else:
-                if chosen.compile_ast_zlib and not chosen.parse_streaming:
+                name_stopped = _intern_resolved_edges(parsed.edges, names, pool, stops)
+                if name_stopped:
+                    # The outer expression parsed, but a definition stopped.
+                    # Keep independent edges and the specific name diagnostics.
+                    unparsed = True
+                    ast_json = template = None
+                elif chosen.compile_ast_zlib and not chosen.parse_streaming:
                     ast_json = zlib.compress(ast_json.encode("utf-8"), 1)
-                _intern_resolved_edges(parsed.edges, names, pool, stops)
                 edges.extend(parsed.edges)
-        if unparsed:
+        if unparsed and not name_stopped:
             stop = {"sheet": sheet_s, "addr": addr_s, "reason": parsed.reason or "serialization"}
             stops.write(json.dumps(stop, ensure_ascii=False) + "\n")
     release()
@@ -411,10 +437,12 @@ def _take_cell(
 
 def _intern_resolved_edges(
     edges: list[Edge], names: NameIndex, pool: dict[str, str] | None, stops: TextIO
-) -> None:
+) -> bool:
     # Resolve in cell order so the diagnostics don't depend on the chunk size.
+    stopped = False
     for edge in edges:
         if edge.named and (reason := names.apply(edge)):
+            stopped = True
             sheet, _, addr = edge.source.rpartition("!")
             stop = {"sheet": sheet, "addr": addr, "defined_name": edge.target, "reason": reason}
             stops.write(json.dumps(stop, ensure_ascii=False) + "\n")
@@ -423,32 +451,44 @@ def _intern_resolved_edges(
         edge.source = pool.setdefault(edge.source, edge.source)
         if edge.target:
             edge.target = pool.setdefault(edge.target, edge.target)
+    return stopped
 
 
-def _iter_parsed(engine: FormulaEngine, raw_rows: list[dict]):
-    """Parse each shared master once, and drop its AST after the last member.
+def _iter_parsed(
+    engine: FormulaEngine,
+    raw_rows: list[dict],
+    lookup: Callable[[set[_Group]], dict[_Group, dict]] | None = None,
+):
+    """Parse each shared master once per chunk, releasing it after the last member.
 
     A zero offset reuses the master AST object. That object stays until every
     member of the group has been serialized. Each formula's own edge list is
     cleared as soon as the caller has copied it.
     """
-    groups: dict[tuple[str, int], list[int]] = {}
-    masters: dict[tuple[str, int], int] = {}
-    for index, row in enumerate(raw_rows):
+    groups: dict[_Group, int] = {}
+    masters: dict[_Group, dict] = {}
+    ambiguous: set[_Group] = set()
+    for row in raw_rows:
         key = _shared_key(row)
         if key is None:
             continue
-        groups.setdefault(key, []).append(index)
-        if row.get("shared_master") and key not in masters:
-            masters[key] = index
-    cache: dict[tuple[str, int], ParsedFormula] = {}
-    remaining = {key: len(indexes) for key, indexes in groups.items() if key in masters}
+        groups[key] = groups.get(key, 0) + 1
+        if row.get("shared_master"):
+            masters.setdefault(key, row)
+        elif "#REF!" in row["formula_raw"]:
+            ambiguous.add(key)
+    # A shifted #REF! could be an actual error operand, a string literal, or
+    # a reference that left the grid. Only the master's AST disambiguates it.
+    missing = ambiguous.difference(masters)
+    if missing and lookup is not None:
+        masters.update(lookup(missing))
+    cache: dict[_Group, ParsedFormula] = {}
 
-    def master_of(key: tuple[str, int]) -> ParsedFormula:
+    def master_of(key: _Group) -> ParsedFormula:
         cached = cache.get(key)
         if cached is not None:
             return cached
-        master = raw_rows[masters[key]]
+        master = masters[key]
         parsed = engine.parse(
             str(master["formula_raw"]),
             sheet=str(master["sheet"]),
@@ -457,19 +497,27 @@ def _iter_parsed(engine: FormulaEngine, raw_rows: list[dict]):
         cache[key] = parsed
         return parsed
 
-    for index, row in enumerate(raw_rows):
+    for row in raw_rows:
         key = _shared_key(row)
         if key is not None and key in masters:
             master_parsed = master_of(key)
-            master_row = raw_rows[masters[key]]
-            if index == masters[key]:
+            master_row = masters[key]
+            if row is master_row:
                 parsed = master_parsed
             elif too_long(row["formula_raw"]):
                 # A9 -> A10 can cross the limit even within the master's chunk.
                 parsed = ParsedFormula.stopped("length")
             elif master_parsed.reason == "length":
-                # The reverse shift can also put a member back inside the budget.
-                parsed = engine.parse(row["formula_raw"], sheet=row["sheet"], addr=row["addr"])
+                # No master AST. A shorter member may fit, but replacing a long
+                # address with #REF! can also shorten it. Original error tokens
+                # and quoted literals survive a shift byte-for-byte.
+                text = row["formula_raw"]
+                if "#REF!" in text and (
+                    text.count("#REF!") > master_row["formula_raw"].count("#REF!")
+                ):
+                    parsed = ParsedFormula.stopped("address")
+                else:
+                    parsed = engine.parse(text, sheet=row["sheet"], addr=row["addr"])
             else:
                 parsed = shift_parsed(
                     master_parsed,
@@ -481,8 +529,8 @@ def _iter_parsed(engine: FormulaEngine, raw_rows: list[dict]):
                     sep=engine.sep,
                     decimal=engine.decimal,
                 )
-            remaining[key] -= 1
-            yield parsed, _release_parsed(parsed, master_parsed, key, cache, remaining[key] == 0)
+            groups[key] -= 1
+            yield parsed, _release_parsed(parsed, master_parsed, key, cache, groups[key] == 0)
             continue
         formula = row.get("formula_raw")
         if not formula:
