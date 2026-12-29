@@ -11,7 +11,7 @@ from stat import S_ISREG
 
 import pyarrow.parquet as pq
 
-from finance_context.store.fs import write_json
+from finance_context.store.fs import file_lock, write_json
 
 COMPILE = "ir/compile.json"
 STOPS = "ir/formula_stops.jsonl"
@@ -60,25 +60,56 @@ class FileSnapshot:
         except OSError:
             return False
 
+    @property
+    def _revision(self) -> Path:
+        return self.path.with_name(f".{self.path.name}.revision")
+
     def projection(self, stamp: dict, root: Path) -> bool:
-        if self.published(stamp, root):
-            return True
-        # The existing projection API supports atomic table revisions. Only a
-        # new file with the original build inputs, role and schema can qualify.
-        # An in-place edit must always pass the byte comparison above.
         name = self.path.relative_to(root).as_posix()
         saved = stamp.get(name)
         if not self.identity or not isinstance(saved, list) or len(saved) != 5:
             return False
-        if saved[:2] == list(self.identity[:2]):
-            return False
-        if stamp.get("projection_version") != PROJECTION_VERSION:
-            return False
-        expected = stamp.get(name + ".schema")
+        current = list(self.identity)
+        if saved == current:
+            return True
+        schema = stamp.get(name + ".schema")
+        expected = stamp.get(name + ".sha256")
+        if not schema or not expected or stamp.get("projection_version") != PROJECTION_VERSION:
+            return self.published(stamp, root)
+        # Keep the publication immutable for rebuild decisions. Each table
+        # has its own checkpoint shared by readers, including other processes.
+        receipt = self._revision
         try:
-            return bool(expected) and _schema(self) == expected
+            prior = _checkpoint(FileSnapshot.capture(receipt))
+            if prior.get("base") == saved and prior.get("identity") == current:
+                return True
+            with file_lock(receipt.with_suffix(".revision.lock")):
+                if FileSnapshot.capture(self.path) != self:
+                    return False
+                prior = read_stamp(receipt)
+                last = prior.get("identity")
+                digest = _digest(self)
+                if digest != expected:
+                    # Without the last checkpoint, only the published bytes
+                    # can re-establish the baseline after a partial restore.
+                    if prior.get("base") != saved or not isinstance(last, list) or len(last) != 5:
+                        return False
+                    if current[:2] == last[:2]:
+                        if digest != prior.get("sha256"):
+                            return False
+                    elif _schema(self) != schema:
+                        return False
+                # Even a byte-identical replacement becomes the reference
+                # inode for the next request.
+                write_json(receipt, {"base": saved, "identity": current, "sha256": digest})
+                return True
         except (OSError, ValueError):
             return False
+
+
+@lru_cache(maxsize=128)
+def _checkpoint(receipt: FileSnapshot) -> dict:
+    return read_stamp(receipt.path) if receipt.identity else {}
 
 
 @lru_cache(maxsize=128)
@@ -106,7 +137,14 @@ def identities(root: Path, names: tuple[str, ...]) -> dict:
 
 
 def matches(stamp: dict, root: Path, names: tuple[str, ...]) -> bool:
-    return all(FileSnapshot.capture(root / name).published(stamp, root) for name in names)
+    for name in names:
+        part = FileSnapshot.capture(root / name)
+        if not part.published(stamp, root):
+            return False
+        # POST/CLI reuse can be the first reader of a byte-identical replacement.
+        if stamp.get(name + ".schema") and not part.projection(stamp, root):
+            return False
+    return True
 
 
 def read_stamp(path: Path) -> dict:
@@ -193,15 +231,32 @@ def diagnostics_current(book: Path) -> bool:
     return valid_stops(FileSnapshot.capture(book / COMPILE), FileSnapshot.capture(book / STOPS))
 
 
+def owns_publication(dest: Path, stamp: dict) -> bool:
+    """Moving a complete directory also moves all its recorded file identities."""
+    if dest.parent.name != "jobs":
+        return True
+    if "job_id" in stamp:
+        return stamp["job_id"] == dest.name
+    # Older markers did not name their owner. Use a pinned JSON document.
+    for name in (CONTEXT[0], GRAPH[0]):
+        part = FileSnapshot.capture(dest / name)
+        if part.published(stamp, dest):
+            try:
+                return _legacy_owner(part) == dest.name
+            except (OSError, ValueError):
+                return False
+    return False
+
+
 def published_documents(dest: Path, *parts: FileSnapshot) -> bool:
     marker = dest / PUBLICATION
     if not marker.is_file():
         return _legacy_documents(dest, parts)
     stamp = read_stamp(marker)
-    return all(part.published(stamp, dest) for part in parts)
+    return owns_publication(dest, stamp) and all(part.published(stamp, dest) for part in parts)
 
 
-def commit_publication(dest: Path, book: Path) -> None:
+def commit_publication(dest: Path, book: Path, job_id: str) -> None:
     # compile.json is replaced last by compile_workbook. Its file identity
     # changes even across two runs with identical schemas and edge counts.
     shared = ("ir/cells.parquet", "ir/cell_edges.parquet", PRESENCE)
@@ -209,6 +264,7 @@ def commit_publication(dest: Path, book: Path) -> None:
     parts.update(identities(dest, GRAPH + CONTEXT))
     if not all(parts.values()) or not diagnostics_current(book):
         raise FileNotFoundError("incomplete publication")
+    parts["job_id"] = job_id
     parts["projection_version"] = PROJECTION_VERSION
     for root, names in ((book, shared), (dest, GRAPH + CONTEXT)):
         for name in names:
@@ -216,4 +272,9 @@ def commit_publication(dest: Path, book: Path) -> None:
             parts[name + ".sha256"] = _digest(part)
             if name.endswith(".parquet"):
                 parts[name + ".schema"] = _schema(part)
+                if parts[name + ".schema"]:
+                    saved = parts[name]
+                    write_json(part._revision, {
+                        "base": saved, "identity": saved, "sha256": parts[name + ".sha256"],
+                    })
     write_json(dest / PUBLICATION, parts)

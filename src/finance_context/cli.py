@@ -56,10 +56,10 @@ def _read_owner(dest: Path) -> dict:
 
 def _interrupted_build(meta: dict, same_source: bool) -> bool:
     """Identify a CLI claim under .lock. RUN_LOCK still fences a live CLI."""
+    if meta.get("generation") and meta.get("cli_generation") == meta["generation"]:
+        return meta.get("status") in {"queued", "running"}
     if meta.get("status") != "queued" or meta.get("stage") != "queued":
         return False
-    if meta.get("generation") and meta.get("cli_generation") == meta["generation"]:
-        return True
     # The first build of an older CLI left just this minimal record. POST
     # always adds job_id and source fields under .lock before enqueueing.
     return (

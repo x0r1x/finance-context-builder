@@ -183,7 +183,7 @@ def invalidate_for_run(dest: Path, book: Path, *, shared: bool, job_id: str) -> 
             clear_downstream_artifacts(dest, stale_from=session_stale, drop_meta=False)
         return SharedInvalidation(rebuilt_from=stale, trusted_stages=trusted, adopt=adopt)
     if session_stale is not None:
-        clear_downstream_artifacts(dest, stale_from=session_stale)
+        clear_downstream_artifacts(dest, stale_from=session_stale, drop_meta=False)
     return SharedInvalidation(rebuilt_from=None, trusted_stages=None, adopt=False)
 
 

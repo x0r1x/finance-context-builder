@@ -25,6 +25,7 @@ from finance_context.store.publication import (
     PUBLICATION,
     STOPS,
     FileSnapshot,
+    owns_publication,
     published_documents,
     read_stamp,
     valid_stops,
@@ -48,6 +49,11 @@ def _input_root(dest: Path, book: Path) -> Path:
     return book
 
 
+@lru_cache(maxsize=128)
+def _marker(part: FileSnapshot) -> dict:
+    return read_stamp(part.path)
+
+
 @dataclass(frozen=True, slots=True)
 class _Publication:
     stamp: FileSnapshot
@@ -61,6 +67,20 @@ class _Publication:
             FileSnapshot.capture(book / STOPS),
         )
 
+    def presence(self, book: Path) -> FileSnapshot:
+        """An unverified map is unavailable only to walks needing a whole axis."""
+        part = FileSnapshot.capture(book / PRESENCE)
+        if not part.identity or not self.stamp.identity:
+            return part
+        stamp = _marker(self.stamp)
+        receipt = stamp
+        if PRESENCE not in stamp:
+            # Older publications pinned the map through the shared layout.
+            receipt = read_stamp(book / "layout/inputs.json")
+            if any(receipt.get(k) != stamp.get(k) for k in (COMPILE, LAYOUT)):
+                return FileSnapshot(part.path, None)
+        return part if part.published(receipt, book) else FileSnapshot(part.path, None)
+
     def check(
         self, cells: FileSnapshot, context: FileSnapshot, graph: FileSnapshot,
         trace: TraceInputs | None,
@@ -70,10 +90,16 @@ class _Publication:
             if not valid_stops(self.compile, self.stops):
                 raise TraceInputsChanged
         if self.stamp.identity is None:
+            # Legacy exports can identify their JSON documents, but a staged
+            # build has no proof tying the Parquet enrichment to those files.
+            if self.compile.identity or "stages" in read_stamp(dest / "meta/meta.json"):
+                raise TraceInputsChanged
             if not published_documents(dest, context, graph):
                 raise TraceInputsChanged
             return
-        stamp = read_stamp(self.stamp.path)
+        stamp = _marker(self.stamp)
+        if not owns_publication(dest, stamp):
+            raise TraceInputsChanged
         if not context.published(stamp, dest) or not graph.published(stamp, dest):
             raise TraceInputsChanged
         if not self.compile.identity or stamp.get(COMPILE) != list(self.compile.identity):
@@ -87,16 +113,6 @@ class _Publication:
             return
         if not trace.layout.identity or stamp.get(LAYOUT) != list(trace.layout.identity):
             raise TraceInputsChanged
-        if trace.presence.identity:
-            # Earlier publications bound the presence map through the shared
-            # layout receipt. It must name the same compile and layout.
-            receipt = stamp
-            if PRESENCE not in stamp:
-                receipt = read_stamp(book / "layout/inputs.json")
-                if any(receipt.get(k) != stamp[k] for k in (COMPILE, LAYOUT)):
-                    raise TraceInputsChanged
-            if not trace.presence.published(receipt, book):
-                raise TraceInputsChanged
         raw_edges = trace.edges.path.name == "cell_edges.parquet"
         if not trace.edges.projection(stamp, book if raw_edges else dest):
             raise TraceInputsChanged
@@ -126,13 +142,14 @@ class TraceInputs:
         if edges.identity is None:
             # Legacy reports can trace using the shared raw formula edges.
             edges = FileSnapshot.capture(book / "ir" / "cell_edges.parquet")
+        publication = _Publication.capture(dest, book)
         return cls(
-            publication=_Publication.capture(dest, book),
+            publication=publication,
             cells=FileSnapshot.capture(book / "ir" / "cells.parquet"),
             index=FileSnapshot.capture(dest / "graph" / "index.parquet"),
             edges=edges,
             layout=FileSnapshot.capture(book / "layout" / "layout.json"),
-            presence=FileSnapshot.capture(book / PRESENCE),
+            presence=publication.presence(book),
             context=FileSnapshot.capture(dest / "context" / "context.json"),
             graph_json=FileSnapshot.capture(dest / "graph" / "graph.json"),
         )
@@ -299,6 +316,7 @@ class TraceGraph:
             rev[tgt].append(edge)
         self._cells = cells
         self._index = index
+        self._missing_index = chosen.index.identity is None
         self._fwd = fwd
         self._rev = rev
         self._range_nodes = range_nodes(rev)
@@ -327,6 +345,9 @@ class TraceGraph:
 
         # Пробел в начале имени листа отличает его от соседнего листа.
         address = origin.rstrip() if "!" in origin else origin.strip()
+        if self._missing_index and not parse_node_id(address):
+            # Labels and row keys cannot be resolved from the raw edges.
+            raise TraceInputsChanged
         starts = _resolve_origin(address, index, context_path=self._context_path)
         if not starts and address in cells:
             starts = [address]
@@ -473,9 +494,11 @@ class _Ranges:
         self._layout = inputs.layout
         self._owners: GraphCells | None = None
         self._present: SheetUsage | None = None
-        self._grid = CellGrid.from_cells(
-            node_id for node_id, row in index.items() if row.get("node_type") in _FILLED
-        )
+        self._grid = None
+        if inputs.index.identity is not None:
+            self._grid = CellGrid.from_cells(
+                node_id for node_id, row in index.items() if row.get("node_type") in _FILLED
+            )
         self._cover = CoverIndex(nodes_by_id.values())
         self._members: dict[str, list[str]] = {}
 
@@ -493,6 +516,9 @@ class _Ranges:
         return self._owners.at(sheet, row, col)
 
     def members(self, node) -> list[str]:
+        # Raw edges suffice for direct references, not for expanding a range.
+        if self._grid is None:
+            raise TraceInputsChanged
         found = self._members.get(node.node_id)
         if found is None:
             found = self._grid.members(node)
@@ -515,14 +541,11 @@ class _Ranges:
 
     def _usage(self) -> SheetUsage:
         if self._present is None:
-            from finance_context.memory import PresenceIndex, load_presence, usage_from_presence
+            from finance_context.memory import load_presence, usage_from_presence
 
-            presence = (
-                load_presence(self._presence.path)
-                if self._presence.identity is not None
-                else PresenceIndex()
-            )
-            self._present = usage_from_presence(presence)
+            if self._presence.identity is None:
+                raise TraceInputsChanged
+            self._present = usage_from_presence(load_presence(self._presence.path))
         return self._present
 
     def has_cells(self, node) -> bool:

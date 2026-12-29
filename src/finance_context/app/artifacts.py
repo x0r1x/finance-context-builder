@@ -20,6 +20,7 @@ from finance_context.store.publication import (
     diagnostics_current,
     identities,
     matches,
+    owns_publication,
     read_stamp,
 )
 
@@ -79,6 +80,8 @@ def stale_artifacts(dest: Path, book: Path, settings: Settings) -> str | None:
     if not matches(layout, book, (LAYOUT,)):
         return "layout"
     published = read_stamp(dest / PUBLICATION)
+    if not owns_publication(dest, published):
+        return "graph"
     if not matches(published, book, (COMPILE, LAYOUT)) or not matches(published, dest, GRAPH):
         return "graph"
     if not matches(published, dest, CONTEXT):

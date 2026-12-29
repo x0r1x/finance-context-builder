@@ -548,11 +548,16 @@ def test_observations_etag_tracks_whole_column_presence(client: TestClient, tmp_
     assert any(item["cell"] == "D6" for item in observation["formula"]["precedents"])
 
     path_presence = _book_dir(tmp_path, job_id) / "raw" / "cell_presence.parquet"
-    path_presence.rename(tmp_path / "parked-presence.parquet")
-    second = client.get(path, params=params, headers={"If-None-Match": first.headers["etag"]})
+    parked = path_presence.rename(tmp_path / "parked-presence.parquet")
+    # A missing presence map cannot prove that D6 disappeared from the column.
+    match = {"If-None-Match": first.headers["etag"]}
+    for method in (client.head, client.get):
+        missing = method(path, params=params, headers=match)
+        assert missing.status_code == 409 and "etag" not in missing.headers
+    parked.replace(path_presence)
+    second = client.get(path, params=params, headers=match)
     assert second.status_code == 200 and second.headers["etag"] != first.headers["etag"]
-    [observation] = second.json()["observations"]
-    assert not any(item["cell"] == "D6" for item in observation["formula"]["precedents"])
+    assert second.content == first.content
     cached = client.get(path, params=params, headers={"If-None-Match": second.headers["etag"]})
     assert cached.status_code == 304
 

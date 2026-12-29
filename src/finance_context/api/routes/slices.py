@@ -292,9 +292,13 @@ def _observations(
         etag = strong_etag(schema, digest, variant=variant)
         cached = _not_modified_or_none(request, etag)
         if cached is not None or head:
-            # A selector crossing a stopped formula has no observation-2 body.
-            # Verify it once even if the first request is HEAD or If-None-Match: *.
-            if inputs.trace and etag not in _CHECKED_TRACES and may_have_stops(inputs.copy_cells):
+            # Only the selected walk can tell whether it crosses a stopped
+            # formula or needs a missing range input. Check before the first 304.
+            trace = inputs.trace
+            if trace and etag not in _CHECKED_TRACES and (
+                not trace.index.identity or not trace.presence.identity
+                or may_have_stops(inputs.copy_cells)
+            ):
                 read(inputs)
             return cached if cached is not None else _stat_head(etag)
         return cached_json(read(inputs), etag)

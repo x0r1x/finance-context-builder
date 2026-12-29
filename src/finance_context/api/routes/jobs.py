@@ -757,7 +757,7 @@ async def get_job(request: Request, job_id: str) -> JSONResponse:
     # meta.json is read without a flock. The run lock, the horse lock, and
     # every RQ call inside _read_job use the API thread limiter.
     meta = await run_blocking(ctx, _read_job, ctx, job_id)
-    if meta is None:
+    if meta is None or meta.get("job_id", job_id) != job_id:
         raise ApiError(404, "not_found")
     # A missing meta.json during a live run is still working, same as 202 on POST.
     code = 202 if meta.pop("_inflight_without_meta", None) else 200

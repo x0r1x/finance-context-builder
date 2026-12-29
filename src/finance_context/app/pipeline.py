@@ -509,7 +509,7 @@ class Pipeline:
         with _stage("render", root=dest_dir, saved=_RENDER_SAVED, settings=self.settings):
             write_context_markdown(dest_dir / "context", doc)
         _raise_if_cancelled(progress)
-        commit_publication(dest_dir, book)
+        commit_publication(dest_dir, book, job_id)
         _write_meta(
             dest_dir,
             job_id=job_id,
@@ -1056,6 +1056,12 @@ def _write_meta(dest_dir: Path, **fields: object) -> None:
         seen = _stored_generation(current)
         if seen is not None and seen > generation:
             return current
+        # Keep the CLI claim across stage writes, never across generations.
+        if (
+            generation and meta["status"] == "running"
+            and current.get("cli_generation") == generation
+        ):
+            meta["cli_generation"] = generation
         return meta
 
     stream = fields.get("stream")
