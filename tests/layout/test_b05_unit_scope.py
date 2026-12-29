@@ -1,5 +1,6 @@
 """Local scope of physical unit evidence, including partial worksheet reads."""
 
+from collections import defaultdict
 from datetime import datetime
 from functools import cache
 from io import BytesIO
@@ -11,6 +12,7 @@ from xlsxwriter import Workbook
 from finance_context.excel.a1 import parse_addr
 from finance_context.excel.stage import parse_workbook
 from finance_context.formulas.stage import compile_workbook
+from finance_context.layout.axes import _axis_candidates
 from finance_context.layout.cell_index import PhysicalCellIndex
 from finance_context.layout.stage import _read_layout_sheet, layout_workbook
 from finance_context.settings import Settings
@@ -62,6 +64,25 @@ def _book(path):
             for i, label in enumerate(["Оклад", "Фонд", "Сбор", "Аренда", "Доставка"]):
                 sheet.write_row(16 + i, 12, [label, "Сверено", None, None, 38 + i, 41, 42, 43])
 
+        for variant in ("Repeated", "Same", "Span", "Corner"):
+            sheet = book.add_worksheet(variant)
+            for r, currency in ((3, "USD"), (8, "USD" if variant == "Same" else "EUR")):
+                text = "Units: " + currency
+                if variant == "Span":
+                    sheet.merge_range(f"AA{r}:AD{r}", text)
+                elif variant != "Corner":
+                    sheet.write(f"AA{r}", text)
+                label = currency if variant == "Corner" else "Item"
+                sheet.write_row(f"AA{r+1}", [label, 2037, 2038, 2039])
+                sheet.write_row(f"AA{r+2}", ["Rent", 17, 18, 19])
+                sheet.write_row(f"AA{r+3}", ["Tax", 7, 8, 9])
+
+        sheet = book.add_worksheet("Field")
+        for r, field, text in ((4, "Unit", "CHF"), (9, "Note", "Revision A")):
+            sheet.write_row(f"Z{r}", ["Item", field, 2037, 2038, 2039])
+            sheet.write_row(f"Z{r+1}", ["Rent", text, 17, 18, 19])
+            sheet.write_row(f"Z{r+2}", ["Tax", text, 7, 8, 9])
+
         for case, result in _CACHES.items():
             sheet = book.add_worksheet(case + "Stub")
             sheet.merge_range("G4:H4", _CAPTION)
@@ -103,7 +124,7 @@ def read(tmp_path_factory, request):
             return _read_layout_sheet(dest, name, meta.model_dump())
         return [c for c in cells if c["sheet"] == name]
 
-    def build(name, *ranges):
+    def build(name, *ranges, original=False):
         sheet, info = sheets[name]
         full = records(name)
         visible = []
@@ -114,8 +135,16 @@ def read(tmp_path_factory, request):
             visible.extend(
                 c for c in full if left <= c["col"] <= right and top <= c["row"] <= bottom
             )
+        axes = {}
+        if original:
+            by_row = defaultdict(list)
+            for cell in full:
+                by_row[cell["row"]].append(cell)
+            found, _ = _axis_candidates(name, by_row, False)
+            axes = {axis.id: [axis] for _, axis in found}
         return sheet, PhysicalCellIndex(
             sheet, info, reversed(visible), read_ranges=ranges,
+            original_axes=axes,
             row_bounds=PhysicalCellIndex.row_bounds(name, full),
         )
 
@@ -168,6 +197,33 @@ def test_shifted_declaration_is_not_a_note_or_quote(read, name):
             elif name == "Across" and col in "QR":
                 expected = [("N9", "  Единица измерения: CAD  ", "N9:R9")]
             assert _sources(idx, col + "17") == expected
+
+
+@pytest.mark.parametrize("name", ["Repeated", "Same", "Span", "Corner"])
+def test_shared_calendar_is_not_evidence_of_a_shared_caption(read, name):
+    for ranges in [("A1:XFD11",), ("AA8:AD11", "AA3:AD6")]:
+        sheet, saved = read(name, *ranges)
+        assert sheet.blocks[0].axis_ids == sheet.blocks[1].axis_ids
+        _, local = read(name, *ranges, original=True)
+        assert saved.at("AB10").cached_value == local.at("AB10").cached_value == "17"
+        assert local.at("AB10").owners[0].axis.header.addr == "AB9"
+        assert _sources(saved, "AB5") == _sources(local, "AB5")
+        for row, currency in ((3, "USD"), (8, "USD" if name == "Same" else "EUR")):
+            if name == "Corner":
+                expected = (f"AA{row+1}", currency, None)
+            else:
+                merge = f"AA{row}:AD{row}" if name == "Span" else None
+                expected = (f"AA{row}", "Units: " + currency, merge)
+            assert _sources(local, f"AB{row+2}") == [expected]
+        assert _sources(saved, "AB10") == []
+
+
+def test_shared_calendar_does_not_share_a_unit_field(read):
+    for original in (True, False):
+        sheet, idx = read("Field", "Z4:AD11", original=original)
+        assert sheet.blocks[0].axis_ids == sheet.blocks[1].axis_ids
+        assert _sources(idx, "AB5") == [("AA5", "CHF", None)]
+        assert _sources(idx, "AB10") == []
 
 
 @pytest.mark.parametrize("case", _CACHES)

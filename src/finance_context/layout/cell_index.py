@@ -142,6 +142,7 @@ class _Band:
     right: int
     first_value: int
     series: list[_Line] = field(default_factory=list)
+    local_header: bool = True
 
 
 def _declaration(text: str) -> str | None:
@@ -306,12 +307,25 @@ class PhysicalCellIndex:
         self._rows: dict[int, list[_Line]] = defaultdict(list)
         self._cols: dict[int, list[_Line]] = defaultdict(list)
         local = original_axes or {}
+        # Layout may collapse repeated calendars to the first ruler. A
+        # later, disjoint table still owns its slots, but the first table's
+        # physical headings are not evidence for it. Use geometry, not the
+        # order of blocks, to identify the end of that first table.
+        first_end: dict[str, int] = {}
+        for block in sheet.blocks:
+            if block.axis_ids and block.rows:
+                end = max(row.row for row in block.rows)
+                for key in block.axis_ids:
+                    first_end[key] = min(first_end.get(key, end), end)
         bands = []
         for block in sheet.blocks:
             axes = local.get(block.block_id)
+            shared = set()
             if axes is None:
                 axes = axes_for(sheet, block)
-            bands.extend(self._add_block(block, axes))
+                start = min((row.row for row in block.rows), default=0)
+                shared = {a.id for a in axes if first_end.get(a.id, start) < start}
+            bands.extend(self._add_block(block, axes, shared))
         # Layout order need not be geometric. Earlier physical tables are
         # barriers even when their records are absent from a partial read.
         bands.sort(key=lambda band: band.header)
@@ -331,8 +345,9 @@ class PhysicalCellIndex:
                     ):
                         band.left = band.first_value
                         break
-        for i in range(len(bands)):
-            self._index_banners(bands, bottoms, i, bounds)
+        for i, band in enumerate(bands):
+            if band.local_header:
+                self._index_banners(bands, bottoms, i, bounds)
         self._by_col.clear()
         self._occupied.clear()
         self._text_cols.clear()
@@ -633,7 +648,9 @@ class PhysicalCellIndex:
             headers.append(slot)
         return slot
 
-    def _unit_fields(self, block: Block, slots: dict[int, list[AxisSlot]]) -> _UnitFields:
+    def _unit_fields(
+        self, block: Block, slots: dict[int, list[AxisSlot]], shared: set[str],
+    ) -> _UnitFields:
         """Keep whole headings in the table's stub on either side of the label."""
         if is_value_block(block.kind) and block.axis:
             # A declaration above a note can influence the inferred column
@@ -643,7 +660,10 @@ class PhysicalCellIndex:
                 h.col for h in block.axis.headers if h.role == "unit" and h.col not in notes
             )
             return _UnitFields(cols, cols, block.axis.row, notes)
-        headers = {slot.header.row for items in slots.values() for slot in items}
+        headers = {
+            slot.header.row for items in slots.values() for slot in items
+            if slot.axis_id not in shared
+        }
         if len(headers) != 1:
             return _UnitFields([], [])
         header, = headers
@@ -720,7 +740,9 @@ class PhysicalCellIndex:
         if groups:
             self._merged_units[block_id] = _MergedUnits(groups)
 
-    def _add_block(self, block: Block, axes: Sequence[TimeAxis]) -> list[_Band]:
+    def _add_block(
+        self, block: Block, axes: Sequence[TimeAxis], shared: set[str],
+    ) -> list[_Band]:
         # A shared timeline id or even a repeated year within this block
         # cannot identify the physical header. Keep all local alternatives.
         horizontal: dict[int, list[AxisSlot]] = defaultdict(list)
@@ -743,7 +765,7 @@ class PhysicalCellIndex:
         for slots in horizontal.values():
             for slot in slots:
                 by_axis[slot.axis_id].append(slot)
-        fields = self._unit_fields(block, horizontal)
+        fields = self._unit_fields(block, horizontal, shared)
         bands = []
         bottom = max((row.row for row in block.rows), default=0)
         # Use stable layout roles for table bounds. Losing a physical header
@@ -760,6 +782,7 @@ class PhysicalCellIndex:
             )
             bands.append(_Band(
                 block, slots, header, max(header, bottom), min(cols), max(cols), first_value,
+                local_header=slots[0].axis_id not in shared,
             ))
         first = min(vertical, default=0)
         if vertical:
@@ -805,7 +828,7 @@ class PhysicalCellIndex:
             ))
         if bands and fields.starts and self._merges:
             self._index_vertical_merges(
-                block.block_id, bands[0].header, bottom, fields, label_merges,
+                block.block_id, fields.header, bottom, fields, label_merges,
             )
         return bands
 
