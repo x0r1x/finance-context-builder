@@ -7,7 +7,7 @@ from random import Random
 import pytest
 from xlsxwriter import Workbook
 
-from finance_context.excel.a1 import format_addr
+from finance_context.excel.a1 import format_addr, parse_addr
 from finance_context.excel.stage import parse_workbook
 from finance_context.formulas.stage import compile_workbook
 from finance_context.layout.axes import _axis_candidates
@@ -107,10 +107,15 @@ def index(tmp_path_factory, request):
             axes = {axis.id: [axis] for _, axis in candidates}
         if shuffle:
             Random(2037).shuffle(records)
+        # Bound fully inspected rows before simulating a partial read.
+        # The cropped rows have only their visible cells and read ranges.
+        bounds = PhysicalCellIndex.row_bounds(name, records)
+        for addr in omit:
+            bounds.pop(parse_addr(addr)[1], None)
         return PhysicalCellIndex(
             sheets[name], infos[name],
             (c for c in records if format_addr(c["col"], c["row"]) not in omit),
-            read_ranges=ranges, original_axes=axes,
+            read_ranges=ranges, original_axes=axes, row_bounds=bounds,
         )
 
     return build

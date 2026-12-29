@@ -119,7 +119,10 @@ def index(tmp_path_factory, request):
         ]
         if shuffle:
             Random(2042).shuffle(subset)
-        return PhysicalCellIndex(sheets[name], infos[name], subset, read_ranges=ranges)
+        return PhysicalCellIndex(
+            sheets[name], infos[name], subset, read_ranges=ranges,
+            row_bounds=PhysicalCellIndex.row_bounds(name, records),
+        )
 
     return build
 

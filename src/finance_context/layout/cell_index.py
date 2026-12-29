@@ -7,9 +7,9 @@ from bisect import bisect_left, bisect_right
 from collections import defaultdict
 from collections.abc import Iterable, Iterator, Mapping, Sequence
 from dataclasses import dataclass
-from itertools import accumulate, chain
+from itertools import accumulate
 
-from finance_context.excel.a1 import format_addr, in_grid, parse_addr
+from finance_context.excel.a1 import _MAX_COL, format_addr, in_grid, parse_addr
 from finance_context.excel.dates import is_date_format
 from finance_context.excel.models import SheetInfo
 from finance_context.layout.cells import LayoutCell, parse_number
@@ -207,12 +207,32 @@ class PhysicalCellIndex:
     The layout defines table boundaries independently of the supplied subset.
     A missing declaration cannot be reconstructed from a matching currency.
     Vertically merged measures share one source per physical anchor.
-    Include the margins of a caption row in the read ranges. A lone token
-    inside a crop needs a visible sheet edge or a separate table boundary.
+    For an unprefixed caption, verify both sides of the row. Pass row_bounds
+    from the uncropped source to certify its first and last occupied columns.
+    Without that evidence the read must reach an independent table or the
+    sheet edge on each side. Bounds never make an unread position readable.
 
     For stacked tables pass detect's original_block_axes before calendar
     deduplication. The saved layout alone may only retain the first header.
     """
+
+    @staticmethod
+    def row_bounds(
+        sheet: str, complete_cells: Iterable[dict | LayoutCell],
+    ) -> dict[int, tuple[int, int]]:
+        """Summarize full physical rows before filtering or projecting cells.
+
+        The caller may also supply these bounds from a separate presence
+        index. Missing rows carry no proof. Do not infer bounds from a crop.
+        """
+        bounds: dict[int, tuple[int, int]] = {}
+        for cell in complete_cells:
+            if cell["sheet"] != sheet:
+                continue
+            row, col = int(cell["row"]), int(cell["col"])
+            left, right = bounds.get(row, (col, col))
+            bounds[row] = min(left, col), max(right, col)
+        return bounds
 
     def __init__(
         self,
@@ -222,6 +242,7 @@ class PhysicalCellIndex:
         *,
         read_ranges: Iterable[str],
         original_axes: Mapping[str, Sequence[TimeAxis]] | None = None,
+        row_bounds: Mapping[int, tuple[int, int]] | None = None,
     ) -> None:
         if info.name != sheet.name:
             raise ValueError("Sheet metadata and layout must refer to the same sheet")
@@ -253,8 +274,6 @@ class PhysicalCellIndex:
                 self._text_cols[row].append(col)
         for rows in self._by_col.values():
             rows.sort()
-        self._left = min(chain(self._by_col, (r.left for r in self._read)), default=0)
-        self._right = max(chain(self._by_col, (r.right for r in self._read)), default=0)
 
         self._banners: dict[tuple[str, str], tuple[UnitSource, ...]] = {}
         self._merged_banners: dict[tuple[str, AxisSlot], UnitSource] = {}
@@ -273,8 +292,10 @@ class PhysicalCellIndex:
         # barriers even when their records are absent from a partial read.
         bands.sort(key=lambda band: band.header)
         bottoms = list(accumulate((band.bottom for band in bands), max))
-        for i in range(len(bands)):
-            self._index_banners(bands, bottoms, i)
+        bounds = row_bounds or {}
+        for i, band in enumerate(bands):
+            if band.slots:
+                self._index_banners(bands, bottoms, i, bounds)
         self._by_col.clear()
         self._text_cols.clear()
         self._anchors.clear()
@@ -368,27 +389,26 @@ class PhysicalCellIndex:
 
     def _caption_columns(
         self, row: int, bands: list[_Band], bottoms: list[int], i: int,
+        bounds: Mapping[int, tuple[int, int]],
     ) -> set[int]:
         """Find possible unprefixed captions in this table's part of a row."""
         from finance_context.context.measure import has_currency_pair
 
-        # A quote can straddle both edges of the calendar. Consider the
-        # observed margins too, stopping at independent occupied tables.
+        # A crop of a quote can look identical to a legitimate caption.
+        # Even a merged caption needs evidence on both sides of its span.
         band = bands[i]
-        left, right = min(band.left, self._left), max(band.right, self._right)
-        bounded = not in_grid(left - 1) or not in_grid(right + 1)
+        left, right = bounds.get(row, (1, _MAX_COL))
+        left, right = min(band.left, left), max(band.right, right)
         for j in range(bisect_left(bottoms, row), i):
             other = bands[j]
             if other.header > row:
                 break
             if other.bottom < row:
                 continue
-            if left <= other.right + 1 and other.right < band.left:
-                left = other.right + 1
-                bounded = True
-            if other.left - 1 <= right and other.left > band.right:
-                right = other.left - 1
-                bounded = True
+            if other.right < band.left:
+                left = max(left, other.right + 1)
+            if other.left > band.right:
+                right = min(right, other.left - 1)
         if not self._covered_row(row, left, right):
             return set()
 
@@ -398,11 +418,11 @@ class PhysicalCellIndex:
             if not left <= col <= right:
                 continue
             cell = self._cells.get((row, col))
-            if not cell or not (cell.value or cell.formula):
+            if not cell or (not cell.value and cell.formula is None):
                 continue
             text = (cell.value or "").strip()
             if (
-                cell.formula or cell.type in {"n", "e", "b", "d"}
+                (cell.formula is not None and not text) or cell.type in {"n", "e", "b", "d"}
                 or parse_number(text) is not None or has_currency_pair(text)
             ):
                 return set()
@@ -412,13 +432,15 @@ class PhysicalCellIndex:
                 plain.append(col)
 
         # A merge physically connects a caption to its columns even next
-        # to free text. Empty padding inside a crop cannot establish that
-        # a lone token is isolated: both sides of a quote may be missing.
-        if bounded and len(plain) == 1:
+        # to free text. An unmerged caption still needs to stand alone.
+        if len(plain) == 1:
             candidates.update(plain)
         return candidates
 
-    def _index_banners(self, bands: list[_Band], bottoms: list[int], i: int) -> None:
+    def _index_banners(
+        self, bands: list[_Band], bottoms: list[int], i: int,
+        bounds: Mapping[int, tuple[int, int]],
+    ) -> None:
         band = bands[i]
         captions: dict[int, set[int]] = {}
 
@@ -427,7 +449,7 @@ class PhysicalCellIndex:
                 return True
             row = source.location.row
             if row not in captions:
-                captions[row] = self._caption_columns(row, bands, bottoms, i)
+                captions[row] = self._caption_columns(row, bands, bottoms, i, bounds)
             return source.location.col in captions[row]
 
         floor = _floor(bands, bottoms, i, band.left, band.right)
@@ -608,6 +630,16 @@ class PhysicalCellIndex:
                 block, slots, header, max(header, bottom), min(cols), max(cols), min(horizontal),
             ))
         first = min(vertical, default=0)
+        if vertical:
+            # A transposed table occupies its calendar column and all its
+            # series, from their labels down through the last period. It
+            # bounds adjacent captions without acquiring horizontal slots.
+            cols = {slot.header.col for items in vertical.values() for slot in items}
+            cols.update(r.value_col for r in block.rows if r.value_col)
+            top = min((r.row for r in block.rows if r.value_col), default=first)
+            bands.append(_Band(
+                block, [], min(top, first), max(vertical), min(cols), max(cols), min(cols),
+            ))
         corner_row = self._above(first, block.label_col) if first else 0
         corner = self._unit(corner_row, block.label_col, banner=True) if corner_row else None
         label_merges = set()
