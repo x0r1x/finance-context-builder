@@ -4,7 +4,7 @@ Use the unmodified publication, never the positive copy from the mutation tests.
 """
 
 import pytest
-from tests.context.cell_checks import check_complete
+from tests.context.cell_checks import check_complete, markdown_tables
 from tests.context.cell_publication import publish
 
 
@@ -44,5 +44,21 @@ def test_exact_normalization(tmp_path, stream):
         print(
             f"Cash!{point.addr} cache={point.value} expected={point.normalized} "
             f"context={normalized} http={item['normalized_value']}"
+        )
+    check_complete(book)
+
+
+@pytest.mark.parametrize("stream", [False, True])
+def test_visible_label_matches_source(tmp_path, stream):
+    book = publish(tmp_path, stream, "slashes")
+    sections = markdown_tables(book.markdown)
+    block, = book.context["blocks"]
+    table, = sections[f"{block['sheet']} / `{block['block_id']}`"]
+    labels = {row[1]: row[0] for row in table[1:]}
+    for row in block["rows"]:
+        key = block["sheet"], f"Y{row['row']}"
+        print(
+            f"{key} OOXML={book.source[key].value!r} context={row['label']!r} "
+            f"visible={labels[row['row_key']]!r}"
         )
     check_complete(book)

@@ -45,6 +45,7 @@ class Publication:
     full_query: dict
     batches: list[tuple[dict, dict]]
     markdown: str
+    links: list[dict]
 
 
 def observation_batches(get, keys, expected):
@@ -96,8 +97,10 @@ def publish(
             return response.json()
 
         assert get("context.json") == context
+        assert get("graph.json") == graph
         markdown = client.get(f"/v1/context-jobs/{job}/context.md")
         markdown.raise_for_status()
+        assert markdown.content == (dest / "context/context.md").read_bytes()
         assert markdown.text == render_markdown(ContextDocument.model_validate(context))
         catalog = get("catalog")
         # Use opaque keys only as selectors. Expectations predate the pipeline run.
@@ -123,6 +126,7 @@ def publish(
             (a.sheet, f"{col}{a.header}") for a, _ in rows
             for col in (a.label_col, a.unit_col, *a.columns)
         )
+        addresses.update(key for key, cell in source.items() if cell.formula is not None)
         traces = {}
         for sheet, addr in sorted(addresses):
             traces[sheet, addr] = get(
@@ -140,5 +144,5 @@ def publish(
         json.loads((shared / "layout/layout.json").read_bytes()),
         by_address(dest / "graph/index.parquet"), context,
         direct.model_dump(mode="json", by_alias=True), catalog, limited, full, traces,
-        limited_query, full_query, batches, markdown.text,
+        limited_query, full_query, batches, markdown.text, graph["links"],
     )

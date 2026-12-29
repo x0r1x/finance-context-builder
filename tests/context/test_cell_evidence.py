@@ -179,7 +179,7 @@ def rename_keys(book, mapping):
 
     # Relabel only the outputs. OOXML and manual annotations remain untouched.
     for name in ("context", "catalog", "index", "layout", "traces", "direct", "limited",
-                 "full", "limited_query", "full_query", "batches"):
+                 "full", "limited_query", "full_query", "batches", "links"):
         setattr(book, name, rename(getattr(book, name)))
     book.markdown = render_markdown(ContextDocument.model_validate(book.context))
 
@@ -945,20 +945,44 @@ def test_markdown_rows_against_physical_points(money, change):
         check_markdown(money, ids, text=money.markdown.replace(line, wrong))
 
 
-def test_shared_renderer_error_reaches_http(tmp_path, stream, monkeypatch):
+def test_tables_are_counted_across_the_entire_document(money):
+    ids = check_axes(money, {p.axis for p in money.expected})
+    text = money.markdown
+    section, = (s for s in text.split("\n## ") if "[Порт!AA8]" in s)
+    table, = (t for t in section.split("\n\n") if "[Порт!AA8]" in t)
+    wrong = table.replace("[Порт!AA8]", "[Порт!ZZ99]")
+    assert wrong != table
+    for extra in (table, wrong, "## Копия\n\n" + wrong, "## " + section):
+        for duplicate in (extra + "\n\n" + text, text + "\n\n" + extra):
+            with pytest.raises(AssertionError, match="Markdown"):
+                check_markdown(money, ids, text=duplicate)
+    # A reader would silently discard a trailing cell past the header width.
+    line, = (line for line in table.splitlines() if "[Порт!AA8]" in line)
+    with pytest.raises(AssertionError, match="Markdown row width"):
+        check_markdown(money, ids, text=text.replace(line, line + " 84 [Порт!AA8] |"))
+
+
+@pytest.mark.parametrize("extra_table", [False, True])
+def test_shared_renderer_error_reaches_http(tmp_path, stream, monkeypatch, extra_table):
     original_line = markdown._row_line
     good = "17 (17000000) [Порт!AA8]"
-    wrong = "17 (17) [Порт!G8]"
+    wrong = "99001 [Порт!AA8]" if extra_table else "17 (17) [Порт!G8]"
 
     def corrupt(*args, **kwargs):
-        return original_line(*args, **kwargs).replace(good, wrong)
+        line = original_line(*args, **kwargs)
+        if not extra_table:
+            return line.replace(good, wrong)
+        if "[Порт!AA9]" in line:
+            line += f"\n\n## Appendix\n\n| Label | Observation |\n| --- | --- |\n| Copy | {wrong} |"
+        return line
 
     monkeypatch.setattr(markdown, "_row_line", corrupt)
     book = publish(tmp_path, stream, "million")
     assert book.markdown == render_markdown(ContextDocument.model_validate(book.context))
-    assert wrong in book.markdown and good not in book.markdown
+    assert wrong in book.markdown and (good in book.markdown) == extra_table
     assert item_at(book.full, "Порт", "AA8")["normalized_value"] == "17000000"
-    with pytest.raises(AssertionError, match="Markdown row"):
+    reason = "Markdown sections" if extra_table else "Markdown row"
+    with pytest.raises(AssertionError, match=reason):
         check_complete(book)
 
 
@@ -996,3 +1020,31 @@ def test_three_long_axes_with_distinct_queries(tmp_path, stream):
     local[-1]["text"] = "2076"
     with pytest.raises(AssertionError, match="local period"):
         check_complete(book)
+
+
+def test_visible_backslashes_before_pipes(tmp_path, stream):
+    # Supply known-good encodings independently of the renderer. The strict diagnostic
+    # exercises the unmodified HTTP publication, even if it loses a literal backslash.
+    book = publish(tmp_path, stream, "slashes")
+    ids = check_axes(book, {p.axis for p in book.expected})
+    lines = book.markdown.splitlines()
+    positions = []
+    for n in range(6, 12):
+        label = book.source["Топливо", f"Y{n}"].value
+        assert label == "Fuel" + "\\" * (n - 6) + "|East"
+        assert item_at(book.full, "Топливо", f"AA{n}")["label"] == label
+        i, = (i for i, line in enumerate(lines) if f"[Топливо!AA{n}]" in line)
+        positions.append(i)
+        _, rest = lines[i].split(" | ", 1)
+        escaped = label.replace("\\", "&#92;").replace("|", r"\|")
+        lines[i] = f"| {escaped} | {rest}"
+    check_markdown(book, ids, text="\n".join(lines))
+    for i in positions:
+        broken = lines.copy()
+        if "&#92;" in lines[i]:
+            broken[i] = lines[i].replace("&#92;", "", 1)
+        else:
+            broken[i] = lines[i].replace(r"\|East", "|East")
+        assert broken[i] != lines[i]
+        with pytest.raises(AssertionError, match="Markdown row"):
+            check_markdown(book, ids, text="\n".join(broken))

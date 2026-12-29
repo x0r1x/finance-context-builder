@@ -1,9 +1,11 @@
 """Check each projection against physical rows and local calendars from the workbook."""
 
+import re
 from collections import Counter, defaultdict
 from decimal import Decimal, localcontext
 
-from tests.context.cell_oracle import Axis, Point, address, column
+from markdown_it import MarkdownIt
+from tests.context.cell_oracle import Axis, Point, address, column, formula_template, row_formula
 from tests.context.cell_publication import Publication
 
 from finance_context.models.context import ContextDocument
@@ -34,13 +36,32 @@ def check_cells(book):
             assert cell["cached_value"] == src.value, key
             assert cell["formula_raw"] == src.formula, key
             assert cell["number_format"] == src.number_format, key
+            if stage is book.ir:
+                assert cell["formula_template"] == formula_template(key[1], src.formula), key
+
+    links = unique(book.links, lambda link: link["cell"])
+    assert links.keys() == {"!".join(k) for k, src in book.source.items() if src.formula}
+    for key, src in book.source.items():
+        if src.formula is None:
+            continue
+        assert key in book.traces, key
+        link = links["!".join(key)]
+        assert link["formula"] == src.formula, key
+        for field in ("row_key", "period_id"):
+            assert link[field] == book.index[key][field], (key, field)
 
     for key, nodes in book.traces.items():
         if key not in book.source:
             assert not nodes, key
             continue
-        assert len(nodes) == 1, key
-        node = nodes[0]
+        src = book.source[key]
+        if src.formula is None:
+            assert len(nodes) == 1, key
+        roots = [node for node in nodes if node["depth"] == 0]
+        assert len(roots) == 1, key
+        node = roots[0]
+        assert node["formula"] == src.formula, key
+        assert node["formula_template"] == formula_template(key[1], src.formula), key
         for field in ("node_id", "sheet", "addr", "row_key", "period_id", "node_type"):
             assert node[field] == book.index[key][field], (key, field)
         assert node["cached_value"] == book.source[key].value, key
@@ -68,9 +89,50 @@ def check_period(period, year, location):
     assert not period.get("flags"), (location, "flags")
 
 
-def line(*fields):
-    escaped = [field.replace("|", r"\|").replace("\n", " ").strip() for field in fields]
-    return "| " + " | ".join(escaped) + " |"
+def markdown_tables(text):
+    """Read every table as a Markdown consumer, retaining section and row multiplicity."""
+    sections = {}
+    section = table = None
+    lines = text.splitlines()
+    covered = set()
+    tokens = MarkdownIt().enable("table").parse(text)
+    for i, token in enumerate(tokens):
+        if token.type == "heading_open" and token.tag == "h2":
+            section = tokens[i + 1].content
+            assert section not in sections, ("duplicate Markdown section", section)
+            sections[section] = []
+        elif token.type == "table_open":
+            assert section is not None, "orphan Markdown table"
+            table = []
+            sections[section].append(table)
+            start, stop = token.map
+            covered.update(range(start, stop))
+        elif token.type == "table_close":
+            table = None
+        elif table is not None:
+            if token.type == "tr_open":
+                row = []
+            elif token.type == "inline":
+                # The table parser consumes escaped pipes before inline escapes are decoded.
+                row.append("".join(
+                    part.content for part in token.children if part.type in ("text", "code_inline")
+                ))
+            elif token.type == "tr_close":
+                if not table:
+                    width = len(row)
+                    assert lines[start + 1] == "| " + " | ".join(["---"] * width) + " |", (
+                        "Markdown header", section,
+                    )
+                    # Markdown readers can silently pad short rows and drop surplus cells.
+                    for line in lines[start:stop]:
+                        assert len(re.findall(r"(?<!\\)\|", line)) == width + 1, (
+                            "Markdown row width", section, line,
+                        )
+                table.append(tuple(row))
+    for i, line in enumerate(lines):
+        if line.lstrip().startswith("|"):
+            assert i in covered, ("Markdown header or orphan row", line)
+    return sections
 
 
 def markdown_point(p):
@@ -97,12 +159,9 @@ def markdown_row(points, owner, *, missing_unit=False):
     unit = first.measure.caption or ""
     if first.measure.factor not in (None, 1):
         unit += f" ×{first.measure.factor}"
-    # Formula rows in this corpus repeat a single literal expression.
-    expressions = {p.formula for p in points if p.formula is not None}
-    assert len(expressions) <= 1, expressions
-    formula = "=" + expressions.pop() if expressions else ""
-    return line(
-        first.label, owner, "", "fact", "" if missing_unit else unit, formula, "",
+    formula, _ = row_formula(points)
+    return (
+        first.label, owner, "", "fact", "" if missing_unit else unit, formula or "", "",
         *map(markdown_point, points),
     )
 
@@ -111,40 +170,33 @@ def check_markdown(book, ids, *, text=None, missing_units=()):
     """Verify the grids and the full value tables independently of the FCB renderer."""
     if text is None:
         text = render_markdown(ContextDocument.model_validate(book.context))
-    assert text.count("\n## Axes\n") == 1, "Markdown calendar"
-    grid = text.split("\n## Axes\n", 1)[1].split("\n## ", 1)[0]
-    actual = Counter()
-    for table in grid.strip().split("\n\n"):
-        if table.startswith("| "):
-            lines = table.splitlines()
-            assert len(lines) >= 2, "Markdown calendar"
-            header, separator, *rows = lines
-            actual[header, separator, tuple(sorted(rows))] += 1
+    sections = markdown_tables(text)
+    headings = {a: f"{a.sheet} / `{axis_id}`" for a, axis_id in ids.items()}
+    if book.context["warnings"]:
+        assert sections.pop("Warnings", None) == [], "Markdown warnings"
+    assert sections.keys() == {"Axes", *headings.values()}, ("Markdown sections", sections.keys())
+    actual = Counter((header, tuple(sorted(rows))) for header, *rows in sections["Axes"])
     expected = Counter()
     for group in calendar_groups(book, ids):
         a = group[0]
         years = physical_years(book, a)
-        header = line("Axis" if len(group) > 1 else ids[a], *years)
-        separator = line(*(["---"] * (1 + len(years))))
-        rows = [line(ids[m], *m.columns) for m in group] if len(group) > 1 else []
-        expected[header, separator, tuple(sorted(rows))] += 1
+        header = ("Axis" if len(group) > 1 else ids[a], *years)
+        rows = [(ids[m], *m.columns) for m in group] if len(group) > 1 else []
+        expected[header, tuple(sorted(rows))] += 1
     assert actual == expected, "Markdown calendar"
 
     groups = defaultdict(list)
     for point in book.expected:
         groups[point.axis, point.row].append(point)
-    for a, axis_id in ids.items():
-        heading = f"## {a.sheet} / `{axis_id}`\n"
-        assert text.count(heading) == 1, a
-        section = text.split(heading)[1].split("\n## ", 1)[0]
-        tables = [part for part in section.strip().split("\n\n") if part.startswith("|")]
-        assert len(tables) == 1, ("Markdown table", a)
-        table = tables[0].splitlines()
+    for a, heading in headings.items():
+        tables = sections[heading]
+        assert len(tables) == 1, ("Markdown header or extra table", a)
+        header, *rows = tables[0]
         years = physical_years(book, a)
         names = [f"{y} ({c})" for y, c in zip(years, a.columns, strict=True)]
-        fields = ["Label", "Row", "Path", "Kind", "Unit", "Formula", "Cells", *names]
-        assert table[:2] == [line(*fields), line(*["---"] * len(fields))], ("Markdown header", a)
-        remaining = Counter(table[2:])
+        fields = ("Label", "Row", "Path", "Kind", "Unit", "Formula", "Cells", *names)
+        assert header == fields, ("Markdown header", a)
+        remaining = Counter(rows)
         for (axis, n), points in groups.items():
             if axis != a:
                 continue
@@ -154,7 +206,9 @@ def check_markdown(book, ids, *, text=None, missing_units=()):
             # explain an empty unit. Still check every other field of that row.
             if not remaining[wanted] and (axis, n) in missing_units:
                 wanted = markdown_row(points, owner, missing_unit=True)
-            assert remaining[wanted] == 1, ("Markdown row", a.sheet, n, wanted)
+            assert remaining[wanted] == 1, (
+                "Markdown row", a.sheet, n, wanted, [r for r in remaining if r[1] == owner],
+            )
             del remaining[wanted]
         assert not remaining, ("extra Markdown rows", a, remaining)
 
@@ -327,7 +381,10 @@ def check_row(points, axis_id, layout, row, catalog):
     assert len(row["series"]) == 1
     series = row["series"][0]
     assert series["axis_id"] == axis_id
+    formula, exceptions = row_formula(points)
     for projection in (row, series):
+        assert projection["formula"] == formula, (p.axis.sheet, p.row, formula)
+        assert projection["formula_exceptions"] == exceptions, (p.axis.sheet, p.row, exceptions)
         assert projection["values"] == [x.value for x in points], p
         assert projection["value_statuses"] == [x.status for x in points], p
         assert len(projection["normalized_values"]) == len(points), p

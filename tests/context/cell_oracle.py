@@ -1,5 +1,7 @@
 """Small, deterministic XLSX and its source of truth. No builder imports."""
 
+import re
+from collections import Counter
 from dataclasses import dataclass
 from datetime import datetime
 from decimal import Decimal, localcontext
@@ -373,7 +375,61 @@ def schedules():
     return data.getvalue(), rows
 
 
+def fuel_sample(slashes):
+    """A literal pipe after zero or more backslashes, or mixed expressions with equal caches."""
+    data = BytesIO()
+    rows = {}
+    with xlsxwriter.Workbook(data, {"in_memory": True}) as book:
+        book.set_properties({"created": datetime(2024, 1, 1)})
+        title = "Топливо" if slashes else "Fleet"
+        sheet = book.add_worksheet(title)
+        axis = Axis(title, 5, "Y", "Z", tuple(xl_col_to_name(c) for c in range(26, 34)))
+        sheet.write_row("Y5", ["Metric", "Unit of measure", *range(2031, 2039)])
+        for n in range(6, 12):
+            label = "Fuel" + "\\" * (n - 6) + "|East" if slashes else f"Energy {n}"
+            sheet.write_row(f"Y{n}", [label, "MWh"])
+            rows[axis, n] = Measure("MWh", "energy", "count")
+            values = [17] * 8
+            if not slashes and n in (6, 7):
+                values = [("8+9", 17), ("12+5", 17), ("16+1", 17), ("31-14", 17)]
+                values += [("12+5", ""), 0, None, 17] if n == 6 else [None, 17, 0, ("1+1", "")]
+            for col, value in zip(axis.columns, values, strict=True):
+                if isinstance(value, tuple):
+                    sheet.write_formula(f"{col}{n}", "=" + value[0], None, value[1])
+                else:
+                    sheet.write(f"{col}{n}", value)
+    return data.getvalue(), rows
+
+
+def formula_sample():
+    """Copied references, mixed anchoring and more exceptions than the row summary holds."""
+    data = BytesIO()
+    rows = {}
+    with xlsxwriter.Workbook(data, {"in_memory": True}) as book:
+        book.set_properties({"created": datetime(2024, 1, 1)})
+        sheet = book.add_worksheet("Склад")
+        cols = tuple(xl_col_to_name(c) for c in range(5, 17))
+        axis = Axis("Склад", 10, "D", "E", cols)
+        sheet.write_row("D10", ["Статья", "Ед. изм.", *range(2028, 2040)])
+        for n, label in enumerate((
+            "Остаток | север", "Приход", "Отгрузка", "Потери", "Остаток | юг",
+        ), 11):
+            rows[axis, n] = Measure("MWh", "energy", "count")
+            sheet.write_row(f"D{n}", [label, "MWh"])
+        for i, col in enumerate(cols):
+            sheet.write(f"{col}11", 17)
+            sheet.write_formula(f"{col}12", f"={col}11+1", None, 18)
+            sheet.write_formula(f"{col}13", f"={col}$11+$F11", None, 34)
+            sheet.write_formula(f"{col}14", "=$F$11-17", None, 0)
+            sheet.write_formula(f"{col}15", f"={i}+{17-i}", None, 17)
+    return data.getvalue(), rows
+
+
 def sample(name):
+    if name in ("slashes", "varied"):
+        return fuel_sample(name == "slashes")
+    if name == "references":
+        return formula_sample()
     if name in ("labels", "absent"):
         return label_sample(name == "absent")
     if name == "schedules":
@@ -450,3 +506,32 @@ def expected_points(cells, rows):
                 axis, row, addr, label.value, header.value,
                 source.value, status, source.formula, measure,
             )
+
+
+def formula_template(addr, expression):
+    """Arithmetic subset used here: numbers and same-sheet A1 references."""
+    if expression is None:
+        return None
+    row, col = xl_cell_to_rowcol(addr)
+
+    def reference(match):
+        fixed_col, letters, fixed_row, digits = match.groups()
+        target_col = column(letters)
+        r = digits if fixed_row else f"[{int(digits) - row - 1}]"
+        c = str(target_col) if fixed_col else f"[{target_col - col - 1}]"
+        return f"R{r}C{c}"
+
+    return "=" + re.sub(r"(\$?)([A-Z]{1,3})(\$?)([1-9]\d*)", reference, expression)
+
+
+def row_formula(points):
+    """A mode over formula cells in physical order. Missing caches still vote."""
+    formulas = [
+        (f"{p.axis.sheet}!{p.addr}", formula_template(p.addr, p.formula))
+        for p in points if p.formula is not None
+    ]
+    if not formulas:
+        return None, []
+    counts = Counter(template for _, template in formulas)
+    winner = max(counts, key=counts.get)  # first period wins ties
+    return winner, [cell for cell, template in formulas if template != winner][:8]
