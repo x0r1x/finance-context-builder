@@ -442,9 +442,9 @@ def test_preflight_follows_parsed_edges(tmp_path: Path, dest: Path) -> None:
     estimate = assess_raw(dest)
     # External column is one edge. The Cyrillic column is a range node, which is
     # one edge whatever its size. DEC2HEX and LOG10 are the real A1 only.
-    # SUM(1:10) and the spaced range do not parse, so they add no cells.
+    # SUM(1:10) adds one whole-row range edge. The spaced range still fails to parse.
     assert estimate.formulas == 6
-    assert estimate.expanded_cells == 4
+    assert estimate.expanded_cells == 5
 
 
 def test_assess_raw_reads_formula_columns_only(tmp_path: Path, monkeypatch) -> None:
