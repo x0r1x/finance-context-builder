@@ -98,6 +98,12 @@ class _Cache:
     formula: str | None
     fmt: str | None
 
+    def blank(self) -> bool:
+        """Only verified blanks are transparent. An uncached formula isn't one."""
+        if self.value is None:
+            return self.formula is None and self.type is None
+        return self.type in {"s", "str", "inlineStr"} and not self.value.strip()
+
     def kind(self) -> str:
         if self.value is None:
             return "uncached_formula" if self.formula is not None else "empty"
@@ -138,6 +144,16 @@ class _Band:
     series: list[_Line] = field(default_factory=list)
 
 
+def _declaration(text: str) -> str | None:
+    """A named unit, with a delimiter or a standalone unit after a field name."""
+    if match := _DECLARATION.match(text):
+        return text[match.end():]
+    parts = text.rsplit(maxsplit=1)
+    if len(parts) == 2 and _caption_role(parts[0]) == "unit" and is_block_unit_caption(parts[1]):
+        return parts[1]
+    return None
+
+
 def _floor(bands: list[_Band], bottoms: list[int], i: int, left: int, right: int) -> int:
     """Last occupied row of an earlier table overlapping the given columns."""
     floor = 0
@@ -156,6 +172,8 @@ class _UnitFields:
 
     starts: list[int]
     ends: list[int]
+    header: int = 0
+    notes: frozenset[int] = frozenset()
 
     def __contains__(self, col: int) -> bool:
         i = bisect_right(self.starts, col) - 1
@@ -271,14 +289,18 @@ class PhysicalCellIndex:
                 cell.get("formula_raw"), cell.get("number_format"),
             )
             self._cells[row, col] = cache
+            # Physical records (and their bounds) survive even when they
+            # should not stop a search for evidence along either axis.
+            if cache.blank():
+                continue
             self._by_col[col].append(row)
             if cache.value and cache.type not in {"n", "e", "b", "d"}:
                 self._text_cols[row].append(col)
         for rows in self._by_col.values():
             rows.sort()
+        self._occupied = sorted(self._by_col)
 
-        self._banners: dict[tuple[str, str], tuple[UnitSource, ...]] = {}
-        self._merged_banners: dict[tuple[str, AxisSlot], UnitSource] = {}
+        self._banners: dict[tuple[str, AxisSlot], tuple[UnitSource, ...]] = {}
         self._merged_units: dict[str, _MergedUnits] = {}
         self._headers: dict[tuple[int, int], list[AxisSlot]] = defaultdict(list)
         self._rows: dict[int, list[_Line]] = defaultdict(list)
@@ -312,6 +334,7 @@ class PhysicalCellIndex:
         for i in range(len(bands)):
             self._index_banners(bands, bottoms, i, bounds)
         self._by_col.clear()
+        self._occupied.clear()
         self._text_cols.clear()
         self._anchors.clear()
 
@@ -360,15 +383,18 @@ class PhysicalCellIndex:
             if not text or cell.type == "n" or cell.kind() not in {"text", "code"}:
                 return None
             return UnitSource(self._location(row, col), cell.value)
-        caption = _DECLARATION.sub("", text)
-        if banner and caption == text and not is_block_unit_caption(text):
-            return None
+        caption = (_declaration(text) or text) if banner else _DECLARATION.sub("", text)
+        if banner:
+            from finance_context.context.measure import has_currency_pair
+
+            if (caption == text and not is_block_unit_caption(text)) or has_currency_pair(caption):
+                return None
         if not is_measure_value(caption):
             return None
         return UnitSource(self._location(row, col), cell.value)
 
     def _above(self, row: int, col: int) -> int:
-        """Closest occupied row, including a caption anchored in the margin."""
+        """Closest barrier, including a caption anchored in the margin."""
         rows = self._by_col.get(col, ())
         i = bisect_left(rows, row)
         nearest = rows[i - 1] if i else 0
@@ -377,6 +403,12 @@ class PhysicalCellIndex:
             if span.top <= nearest:
                 break
             if span.left <= col <= span.right:
+                anchor = self._cells.get((span.top, span.left))
+                if anchor is None:
+                    if any(rect.contains(span.top, span.left) for rect in self._read):
+                        continue
+                elif anchor.blank():
+                    continue
                 return span.top
         return nearest
 
@@ -442,11 +474,11 @@ class PhysicalCellIndex:
             series.update(slot.header.col for slot in band.slots if slot.role == "value")
         candidates = set()
         plain = []
-        for col in self._by_col:
-            if not left <= col <= right or col in periods:
+        for col in self._columns(left, right):
+            if col in periods:
                 continue
             cell = self._cells.get((row, col))
-            if not cell or (not cell.value and cell.formula is None):
+            if not cell or cell.blank():
                 continue
             text = (cell.value or "").strip()
             if (
@@ -472,6 +504,59 @@ class PhysicalCellIndex:
         if len(plain) == 1:
             candidates.update(plain)
         return candidates
+
+    def _columns(self, left: int, right: int) -> Iterator[int]:
+        start = bisect_left(self._occupied, left)
+        for j in range(start, bisect_right(self._occupied, right)):
+            yield self._occupied[j]
+
+    def _report_sources(
+        self, bands: list[_Band], bottoms: list[int], i: int,
+    ) -> Iterator[UnitSource]:
+        """Find declarations above the stub, independently of the axis type."""
+        from finance_context.context.measure import has_currency_pair
+
+        band = bands[i]
+        reports = band.block.report_units
+        # Layout can also name a single report cell above a calendar.
+        right = band.right if reports else band.first_value - 1
+        for col in self._columns(band.left, right):
+            rows = self._by_col[col]
+            if rows[0] >= band.header:
+                continue
+            floor = _floor(bands, bottoms, i, col, col)
+            row = self._above(band.header, col)
+            while row > floor and self._connected(row, band.header, col):
+                span = self._merge(row, col)
+                if span and (
+                    span.left != col or span.right >= band.first_value
+                    or row <= _floor(bands, bottoms, i, span.left, span.right)
+                ):
+                    break
+                cell = self._cells.get((row, col))
+                if not cell:
+                    break
+                text = (cell.value or "").strip()
+                caption = _declaration(text)
+                if caption or text in reports:
+                    # Without Layout confirmation require a visible, named
+                    # declaration over the stub, never just a nearby currency.
+                    explicit = (
+                        caption and col < band.first_value
+                        and row not in self._hidden_rows and col not in self._hidden_cols
+                    )
+                    if (caption or text) in reports or explicit:
+                        if unit := self._unit(row, col, banner=True):
+                            yield unit
+                    break
+                # A report confirmed by Layout may have an intervening
+                # section heading. Never cross a computation or an amount.
+                if (
+                    not reports or cell.formula is not None or cell.kind() != "text"
+                    or parse_number(text) is not None or has_currency_pair(text)
+                ):
+                    break
+                row = self._above(row, col)
 
     def _index_banners(
         self, bands: list[_Band], bottoms: list[int], i: int,
@@ -507,46 +592,18 @@ class PhysicalCellIndex:
         corner = self._unit(header, block.label_col, banner=True)
         if corner and corner.location.row == header and is_declaration(corner):
             common.append(corner)
-        # A declared report unit can sit over a notes field, with section
-        # headings in between. Match its physical text inside this band.
-        if block.report_units:
-            for col in sorted(self._by_col):
-                if not band.left <= col <= band.right:
-                    continue
-                rows = self._by_col[col]
-                stop = bisect_left(rows, header)
-                if not stop:
-                    continue
-                # Only an intervening table in the declaration's own
-                # columns can block it. Stop scanning at the anchor's
-                # barrier and check the remaining span for each merge.
-                floor = _floor(bands, bottoms, i, col, col)
-                for j in range(stop - 1, -1, -1):
-                    row = rows[j]
-                    if row <= floor or not self._connected(row, header, col):
-                        break
-                    unit = self._unit(row, col, banner=True)
-                    if not unit or (unit.location.row, unit.location.col) != (row, col):
-                        continue
-                    # A merge wholly above the stub can declare a report unit.
-                    # A merge over periods only applies to the covered slots.
-                    span = self._merge(row, col)
-                    if span and (
-                        span.right >= band.first_value
-                        or row <= _floor(bands, bottoms, i, span.left, span.right)
-                    ):
-                        continue
-                    text = unit.text.strip()
-                    if _DECLARATION.sub("", text) not in block.report_units:
-                        continue
-                    if is_declaration(unit):
-                        common.append(unit)
-        if common:
-            self._banners[block.block_id, slots[0].axis_id] = tuple(common)
-        # A merged caption may start in the margin and cover only part of
-        # the calendar. Keep it local to the slots under its actual span.
+        common.extend(source for source in self._report_sources(bands, bottoms, i)
+                      if is_declaration(source))
+
+        # Both common and merged captions apply to value slots only.
+        # A merge reaching a value column applies only within its span.
+        shared = tuple(common)
         merged = {}
         for slot in slots:
+            if is_value_block(block.kind) and slot.role != "value":
+                continue
+            if shared:
+                self._banners[block.block_id, slot] = shared
             col = slot.header.col
             row = self._above(header, col)
             if not row:
@@ -563,7 +620,7 @@ class PhysicalCellIndex:
                     if unit and is_declaration(unit):
                         merged[span] = unit
             if unit := merged[span]:
-                self._merged_banners[block.block_id, slot] = unit
+                self._banners[block.block_id, slot] = shared + (unit,)
 
     def _slot(
         self, axis_id: str, row: int, col: int, key: str | None, hidden: bool, role: str,
@@ -578,9 +635,14 @@ class PhysicalCellIndex:
 
     def _unit_fields(self, block: Block, slots: dict[int, list[AxisSlot]]) -> _UnitFields:
         """Keep whole headings in the table's stub on either side of the label."""
-        if is_value_block(block.kind):
-            cols = sorted(c for c, items in slots.items() if any(s.role == "unit" for s in items))
-            return _UnitFields(cols, cols)
+        if is_value_block(block.kind) and block.axis:
+            # A declaration above a note can influence the inferred column
+            # role. The note heading itself is not a literal Unit field.
+            notes = frozenset(h.col for h in block.axis.headers if _caption_role(h.text) == "note")
+            cols = sorted(
+                h.col for h in block.axis.headers if h.role == "unit" and h.col not in notes
+            )
+            return _UnitFields(cols, cols, block.axis.row, notes)
         headers = {slot.header.row for items in slots.values() for slot in items}
         if len(headers) != 1:
             return _UnitFields([], [])
@@ -592,7 +654,7 @@ class PhysicalCellIndex:
             and (cell.value or cell.formula)
         }
         left = block.label_col
-        fields = _UnitFields([], [])
+        fields = _UnitFields([], [], header)
         for col in sorted(headings, reverse=True):
             span = spans.get(col)
             end = span.right if span else col
@@ -619,15 +681,21 @@ class PhysicalCellIndex:
         self, row: LayoutRow, label: Location, fields: _UnitFields,
     ) -> Iterator[UnitSource]:
         # Visit sparse records and merge anchors, never all fields for every row.
+        # A row's inferred role and a physical Unit field share the same
+        # lower bound. Neither can be used above the defining header.
+        if row.row < fields.header:
+            return
         cols = {item.col for item in row.cells if item.role == "unit"}
         if fields.starts:
             cols.update(c for c in self._text_cols.get(row.row, ()) if c in fields)
-        for col in sorted(cols.difference(row.excluded_cols)):
+        for col in sorted(cols.difference(row.excluded_cols, fields.notes)):
             declared = col in fields
             if declared and (span := self._merge(row.row, col)) and span.bottom > span.top:
                 continue  # Indexed once for the entire merge below.
             source = self._unit(row.row, col, declared=declared)
-            if not source or (declared and source.location.col != col):
+            if not source or source.location.row < fields.header:
+                continue
+            if declared and source.location.col != col:
                 continue
             # A label can move into a Unit column or cover it in a merge.
             if source.location == label or (label.merge and label.merge == source.location.merge):
@@ -685,8 +753,13 @@ class PhysicalCellIndex:
         for slots in by_axis.values():
             header = slots[0].header.row
             cols = stub | {slot.header.col for slot in slots}
+            # Notes and unit columns are part of the table footprint but
+            # do not mark the beginning of its values.
+            first_value = min(
+                (s.header.col for s in slots if s.role == "value"), default=min(horizontal),
+            )
             bands.append(_Band(
-                block, slots, header, max(header, bottom), min(cols), max(cols), min(horizontal),
+                block, slots, header, max(header, bottom), min(cols), max(cols), first_value,
             ))
         first = min(vertical, default=0)
         if vertical:
@@ -752,9 +825,7 @@ class PhysicalCellIndex:
                 yield Candidate(line.block_id, line.label, None, row_units)
                 continue
             for slot in slots:
-                banners = self._banners.get((line.block_id, slot.axis_id), ())
-                if local := self._merged_banners.get((line.block_id, slot)):
-                    banners += (local,)
+                banners = self._banners.get((line.block_id, slot), ())
                 # Layout may include data above the field names. Keep its
                 # owner and slot, but a later caption cannot apply backwards.
                 if banners and row < slot.header.row:
