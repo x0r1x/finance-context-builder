@@ -1,17 +1,25 @@
 """Physical evidence and mutation controls. Run diagnose_cell_units.py for open defects."""
 
 from copy import deepcopy
+from dataclasses import replace
 
 import pyarrow as pa
 import pyarrow.parquet as pq
 import pytest
 from fastapi.testclient import TestClient
-from tests.context.cell_checks import check_axes, check_complete, check_markdown, check_projections
-from tests.context.cell_oracle import Cell, Measure
+from tests.context.cell_checks import (
+    check_axes,
+    check_complete,
+    check_markdown,
+    check_projections,
+    physical_years,
+)
+from tests.context.cell_oracle import Cell, Measure, address, column
 from tests.context.cell_publication import publish
 
 from finance_context.api.app import create_app
 from finance_context.models.context import ContextDocument
+from finance_context.render import markdown
 from finance_context.render.markdown import render_markdown
 from finance_context.settings import Settings
 
@@ -34,8 +42,7 @@ def tables(tmp_path_factory, request, stream):
     with pytest.MonkeyPatch.context() as env:
         env.setenv("SESSION_ID", "another-session")
         result = publish(root, stream, name, session)
-    check_complete(result)
-    return result
+    return header_control(result)
 
 
 def row_at(book, sheet, number, label_col=1):
@@ -67,6 +74,30 @@ def test_original_publication(original):
         assert original.index[sheet, addr]["row_key"]
 
 
+def header_control(publication):
+    """Check the real outputs first. Supply missing headers only on a positive test double."""
+    issues = check_projections(publication)
+    assert all("missing unit header" in issue for issue in issues), issues
+    if not issues:
+        return publication
+    with pytest.raises(AssertionError, match="missing unit header"):
+        check_complete(publication)
+    book = deepcopy(publication)
+    for sheet in book.layout["sheets"]:
+        for block in sheet["blocks"]:
+            header = block["axis"]["row"]
+            for row in block["rows"]:
+                published = row_at(book, sheet["name"], row["row"], block["label_col"])
+                for cells in (row["cells"], published["cells"]):
+                    for cell in cells:
+                        if cell.get("header") is None:
+                            key = sheet["name"], address(cell["col"], header)
+                            if key in book.source:
+                                cell["header"] = book.source[key].value
+    check_complete(book)
+    return book
+
+
 @pytest.fixture(scope="module")
 def complete(original):
     """Positive control only. Fill the missing caption links in a deep copy.
@@ -90,8 +121,8 @@ def complete(original):
             row["cells"] = [dict(cell, addr=addr, cached_value=book.source["План", addr].value)]
             book.index["План", addr]["row_key"] = row["row_key"]
             book.traces["План", addr][0]["row_key"] = row["row_key"]
-    check_complete(book)
-    return book
+    book.markdown = render_markdown(ContextDocument.model_validate(book.context))
+    return header_control(book)
 
 
 def test_regressions_also_fail_before_filling_the_known_gaps(original):
@@ -150,6 +181,7 @@ def rename_keys(book, mapping):
     for name in ("context", "catalog", "index", "layout", "traces", "direct", "limited",
                  "full", "limited_query", "full_query", "batches"):
         setattr(book, name, rename(getattr(book, name)))
+    book.markdown = render_markdown(ContextDocument.model_validate(book.context))
 
 
 def test_opaque_keys_can_change_without_changing_meaning(tables):
@@ -601,8 +633,17 @@ def test_http_coverage_at_different_widths(tmp_path, stream, name, total):
 
 
 def test_irregular_calendar_and_money_beyond_cap(tmp_path, stream):
-    book = publish(tmp_path, stream, "transit", "transit-7")
-    check_complete(book)
+    actual = publish(tmp_path, stream, "transit", "transit-7")
+    book = header_control(actual)
+    assert book.source["Transit", "AC11"].value == "Unit"
+    for replacement in (None, "Foreign"):
+        broken = deepcopy(book)
+        for doc in (broken.layout["sheets"][0], broken.context):
+            cell, = doc["blocks"][0]["rows"][-1]["cells"]
+            assert cell["col"] == 29 and cell["header"] == "Unit"
+            cell["header"] = replacement
+        with pytest.raises(AssertionError, match="AC19"):
+            check_complete(broken)
     assert len(book.expected) == 56
     assert row_at(book, "Transit", 19, 28)["normalized_values"] == [
         "-1", "0", "125000", "17000000", "2001000", None, "17000000",
@@ -630,6 +671,14 @@ def test_shared_dates_belong_to_each_physical_period(shared, representative, lay
         axis["timeline_id"] = by_col[representative]
     for block in sheet["blocks"]:
         block["timeline_ids"] = [by_col[representative]]
+    # Moving the representative also moves the required local column map.
+    for block in book.context["blocks"]:
+        axis, = (a for a, i in ids.items() if i == block["block_id"])
+        block["periods"] = [] if axis.columns[0] == representative else [
+            {"col": column(c), "text": year, "period_key": year}
+            for c, year in zip(axis.columns, physical_years(book, axis), strict=True)
+        ]
+    book.markdown = render_markdown(ContextDocument.model_validate(book.context))
     check_complete(book)
 
     def period(doc):
@@ -660,8 +709,7 @@ def test_shared_dates_belong_to_each_physical_period(shared, representative, lay
 
 @pytest.mark.parametrize("name", ["flight", "regular"])
 def test_cross_sheet_grids_require_a_common_cadence(tmp_path, stream, name):
-    book = publish(tmp_path, stream, name)
-    check_complete(book)
+    book = header_control(publish(tmp_path, stream, name))
     assert len(book.expected) == 54
     ids = check_axes(book, {p.axis for p in book.expected})
     axes = {a["sheet"]: a for a in book.context["axes"]}
@@ -784,4 +832,167 @@ def test_only_the_last_http_period_has_a_foreign_end_date(cash):
     assert item["period_id"] == "2026"
     item["timeline"]["end_date"] = "2037-12-31"
     with pytest.raises(AssertionError, match="end_date"):
+        check_complete(book)
+
+
+@pytest.mark.parametrize("change", [
+    "text", "period_key", "col", "order", "missing", "duplicate", "cleared", "all_fields",
+    "shared_text", "shared_period_key", "shared_col",
+])
+def test_local_period_map_cannot_hide_behind_the_axis(shared, change):
+    book = deepcopy(shared)
+    block, = (b for b in book.context["blocks"] if b["periods"])
+    periods = block["periods"]
+    assert periods[0] == {"text": "2027", "period_key": "2027", "col": 27}
+    if change == "order":
+        periods.reverse()
+    elif change == "missing":
+        periods.pop()
+    elif change == "duplicate":
+        periods[1] = periods[0]
+    elif change == "cleared":
+        periods.clear()
+    elif change == "all_fields":
+        periods[0].update(text="2091", period_key="2091", col=7)
+    else:
+        field = change.removeprefix("shared_")
+        value = {"text": "2091", "period_key": "", "col": 7}[field]
+        periods[0][field] = value
+        if change.startswith("shared_"):
+            sheet, = book.layout["sheets"]
+            for doc in (sheet, book.context, book.catalog):
+                axis, = (a for a in doc["axes"] if a["id"] == block["block_id"])
+                if field in axis["periods"][0]:
+                    axis["periods"][0][field] = value
+            layout, = (b for b in sheet["blocks"] if b["block_id"] == block["block_id"])
+            layout["axis"]["headers"][0][field] = value
+    # The preferred fallback label can still be correct when the other field is wrong.
+    book.markdown = render_markdown(ContextDocument.model_validate(book.context))
+    with pytest.raises(AssertionError):
+        check_complete(book)
+
+
+def test_value_rows_are_not_table_headers(tmp_path, stream):
+    book = publish(tmp_path, stream, "labels")
+    check_complete(book)
+    assert len(book.expected) == 15
+    assert book.source["Рейс|East", "Z15"].value == "Label"
+    assert r"| Груз \| Запад |" in book.markdown
+    ids = check_axes(book, {p.axis for p in book.expected})
+    lines = book.markdown.splitlines()
+    first = next(i for i, row in enumerate(lines) if row.startswith("| Label A |"))
+    lines[first], lines[first + 1] = lines[first + 1], lines[first]
+    check_markdown(book, ids, text="\n".join(lines))
+    # Even when the source cell is optional, an existing header must be propagated.
+    optional = deepcopy(book)
+    optional.expected = [
+        replace(p, axis=replace(p.axis, require_unit_header=False)) for p in book.expected
+    ]
+    check_complete(optional)
+    for doc in (optional.layout["sheets"][0], optional.context):
+        doc["blocks"][0]["rows"][0]["cells"][0]["header"] = None
+    with pytest.raises(AssertionError, match="missing unit header"):
+        check_complete(optional)
+    # A row called Label cannot replace the header or its separator.
+    for index in (first - 2, first - 1):
+        broken = lines.copy()
+        broken[index] = lines[first]
+        with pytest.raises(AssertionError, match="Markdown header"):
+            check_markdown(book, ids, text="\n".join(broken))
+
+
+def test_optional_source_header_is_absent_everywhere(tmp_path, stream):
+    book = publish(tmp_path, stream, "absent")
+    check_complete(book)
+    key = "Ship", "AA13"
+    assert key not in book.source and not book.traces[key]
+    assert len(book.expected) == len(book.full["observations"]) == 15
+    required = deepcopy(book)
+    required.expected = [
+        replace(p, axis=replace(p.axis, require_unit_header=True)) for p in book.expected
+    ]
+    with pytest.raises(AssertionError, match="AA13"):
+        check_complete(required)
+    for stage in ("layout", "context", "both", "trace"):
+        broken = deepcopy(book)
+        if stage == "trace":
+            broken.traces[key] = broken.traces["Ship", "Z13"]
+        else:
+            for name, doc in (("layout", broken.layout["sheets"][0]), ("context", broken.context)):
+                if stage in (name, "both"):
+                    doc["blocks"][0]["rows"][1]["cells"][0]["header"] = "Units"
+        with pytest.raises(AssertionError, match="AA13|invented unit header"):
+            check_complete(broken)
+
+
+@pytest.mark.parametrize("change", ["amount", "address", "both", "factor", "omission", "duplicate"])
+def test_markdown_rows_against_physical_points(money, change):
+    ids = check_axes(money, {p.axis for p in money.expected})
+    line, = (row for row in money.markdown.splitlines() if "[Порт!AA8]" in row)
+    wrong = line
+    if change in ("amount", "both"):
+        wrong = wrong.replace("(17000000)", "(17)")
+    if change in ("address", "both"):
+        wrong = wrong.replace("[Порт!AA8]", "[Порт!G8]")
+    if change == "factor":
+        wrong = wrong.replace("×1000000", "×1")
+    if change == "omission":
+        wrong = ""
+    if change == "duplicate":
+        wrong = line + "\n" + line
+    assert wrong != line
+    with pytest.raises(AssertionError, match="Markdown"):
+        check_markdown(money, ids, text=money.markdown.replace(line, wrong))
+
+
+def test_shared_renderer_error_reaches_http(tmp_path, stream, monkeypatch):
+    original_line = markdown._row_line
+    good = "17 (17000000) [Порт!AA8]"
+    wrong = "17 (17) [Порт!G8]"
+
+    def corrupt(*args, **kwargs):
+        return original_line(*args, **kwargs).replace(good, wrong)
+
+    monkeypatch.setattr(markdown, "_row_line", corrupt)
+    book = publish(tmp_path, stream, "million")
+    assert book.markdown == render_markdown(ContextDocument.model_validate(book.context))
+    assert wrong in book.markdown and good not in book.markdown
+    assert item_at(book.full, "Порт", "AA8")["normalized_value"] == "17000000"
+    with pytest.raises(AssertionError, match="Markdown row"):
+        check_complete(book)
+
+
+def test_three_long_axes_with_distinct_queries(tmp_path, stream):
+    book = publish(tmp_path, stream, "schedules")
+    check_complete(book)
+    assert len(book.expected) == 3 * 3 * 49
+    assert len(book.batches) == 18
+    ids = check_axes(book, {p.axis for p in book.expected})
+    assert len(ids) == 3
+    for axis in ids:
+        years = physical_years(book, axis)
+        assert len(years) == 49
+        key = book.index[axis.sheet, f"{axis.label_col}{axis.header + 1}"]["row_key"]
+        broken = deepcopy(book)
+        (q1, d1), (q2, d2) = [
+            (q, d) for q, d in broken.batches if q["row_key"] == [key]
+        ]
+        assert q1["period_id"] != q2["period_id"]
+        first, last = d1["observations"], d2["observations"]
+        assert first[0]["period_id"] == years[0] and last[-1]["period_id"] == years[-1]
+        first[0], last[-1] = last[-1], first[0]
+        with pytest.raises(AssertionError, match="foreign observation"):
+            check_complete(broken)
+
+    for old, new in (("=8+9", "=9+9"), ("(-125000000)", "(-125000)"),
+                     (r"Выручка \| юг", "Выручка"), ("×1000000000", "×1000000")):
+        text = book.markdown.replace(old, new, 1)
+        assert text != book.markdown
+        with pytest.raises(AssertionError, match="Markdown row"):
+            check_markdown(book, ids, text=text)
+
+    local, = (b["periods"] for b in book.context["blocks"] if b["periods"])
+    assert len(local) == 49 and local[-1]["text"] == "2075"
+    local[-1]["text"] = "2076"
+    with pytest.raises(AssertionError, match="local period"):
         check_complete(book)

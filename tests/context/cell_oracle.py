@@ -119,7 +119,7 @@ class Axis:
     unit_col: str
     columns: tuple[str, ...]
     grain: str | None = "year"
-    # Some legacy controls require a unit role but no repeated caption on each row.
+    # Only the physical cell may be optional. A present caption must always propagate.
     require_unit_header: bool = True
 
 
@@ -134,7 +134,7 @@ def address(col: int, row: int) -> str:
 
 PLAN = Axis("План", 2, "A", "B", ("C", "D", "E"))
 LATER = Axis("План", 14, "A", "D", ("E", "F", "G"))
-DEPOT = Axis("Depot", 2, "A", "B", ("C", "D", "E"), require_unit_header=False)
+DEPOT = Axis("Depot", 2, "A", "B", ("C", "D", "E"))
 
 # Manual annotations by local table and physical row. Never infer from another row,
 # a matching number, the builder's hints, or the appearance of a number format.
@@ -229,7 +229,7 @@ def transit_sample():
     """Seven nonuniform years. The entire money row is outside the first 48 points."""
     axis = Axis(
         "Transit", 11, "AB", "AC", ("AD", "AE", "AF", "AG", "AH", "AI", "AJ"),
-        grain=None, require_unit_header=False,
+        grain=None,
     )
     data = BytesIO()
     rows = {}
@@ -256,8 +256,7 @@ def flights(regular):
     tables = (
         (Axis("Рейс", 3, "AD", "AE", ("AF", "AG", "AH", "AI", "AJ", "AK"), grain),
          "Показатель", "Ед. изм.", "Энергия", 4),
-        (Axis("Freight", 3, "AJ", "AK", ("AL", "AM", "AN", "AO", "AP", "AQ"), grain,
-              require_unit_header=False),
+        (Axis("Freight", 3, "AJ", "AK", ("AL", "AM", "AN", "AO", "AP", "AQ"), grain),
          "Metric", "Unit", "Energy", 5),
     )
     with xlsxwriter.Workbook(data, {"in_memory": True}) as book:
@@ -319,7 +318,66 @@ def cash_sample(precision):
     return data.getvalue(), rows
 
 
+def label_sample(absent):
+    """The first column may contain the literal table heading as a data value."""
+    data = BytesIO()
+    rows = {}
+    with xlsxwriter.Workbook(data, {"in_memory": True}) as book:
+        book.set_properties({"created": datetime(2024, 1, 1)})
+        title = "Ship" if absent else "Рейс|East"
+        sheet = book.add_worksheet(title)
+        axis = Axis(
+            title, 13, "Z", "AA", ("AB", "AC", "AD", "AE", "AF"), require_unit_header=not absent,
+        )
+        unit = None if absent else "Unit of measure"
+        sheet.write_row("Z13", ["Metric", unit, 2029, 2030, 2031, 2032, 2033])
+        labels = ("Energy use", "Balance", "Supply") if absent else (
+            "Label A", "Label", "Груз | Запад",
+        )
+        for row, label in enumerate(labels, 14):
+            rows[axis, row] = Measure("MWh", "energy", "count")
+            sheet.write_row(f"Z{row}", [label, "MWh", 17, 0, 18, 19, 20])
+    return data.getvalue(), rows
+
+
+def schedules():
+    """Two equal calendars in different columns and a third with a partial overlap."""
+    data = BytesIO()
+    rows = {}
+    with xlsxwriter.Workbook(data, {"in_memory": True}) as book:
+        book.set_properties({"created": datetime(2024, 1, 1)})
+        for title, start, header, first in (
+            ("East|Dock", 3, 5, 2027), ("Смена", 27, 8, 2027), ("West", 9, 4, 2034),
+        ):
+            sheet = book.add_worksheet(title)
+            label, unit, *cols = [xl_col_to_name(start + i) for i in range(51)]
+            axis = Axis(title, header, label, unit, tuple(cols))
+            years = range(first, first + len(cols))
+            headings = ("Metric", "Unit of measure") if title.isascii() else ("Статья", "Ед. изм.")
+            sheet.write_row(header - 1, start, [*headings, *years])
+            labels = ("Label", "Revenue | A", "Label A") if title.isascii() else (
+                "Расход энергии", "Выручка | юг", "Метка",
+            )
+            for offset, text in enumerate(labels, 1):
+                n = header + offset
+                m = Measure("MWh", "energy", "count")
+                if offset == 2:
+                    m = Measure("EUR bn", "billion euros", "money", "EUR", scale="bn")
+                rows[axis, n] = m
+                sheet.write_row(n - 1, start, [text, m.caption])
+                for col in cols:
+                    if offset == 3:
+                        sheet.write_formula(f"{col}{n}", "=8+9", None, 17)
+                    else:
+                        sheet.write(f"{col}{n}", -0.125 if offset == 2 else 17)
+    return data.getvalue(), rows
+
+
 def sample(name):
+    if name in ("labels", "absent"):
+        return label_sample(name == "absent")
+    if name == "schedules":
+        return schedules()
     if name in ("flight", "regular"):
         return flights(name == "regular")
     if name in ("header", "pipe", "case", "short"):
@@ -342,8 +400,8 @@ def sample(name):
     else:
         assert name == "wide"
         axes = (
-            Axis("Warehouse", 7, "D", "E", ("F", "G", "H"), require_unit_header=False),
-            Axis("Warehouse", 7, "Y", "Z", ("AA", "AB", "AC"), require_unit_header=False),
+            Axis("Warehouse", 7, "D", "E", ("F", "G", "H")),
+            Axis("Warehouse", 7, "Y", "Z", ("AA", "AB", "AC")),
         )
         first_rows = [8, 11, 14]
         price = Measure("USD per crate", "crate price", "price", "USD", "crate", scale="unit")

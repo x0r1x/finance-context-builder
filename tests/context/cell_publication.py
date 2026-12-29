@@ -44,6 +44,7 @@ class Publication:
     limited_query: dict
     full_query: dict
     batches: list[tuple[dict, dict]]
+    markdown: str
 
 
 def observation_batches(get, keys, expected):
@@ -139,5 +140,5 @@ def publish(
         json.loads((shared / "layout/layout.json").read_bytes()),
         by_address(dest / "graph/index.parquet"), context,
         direct.model_dump(mode="json", by_alias=True), catalog, limited, full, traces,
-        limited_query, full_query, batches,
+        limited_query, full_query, batches, markdown.text,
     )

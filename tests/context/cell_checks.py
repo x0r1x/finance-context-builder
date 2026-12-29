@@ -1,6 +1,7 @@
 """Check each projection against physical rows and local calendars from the workbook."""
 
 from collections import Counter, defaultdict
+from decimal import Decimal, localcontext
 
 from tests.context.cell_oracle import Axis, Point, address, column
 from tests.context.cell_publication import Publication
@@ -67,18 +68,57 @@ def check_period(period, year, location):
     assert not period.get("flags"), (location, "flags")
 
 
-def check_markdown(book, ids, *, text=None):
-    """Compare complete tables, including the escaped cells of each local grid."""
-    def line(*fields):
-        return "| " + " | ".join(field.replace("|", r"\|") for field in fields) + " |"
+def line(*fields):
+    escaped = [field.replace("|", r"\|").replace("\n", " ").strip() for field in fields]
+    return "| " + " | ".join(escaped) + " |"
 
+
+def markdown_point(p):
+    """Expected display for our numeric OOXML caches, including explicit zero and blanks."""
+    value = p.value
+    if value is None:
+        value = "empty"
+    elif p.status != "zero_explicit":
+        if p.measure.kind == "rate":
+            amount = Decimal(value)
+            with localcontext() as context:
+                context.prec = len(amount.as_tuple().digits) + 2
+                percent = format(amount * 100, "f")
+            if "." in percent:
+                percent = percent.rstrip("0").rstrip(".")
+            value = f"{value} ({percent}%)"
+        elif p.measure.factor not in (None, 1):
+            value = f"{value} ({p.normalized})"
+    return f"{value} [{p.axis.sheet}!{p.addr}]"
+
+
+def markdown_row(points, owner, *, missing_unit=False):
+    first = points[0]
+    unit = first.measure.caption or ""
+    if first.measure.factor not in (None, 1):
+        unit += f" ×{first.measure.factor}"
+    # Formula rows in this corpus repeat a single literal expression.
+    expressions = {p.formula for p in points if p.formula is not None}
+    assert len(expressions) <= 1, expressions
+    formula = "=" + expressions.pop() if expressions else ""
+    return line(
+        first.label, owner, "", "fact", "" if missing_unit else unit, formula, "",
+        *map(markdown_point, points),
+    )
+
+
+def check_markdown(book, ids, *, text=None, missing_units=()):
+    """Verify the grids and the full value tables independently of the FCB renderer."""
     if text is None:
         text = render_markdown(ContextDocument.model_validate(book.context))
-    grid = text.split("## Axes\n", 1)[1].split("\n## ", 1)[0]
+    assert text.count("\n## Axes\n") == 1, "Markdown calendar"
+    grid = text.split("\n## Axes\n", 1)[1].split("\n## ", 1)[0]
     actual = Counter()
     for table in grid.strip().split("\n\n"):
         if table.startswith("| "):
-            header, separator, *rows = table.splitlines()
+            lines = table.splitlines()
+            assert len(lines) >= 2, "Markdown calendar"
+            header, separator, *rows = lines
             actual[header, separator, tuple(sorted(rows))] += 1
     expected = Counter()
     for group in calendar_groups(book, ids):
@@ -90,19 +130,42 @@ def check_markdown(book, ids, *, text=None):
         expected[header, separator, tuple(sorted(rows))] += 1
     assert actual == expected, "Markdown calendar"
 
+    groups = defaultdict(list)
+    for point in book.expected:
+        groups[point.axis, point.row].append(point)
     for a, axis_id in ids.items():
         heading = f"## {a.sheet} / `{axis_id}`\n"
         assert text.count(heading) == 1, a
         section = text.split(heading)[1].split("\n## ", 1)[0]
-        header, = (row for row in section.splitlines() if row.startswith("| Label |"))
-        assert header[2:-2].split(" | ")[7:] == [
-            f"{y} ({c})" for y, c in zip(physical_years(book, a), a.columns, strict=True)
-        ], a
+        tables = [part for part in section.strip().split("\n\n") if part.startswith("|")]
+        assert len(tables) == 1, ("Markdown table", a)
+        table = tables[0].splitlines()
+        years = physical_years(book, a)
+        names = [f"{y} ({c})" for y, c in zip(years, a.columns, strict=True)]
+        fields = ["Label", "Row", "Path", "Kind", "Unit", "Formula", "Cells", *names]
+        assert table[:2] == [line(*fields), line(*["---"] * len(fields))], ("Markdown header", a)
+        remaining = Counter(table[2:])
+        for (axis, n), points in groups.items():
+            if axis != a:
+                continue
+            owner = book.index[a.sheet, f"{a.label_col}{n}"]["row_key"]
+            wanted = markdown_row(points, owner)
+            # Only a binding already reported as missing in both projections can
+            # explain an empty unit. Still check every other field of that row.
+            if not remaining[wanted] and (axis, n) in missing_units:
+                wanted = markdown_row(points, owner, missing_unit=True)
+            assert remaining[wanted] == 1, ("Markdown row", a.sheet, n, wanted)
+            del remaining[wanted]
+        assert not remaining, ("extra Markdown rows", a, remaining)
 
 
 def check_header(book, axis, col, period):
     key = axis.sheet, f"{col}{axis.header}"
-    assert key in book.source and key in book.traces, key
+    assert key in book.traces, key
+    if key not in book.source:
+        assert col == axis.unit_col and not axis.require_unit_header, key
+        assert key not in book.index and book.traces[key] == [], key
+        return
     for entry in (book.index[key], book.traces[key][0]):
         assert (entry["row_key"], entry["period_id"]) == (None, period), key
 
@@ -164,6 +227,7 @@ def check_blocks(book, ids):
     )
     context = unique(book.context["blocks"], lambda b: tuple(b["axis_ids"]))
     assert layout.keys() == context.keys() == {(i,) for i in ids.values()}
+    physical = {axis_id: a for a, axis_id in ids.items()}
     layout_rows, rows = {}, {}
     for a, axis_id in ids.items():
         sheet, block = layout[axis_id,]
@@ -174,6 +238,18 @@ def check_blocks(book, ids):
         assert block["block_id"] == published["block_id"] == axis_id, ("block owner", a)
         calendar, = (doc for doc in book.context["axes"] if doc["id"] == axis_id)
         assert block["timeline_ids"] == [calendar["timeline_id"]]
+        # Only an identical column map can reuse the representative's coordinates.
+        local = published.get("periods")
+        assert isinstance(local, list), ("local periods", a)
+        representative = physical[calendar["timeline_id"]]
+        if local or a.columns != representative.columns:
+            assert len(local) == len(a.columns), ("local periods", a)
+            for c, period in zip(a.columns, local, strict=True):
+                location = sheet, f"{c}{a.header}"
+                year = book.source[location].value
+                assert period == {"col": column(c), "text": year, "period_key": year}, (
+                    "local period", location, period,
+                )
         axis = block["axis"]
         assert (axis["id"], axis["row"]) == (axis_id, a.header)
         assert len(axis["headers"]) == len(a.columns)
@@ -213,7 +289,8 @@ def check_binding(book, p, owner, layout, row):
         problems.append(f"{key} index: no owner for {p.measure.caption}")
     else:
         assert indexed["row_key"] == owner, key
-    header = book.source[a.sheet, f"{a.unit_col}{a.header}"].value
+    source = book.source.get((a.sheet, f"{a.unit_col}{a.header}"))
+    header = source.value if source else None
     for stage, cells in (("layout", layout["cells"]), ("context", row["cells"])):
         if not cells:
             problems.append(f"{key} {stage}: missing unit {p.measure.caption}")
@@ -223,9 +300,11 @@ def check_binding(book, p, owner, layout, row):
         assert (cell["col"], cell["role"]) == (column(a.unit_col), "unit"), (key, stage)
         if stage == "context":
             assert (cell["addr"], cell["cached_value"]) == (key[1], p.measure.caption), key
-        if a.require_unit_header:
-            assert cell.get("header") is not None, (key, stage, "missing unit header", header)
-        if cell.get("header") not in (None, header):
+        if header is None:
+            assert cell.get("header") is None, (key, stage, "invented unit header")
+        elif cell.get("header") is None:
+            problems.append(f"{key} {stage}: missing unit header {header!r}")
+        elif cell["header"] != header:
             problems.append(f"{key} {stage}: header {cell['header']!r} instead of {header!r}")
     if layout["cells"]:
         assert layout["cells"][0].get("header") == row["cells"][0].get("header"), key
@@ -291,7 +370,6 @@ def check_projections(book: Publication):
         grouped[point.axis, point.row].append(point)
     ids = check_axes(book, {axis for axis, _ in grouped})
     layout, rows = check_blocks(book, ids)
-    check_markdown(book, ids)
     assert rows.keys() == layout.keys() == grouped.keys()
     owners = {key: row["row_key"] for key, row in rows.items()}
     assert all(owners.values()) and len(set(owners.values())) == len(owners)
@@ -299,10 +377,13 @@ def check_projections(book: Publication):
     assert book.catalog["total"] == len(owners)
     assert catalog.keys() == set(owners.values())
     issues = []
+    missing_units = set()
     for key, points in grouped.items():
         owner = owners[key]
         check_row(points, ids[key[0]], layout[key], rows[key], catalog[owner])
         issues.extend(check_binding(book, points[0], owner, layout[key], rows[key]))
+        if points[0].measure.caption and not rows[key]["cells"]:
+            missing_units.add(key)
         for p in points:
             if (p.axis.sheet, p.addr) not in book.source:
                 assert p.status == "empty", p
@@ -310,6 +391,8 @@ def check_projections(book: Publication):
             node = book.index[p.axis.sheet, p.addr]
             assert (node["row_key"], node["period_id"]) == (owner, p.year), p
 
+    check_markdown(book, ids, text=book.markdown, missing_units=missing_units)
+    assert book.markdown == render_markdown(ContextDocument.model_validate(book.context))
     direct = check_response(book.direct, book.expected, ids, owners, len(book.expected))
     assert book.limited_query.keys() == {"row_key"}
     assert book.full_query.keys() == {"row_key", "limit"} and book.full_query["limit"] == ["48"]

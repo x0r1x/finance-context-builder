@@ -9,7 +9,9 @@ from tests.context.cell_publication import publish
 
 
 @pytest.mark.parametrize("stream", [False, True])
-@pytest.mark.parametrize("name", ["original", "numbers", "short"])
+@pytest.mark.parametrize("name", [
+    "original", "numbers", "short", "transit", "wide", "flight", "regular",
+])
 def test_every_explicit_unit_is_attached(tmp_path, stream, name):
     book = publish(tmp_path, stream, name)
     for point in book.expected:
