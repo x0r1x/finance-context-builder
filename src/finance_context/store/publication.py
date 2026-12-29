@@ -176,12 +176,15 @@ def _legacy_documents(dest: Path, parts: tuple[FileSnapshot, ...]) -> bool:
 
 @lru_cache(maxsize=128)
 def valid_stops(compile_stamp: FileSnapshot, stops: FileSnapshot) -> bool:
-    """The diagnostic is mandatory only for a compiler that committed its hash."""
+    """Legacy compilers omit the key. Explicit null commits the absence of a file."""
     fields = read_stamp(compile_stamp.path)
     if "stops_sha256" not in fields:
         return bool(fields)
+    expected = fields["stops_sha256"]
+    if expected is None:
+        return stops.identity is None
     try:
-        return bool(stops.identity) and _digest(stops) == fields["stops_sha256"]
+        return bool(stops.identity) and _digest(stops) == expected
     except OSError:
         return False
 

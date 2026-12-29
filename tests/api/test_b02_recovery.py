@@ -22,6 +22,7 @@ from finance_context.app.ids import job_id_for
 from finance_context.jobqueue.queue import rq_job_id
 from finance_context.settings import Settings
 from finance_context.store.paths import session_job_dir
+from finance_context.store.publication import diagnostics_current
 
 
 def _text(addr, value):
@@ -246,6 +247,80 @@ def test_old_edges_of_same_workbook(tmp_path, stream, first, last):
         assert (peer / "graph/edges.parquet").is_file()
 
 
+def test_compilation_diagnostic_states(tmp_path):
+    ir = tmp_path / "ir"
+    ir.mkdir()
+    stamp = ir / "compile.json"
+    stops = ir / "formula_stops.jsonl"
+    data = b'{"sheet":"Data","addr":"D3","reason":"address"}\n'
+    stamp.write_text('{"schema_id":"legacy"}')
+    assert diagnostics_current(tmp_path)
+    stamp.write_text('{"stops_sha256":null}')
+    assert diagnostics_current(tmp_path)
+    stops.write_bytes(b"")
+    assert not diagnostics_current(tmp_path)
+    stops.write_bytes(data)
+    assert not diagnostics_current(tmp_path)
+    stamp.write_text(json.dumps({"stops_sha256": sha256(data).hexdigest()}))
+    assert diagnostics_current(tmp_path)
+    stops.write_bytes(data.replace(b"D3", b"D2"))
+    assert not diagnostics_current(tmp_path)
+    stops.unlink()
+    assert not diagnostics_current(tmp_path)
+    stamp.write_text('{"stops_sha256":""}')
+    assert not diagnostics_current(tmp_path)
+
+
+@pytest.mark.parametrize("stream", [False, True])
+def test_explicit_no_stops_on_ordinary_book(tmp_path, monkeypatch, stream):
+    cells = [
+        _text("A1", "Item"), C("B1", "2025"), C("C1", "2026"), C("D1", "2027"),
+        _text("A2", "Volume"), C("B2", "1"), C("C2", "2"), C("D2", "3"), C("D3", "4", "D2+1"),
+    ]
+    data = build_xlsx(tmp_path / "volume.xlsx", sheets=[SheetSpec("Data", cells)]).read_bytes()
+    original = pipeline.compile_workbook
+
+    def no_stops(book, **kwargs):
+        result = original(book, **kwargs)
+        stamp = book / "ir/compile.json"
+        fields = json.loads(stamp.read_bytes())
+        fields["stops_sha256"] = None
+        (book / "ir/formula_stops.jsonl").unlink(missing_ok=True)
+        stamp.write_text(json.dumps(fields))
+        return result
+
+    monkeypatch.setattr(pipeline, "compile_workbook", no_stops)
+    api, dest, book, url = _publish(tmp_path, data, stream=stream)
+    sidecar = book / "ir/formula_stops.jsonl"
+    trace = url + "graph/trace?from=Data!D3"
+    plain = url + "observations?q=Volume"
+    deep = plain + "&precedent_depth=1"
+    files = {"file": ("volume.xlsx", data)}
+    with api:
+        cold = api.get(trace).json()
+        assert [(n["addr"], n["cached_value"]) for n in cold["nodes"]] == [
+            ("D3", "4"), ("D2", "3"),
+        ]
+        tag = {"If-None-Match": api.get(deep).headers["etag"]}
+        assert api.head(deep, headers=tag).status_code == 304
+        assert api.post("/v1/context-jobs", files=files).json()["status"] == "succeeded"
+        sidecar.write_bytes(b'{"sheet":"Data","addr":"D3","reason":"address"}\n')
+        _unavailable(api, deep, tag)
+        assert api.get(trace).status_code == 409
+        assert api.get(url + "graph/trace.md?from=Data!D3").status_code == 409
+        assert api.get(plain).status_code == 200
+        sidecar.unlink()
+        assert api.get(deep, headers=tag).status_code == 304
+        sidecar.touch()
+        _unavailable(api, deep, {"If-None-Match": "*"})
+        assert api.post("/v1/context-jobs", files=files).json()["status"] == "queued"
+        _publish(tmp_path, data, stream=stream, generation=2)
+        assert json.loads((dest / "meta/meta.json").read_bytes())["generation"] == 2
+        assert not sidecar.exists()
+        assert api.get(trace).json() == cold
+        assert api.get(deep, headers=tag).status_code == 200
+
+
 @pytest.mark.parametrize("stream", [False, True])
 def test_stopped_formula_in_mixed_trace_and_lost_diagnostic(tmp_path, stream, monkeypatch, capsys):
     """Exercise the B03 disk contract even with a compiler that parses this IF."""
@@ -311,6 +386,12 @@ def test_stopped_formula_in_mixed_trace_and_lost_diagnostic(tmp_path, stream, mo
         assert api.get(plain + "&precedent_depth=1").status_code == 200
         clean = api.get(trace, params={"from": "Dots!D11"}).json()
         assert clean["stopped"] == "leaf" and clean["nodes"][0]["cached_value"] == "7"
+        # Both Control and Copy match. Only Copy visits the stopped formula.
+        mixed = url + "observations?q=o"
+        selected = api.get(mixed).json()["observations"]
+        assert {"D11", "D16"} <= {item["source"]["cell"] for item in selected}
+        for headers in ({"If-None-Match": "*"}, {}):
+            _unavailable(api, mixed + "&precedent_depth=3", headers)
         tag = {"If-None-Match": api.get(control).headers["etag"]}
         assert api.get(control, headers=tag).status_code == 304
         files = {"file": (path.name, data)}
