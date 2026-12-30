@@ -5,6 +5,7 @@ import logging
 import time
 from pathlib import Path
 
+import pytest
 from fastapi.testclient import TestClient
 from tests.api.conftest import (
     _app,
@@ -326,22 +327,27 @@ def test_get_job_reads_compile_stage_from_disk(tmp_path: Path, monkeypatch) -> N
         pause.unlink(missing_ok=True)
 
 
-def test_get_job_vanished_meta_uses_the_live_run(tmp_path: Path, monkeypatch) -> None:
+@pytest.mark.parametrize("after_open", [False, True])
+def test_get_job_vanished_meta_uses_the_live_run(tmp_path: Path, monkeypatch, after_open) -> None:
     job_id = "a" * 64
-    real = Path.read_text
+    real_open = Path.open
 
-    def _read(self: Path, *args: object, **kwargs: object) -> str:
-        if self.name == "meta.json":
-            raise FileNotFoundError(self)
-        return real(self, *args, **kwargs)
+    def _open(self: Path, *args: object, **kwargs: object):
+        # Lose the actual record between selection and read, including the
+        # case where its old bytes are still available on an open handle.
+        if self == meta and not after_open:
+            self.unlink(missing_ok=True)
+        handle = real_open(self, *args, **kwargs)
+        if self == meta and after_open:
+            self.unlink()
+        return handle
 
     with _app(tmp_path) as client:
         dest = client.app.state.ctx.store.dest_dir(job_id)
         dest.mkdir(parents=True)
-        (dest / "meta" / "meta.json").parent.mkdir(parents=True, exist_ok=True)
-        (dest / "meta" / "meta.json").write_text(
-            '{"status":"running","stage":"layout"}\n', encoding="utf-8"
-        )
+        meta = dest / "meta" / "meta.json"
+        meta.parent.mkdir(parents=True, exist_ok=True)
+        meta.write_text('{"status":"running","stage":"layout"}\n', encoding="utf-8")
         ctx = client.app.state.ctx
         ctx.queue.enqueue(
             {
@@ -351,8 +357,9 @@ def test_get_job_vanished_meta_uses_the_live_run(tmp_path: Path, monkeypatch) ->
                 "generation": 1,
             }
         )
-        monkeypatch.setattr(Path, "read_text", _read)
+        monkeypatch.setattr(Path, "open", _open)
         response = client.get(f"/v1/context-jobs/{job_id}")
+        assert not meta.exists()
     assert response.status_code == 202
     body = response.json()
     assert body["status"] == "queued"
