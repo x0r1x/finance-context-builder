@@ -8,18 +8,13 @@ from finance_context.api.errors import ApiError
 from finance_context.api.http import _check_job_id, _ctx
 from finance_context.graph.corrections import formula_changes
 from finance_context.store.publication import (
-    COMPILE,
-    CONTEXT,
     GRAPH,
-    LAYOUT,
     PUBLICATION,
-    SHARED,
-    STOPS,
     FileSnapshot,
     owns_publication,
     read_stamp,
+    release_inputs,
     unverified_conversion,
-    valid_stops,
 )
 
 HEADER = "FCB-Publication"
@@ -49,21 +44,9 @@ class PublicationRead:
         self.used = {self.marker}
         self.available = False
         if self.release:
-            shared = (COMPILE, LAYOUT, *SHARED)
-            for root, names in ((self.dest, GRAPH + CONTEXT), (self.book, (*shared, STOPS))):
-                for name in names:
-                    path = root / name
-                    self.parts[path] = FileSnapshot.capture(path)
             try:
-                self.available = (
-                    self.stamp.get("job_id") == job_id
-                    and all(
-                        self.parts[root / name].published(self.stamp, root)
-                        for root, names in ((self.dest, GRAPH + CONTEXT), (self.book, shared))
-                        for name in names
-                    )
-                    and valid_stops(self.parts[self.book / COMPILE], self.parts[self.book / STOPS])
-                )
+                parts, self.available = release_inputs(self.dest, self.book, self.stamp)
+                self.parts.update(parts)
             except OSError as exc:
                 raise ApiError(409, "report_not_ready") from exc
         if self.pinned and (

@@ -119,6 +119,7 @@ async def _stream(
     key = events_key(settings, settings.session_id, job_id)
     try:
         initial = _generation(meta.get("generation"))
+        operation = meta.get("operation")
         payload = _snapshot(job_id, meta)
         yield _frame("snapshot", payload)
         if payload["status"] in TERMINAL_STATUSES:
@@ -128,11 +129,15 @@ async def _stream(
                 return
             rows = await asyncio.to_thread(read_events, client, key, last_id, block_ms)
             if not rows:
+                if operation:
+                    current = await run_blocking(ctx, read_job_record, ctx.store.dest_dir(job_id))
+                    if current and current.get("operation") != operation:
+                        return
                 yield ": heartbeat\n\n"
                 continue
             for entry_id, fields in rows:
                 last_id = entry_id
-                if fields.get("job_id") != job_id:
+                if fields.get("job_id") != job_id or fields.get("operation") != operation:
                     continue
                 # Last-Event-ID can point into the previous run of this job.
                 generation = _generation(fields.get("generation"))
@@ -141,8 +146,16 @@ async def _stream(
                 if generation > initial:
                     return
                 event = fields.get("event") or "message"
+                terminal = event in TERMINAL_EVENTS or fields.get("status") in TERMINAL_STATUSES
+                if operation and terminal:
+                    # The event alone cannot prove that the release is ready.
+                    current = await run_blocking(ctx, read_job_record, ctx.store.dest_dir(job_id))
+                    if not current or current.get("operation") != operation:
+                        return
+                    if current.get("status") != fields.get("status"):
+                        continue
                 yield _frame(event, _payload(fields), entry_id)
-                if event in TERMINAL_EVENTS or fields.get("status") in TERMINAL_STATUSES:
+                if terminal:
                     return
     finally:
         gate.release()

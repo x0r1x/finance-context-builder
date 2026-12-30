@@ -13,7 +13,7 @@ from rq.job import Job
 
 from finance_context.app.pipeline import mark_job_failed
 from finance_context.jobqueue.parents import HORSE_ENV, arm_horse_death
-from finance_context.jobqueue.progress import emit_progress
+from finance_context.jobqueue.progress import bind_operation, current_operation, emit_progress
 from finance_context.jobqueue.spawn import (
     ChildResult,
     hold_horse_lock,
@@ -55,6 +55,12 @@ def execute_job(payload: dict[str, object]) -> Retry | None:
     """
     if not isinstance(payload, dict):
         raise TypeError("job payload must be a dict")
+    operation = payload.get("operation")
+    with bind_operation(operation if isinstance(operation, str) else None):
+        return _execute_job(payload)
+
+
+def _execute_job(payload: dict[str, object]) -> Retry | None:
     settings = Settings()
     if os.environ.get(HORSE_ENV) == "1":
         arm_horse_death(settings.job_parent_watch_interval_sec)
@@ -71,6 +77,7 @@ def execute_job(payload: dict[str, object]) -> Retry | None:
         current.meta["book_job_id"] = job_id
         current.meta["data_dir"] = data_dir
         current.meta["generation"] = generation
+        current.meta["operation"] = current_operation()
         current.save_meta()
     raw_name = payload.get("source_filename")
     filename = raw_name if isinstance(raw_name, str) and raw_name else None
@@ -126,7 +133,7 @@ def execute_job(payload: dict[str, object]) -> Retry | None:
             return Retry(max=seen + 1, interval=interval)
         proc = spawn_child(
             run_child,
-            (data_dir, job_id, generation, session_id, os.getpid(), filename),
+            (data_dir, job_id, generation, session_id, os.getpid(), filename, current_operation()),
             malloc_arena_max=settings.job_malloc_arena_max,
             name=f"finance-job-{job_id[:8]}",
         )
@@ -422,7 +429,8 @@ def _mark_from_meta(meta: dict, error: str) -> None:
     if not isinstance(generation, int):
         return
     dest = session_job_dir(Path(data_dir), book_id, session_id)
-    mark_job_failed(dest, book_id, error, generation)
+    with bind_operation(meta.get("operation")):
+        mark_job_failed(dest, book_id, error, generation)
 
 
 def _save(job: Job) -> None:

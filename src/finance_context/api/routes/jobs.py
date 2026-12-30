@@ -9,6 +9,7 @@ from dataclasses import dataclass
 from pathlib import Path
 from tempfile import NamedTemporaryFile, mkstemp
 from typing import Annotated
+from uuid import uuid4
 
 from fastapi import APIRouter, File, Query, Request, UploadFile
 from fastapi.responses import JSONResponse
@@ -47,7 +48,7 @@ from finance_context.jobqueue.spawn import HORSE_FILE, horse_owner_alive, run_lo
 from finance_context.models.context import JobStatus
 from finance_context.observability import log_event
 from finance_context.settings import Settings
-from finance_context.store.fs import file_lock, update_json, write_json
+from finance_context.store.fs import file_lock, write_json
 from finance_context.store.publication import (
     PUBLICATION,
     next_generation,
@@ -399,6 +400,15 @@ def _inflight_response(
         raise _JobStillRunning
     if not _still_inflight(status, dest):
         return None
+    if stored is None and status == "started" and not run_lock_busy(dest):
+        # The child can finish before RQ releases the id. If its output
+        # has already been lost, dedup would acknowledge a repair that
+        # nobody will perform. Wait outside the job lock for that id only.
+        repair = read_job_record(dest, for_rebuild=True)
+        if repair and repair.get("status") in {"succeeded", "degraded", "needs_input"}:
+            if _wait_until_clear(ctx, rq_id, dest):
+                return None
+            raise _JobStillRunning
     if rebuild:
         raise _JobStillRunning
     if not publisher_changed(stored):
@@ -640,7 +650,21 @@ def _enqueue_or_reuse(
     stale = "compile" if rebuild else stale_from_meta(stages)
     session_clear = stale if stale is not None else "layout"
     clear_downstream_artifacts(dest, stale_from=session_clear, drop_meta=False)
-    record_rebuild_stage(dest, stale, generation=generation)
+    operation = uuid4().hex
+    # Publish owner, operation and repair hint in a single replacement.
+    # A reader must never see a new queued operation with the old name.
+    claim = {
+        "job_id": job_id,
+        "session": settings.session_id,
+        "source_filename": filename,
+        "content_sha256": digest,
+        "operation": operation,
+    }
+    if stages:
+        for field in ("publisher", "stages"):
+            if field in stages:
+                claim[field] = stages[field]
+    record_rebuild_stage(dest, stale, generation=generation, claim=claim)
     if stale is not None:
         log_event(
             _LOGGER,
@@ -651,31 +675,12 @@ def _enqueue_or_reuse(
             stale_from=stale,
         )
 
-    def stamp(current: dict) -> dict:
-        updated = dict(current)
-        updated.pop("mode", None)
-        if stages is None:
-            # Do not carry a foreign map into the new session claim.
-            updated.pop("publisher", None)
-            updated.pop("stages", None)
-        updated["job_id"] = job_id
-        updated.pop("release", None)
-        updated["session"] = settings.session_id
-        updated["source_filename"] = filename
-        updated["content_sha256"] = digest
-        updated["generation"] = generation
-        updated["status"] = "queued"
-        updated["stage"] = "queued"
-        updated.pop("error", None)
-        updated.pop("detail", None)
-        return updated
-
-    update_json(dest / "meta" / "meta.json", stamp)
     payload = {
         "session_id": settings.session_id,
         "job_id": job_id,
         "data_dir": str(settings.data_dir),
         "generation": generation,
+        "operation": operation,
         "source_filename": filename,
     }
     try:
@@ -698,6 +703,7 @@ def _enqueue_or_reuse(
         session_id=settings.session_id,
         job_id=job_id,
         event="queued",
+        operation=operation,
         status="queued",
         stage="queued",
         generation=generation,

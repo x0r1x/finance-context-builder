@@ -88,36 +88,34 @@ def test_post_under_held_shared_lock_keeps_layout(tmp_path: Path) -> None:
         assert json.loads(layout.read_bytes())
 
 
-def _wait_stage(dest: Path, stage: str) -> bool:
-    deadline = time.monotonic() + 60
+def _inside_layout_reuse(pause: Path) -> bool:
+    entered = Path(str(pause) + ".entered")
+    deadline = time.monotonic() + 30
     while time.monotonic() < deadline:
-        path = dest / "meta" / "meta.json"
-        if path.is_file():
-            try:
-                meta = json.loads(path.read_text(encoding="utf-8"))
-            except json.JSONDecodeError:
-                meta = None
-            running = (
-                isinstance(meta, dict)
-                and meta.get("stage") == stage
-                and meta.get("status") == "running"
-            )
-            if running:
-                return True
+        if entered.is_file():
+            with file_lock(entered, blocking=False) as free:
+                if not free:
+                    return True
         time.sleep(0.05)
     return False
 
 
+@pytest.mark.parametrize("stream", [False, True])
 def test_post_other_session_keeps_shared_layout(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, stream: bool,
 ) -> None:
     """Alpha is inside the layout-already-exists read. Beta's POST must not delete it."""
+    for flag in ("PARSE_STREAMING", "GRAPH_STREAM", "JSON_STREAM"):
+        monkeypatch.setenv(flag, str(stream))
     monkeypatch.setenv("SHARED_CACHE_BUSY_RETRY_SEC", "0.05")
     monkeypatch.setenv("SHARED_CACHE_BUSY_MAX_RETRIES", "400")
     root = tmp_path / "data"
     source = _xlsx(tmp_path / "reuse.xlsx")
     pause = tmp_path / "pause-layout"
-    with _session(root, "alpha") as alpha, _session(root, "beta") as beta:
+    with (
+        _session(root, "alpha") as alpha, _session(root, "beta") as beta,
+        _session(root, "reader") as reader,
+    ):
         created = _upload(alpha, source)
         assert created.status_code == 202
         job_id = created.json()["job_id"]
@@ -126,6 +124,19 @@ def test_post_other_session_keeps_shared_layout(
         # POST while that process is alive is treated as the same run.
         dest = root / "sessions" / "alpha" / "jobs" / job_id
         _wait_child_exit(dest)
+        assert _upload(reader, source).status_code == 202
+        assert _wait_for_terminal(reader, job_id)["status"] == "succeeded"
+        _wait_child_exit(root / "sessions" / "reader" / "jobs" / job_id)
+        _stop_workers(reader)
+        url = f"/v1/context-jobs/{job_id}/catalog"
+        baseline = reader.get(url)
+        pin = {"FCB-Publication": baseline.headers["FCB-Publication"]}
+
+        def check_reader():
+            assert reader.get(url, headers=pin).content == baseline.content
+            cached = {**pin, "If-None-Match": baseline.headers["etag"]}
+            assert reader.head(url, headers=cached).status_code == 304
+
         # The first worker copied its environ at start. Stop it so the reuse
         # POST starts a worker that can see the layout pause.
         _stop_workers(alpha)
@@ -147,10 +158,12 @@ def test_post_other_session_keeps_shared_layout(
         try:
             again = _upload(alpha, source)
             assert again.status_code == 202
-            assert _wait_stage(dest, "layout")
+            assert _inside_layout_reuse(pause)
+            check_reader()
             posted = _upload(beta, source)
             assert posted.status_code == 202
             assert layout.read_bytes() == layout_bytes
+            check_reader()
             # A fast rebuild could previously replace the shared file with
             # identical bytes before the sibling POST returned.
             assert layout.stat().st_ctime_ns == layout_stat.st_ctime_ns
@@ -161,3 +174,11 @@ def test_post_other_session_keeps_shared_layout(
         assert layout.read_bytes() == layout_bytes
         assert layout.stat().st_ctime_ns == layout_stat.st_ctime_ns
         assert (dest / "context" / "context.json").is_file()
+        check_reader()
+        # A genuine change to the shared file must still invalidate it.
+        layout.write_bytes(b"{}")
+        assert _upload(alpha, source).status_code == 202
+        assert _wait_for_terminal(alpha, job_id)["status"] == "succeeded"
+        assert layout.read_bytes() == layout_bytes
+        assert layout.stat().st_ctime_ns != layout_stat.st_ctime_ns
+        assert reader.get(url, headers=pin).status_code == 409

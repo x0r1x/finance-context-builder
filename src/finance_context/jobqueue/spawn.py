@@ -16,6 +16,7 @@ from pathlib import Path
 
 from finance_context.app.pipeline import SHARED_CACHE_BUSY_EXIT, run_queued_job
 from finance_context.jobqueue.parents import arm_child_death
+from finance_context.jobqueue.progress import bind_operation
 from finance_context.memory import cgroup_oom_kill_count, process_rss_bytes
 from finance_context.settings import Settings
 from finance_context.store.fs import write_json
@@ -50,6 +51,7 @@ def run_child(
     session_id: str,
     horse_pid: int,
     source_filename: str | None = None,
+    operation: str | None = None,
 ) -> None:
     """Hold the run lock, watch the horse, and run one book.
 
@@ -72,7 +74,8 @@ def run_child(
         # The horse can die while this call is blocked on the previous child.
         if os.getppid() != horse_pid:
             os._exit(1)
-        run_queued_job(data_dir, job_id, generation, session_id, source_filename)
+        with bind_operation(operation):
+            run_queued_job(data_dir, job_id, generation, session_id, source_filename)
     finally:
         fcntl.flock(handle.fileno(), fcntl.LOCK_UN)
         handle.close()

@@ -1,7 +1,9 @@
 from __future__ import annotations
 
-from contextlib import nullcontext
+from collections.abc import Iterator
+from contextlib import contextmanager, nullcontext
 from pathlib import Path
+from tempfile import TemporaryDirectory
 
 import pyarrow.parquet as pq
 
@@ -27,6 +29,7 @@ from finance_context.store.publication import (
     owns_publication,
     read_stamp,
 )
+from finance_context.store.read_view import InputChanged, open_inputs, read_path
 
 _PUBLISHED = (*CONTEXT, "context/context.md.renderer")
 _GRAPH = (*GRAPH, "graph-edges.json", "graph-dangling.json", "formulas.json")
@@ -144,6 +147,33 @@ def provenance(book: Path, settings: Settings, job_id: str) -> dict:
         "range_expand_cap": settings.range_expand_cap,
         "range_node_min_cells": settings.range_node_min_cells,
     }
+
+
+@contextmanager
+def projection_book(book: Path, inputs: dict) -> Iterator[Path]:
+    """Give graph and context readers one view of the verified layout inputs.
+
+    Readers use both Arrow and DuckDB, some opening the same table many
+    times. Private links to open descriptions preserve the selected files
+    across a directory exchange. Keep spill space on the book filesystem.
+    """
+    receipt = FileSnapshot(book / _LAYOUT_STAMP, tuple(inputs[_LAYOUT_STAMP]))
+    layout = read_stamp(receipt)
+    parts = []
+    for name in (*_INPUTS, LAYOUT):
+        selected = FileSnapshot.capture(book / name)
+        if not selected.identity or not selected.published(layout, book):
+            raise InputChanged(name)
+        if name in inputs and list(selected.identity) != inputs[name]:
+            raise InputChanged(name)
+        parts.append(selected)
+    with open_inputs(*parts), TemporaryDirectory(dir=book, prefix=".view-") as directory:
+        view = Path(directory)
+        for part in parts:
+            link = view / part.path.relative_to(book)
+            link.parent.mkdir(exist_ok=True)
+            link.symlink_to(read_path(part.path))
+        yield view
 
 
 def stale_artifacts(

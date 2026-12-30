@@ -6,7 +6,7 @@ import os
 import threading
 import time
 from collections.abc import Generator
-from contextlib import contextmanager
+from contextlib import ExitStack, contextmanager
 from pathlib import Path
 
 from finance_context.adapters.soffice import SofficeConverter
@@ -14,6 +14,7 @@ from finance_context.app.artifacts import (
     clear_downstream_artifacts,
     commit_layout,
     commit_parse,
+    projection_book,
     provenance,
     stale_artifacts,
 )
@@ -49,6 +50,7 @@ from finance_context.formulas.stage import EdgeCount, compile_workbook
 from finance_context.graph.stage import build_formula_graph
 from finance_context.graph.value_sources import value_sources
 from finance_context.jobqueue.progress import (
+    current_operation,
     emit_progress,
     enable_progress,
     progress_enabled,
@@ -171,6 +173,8 @@ class Pipeline:
                         # older writers. Check it first under the same lock.
                         if generation:
                             meta = read_stamp(dest_dir / "meta/meta.json")
+                            if current_operation() and meta.get("operation") != current_operation():
+                                raise _SupersededRun
                             if (_stored_generation(meta) or 0) > generation:
                                 raise _SupersededRun
                         invalidation = invalidate_for_run(
@@ -306,18 +310,20 @@ class Pipeline:
         token = bind_range_expand_cap(self.settings.range_expand_cap)
         node_token = bind_range_node_min_cells(self.settings.range_node_min_cells)
         try:
-            return self._run_loaded(
-                dest_dir,
-                rebuild=rebuild,
-                outputs=outputs,
-                compiled=compiled,
-                job_id=job_id,
-                source_filename=source_filename,
-                content_sha256=content_sha256,
-                progress=progress,
-                generation=generation,
-                shared_dir=book if book != dest_dir else None,
-            )
+            with ExitStack() as readers:
+                return self._run_loaded(
+                    dest_dir,
+                    readers=readers,
+                    rebuild=rebuild,
+                    outputs=outputs,
+                    compiled=compiled,
+                    job_id=job_id,
+                    source_filename=source_filename,
+                    content_sha256=content_sha256,
+                    progress=progress,
+                    generation=generation,
+                    shared_dir=book if book != dest_dir else None,
+                )
         finally:
             reset_range_node_min_cells(node_token)
             reset_range_expand_cap(token)
@@ -326,6 +332,7 @@ class Pipeline:
         self,
         dest_dir: Path,
         *,
+        readers: ExitStack,
         rebuild: str,
         outputs: dict,
         compiled: dict,
@@ -373,7 +380,7 @@ class Pipeline:
 
         def book_usage():
             if usage_box[0] is None:
-                usage_box[0] = usage_for_book(book)
+                usage_box[0] = usage_for_book(view)
             return usage_box[0]
 
         if rebuild == "parse":
@@ -418,7 +425,6 @@ class Pipeline:
                 compiled = identities(book, (COMPILE, *_COMPILE_SAVED))
         else:
             _stage_reused("compile", root=book, saved=_COMPILE_SAVED)
-            ir_cell_edges = _read_ir(book, count_cell_edges=self.settings.graph_stream)
             cell_count = _parquet_rows(book / "ir" / "cells.parquet")
             edge_count = _parquet_rows(book / "ir" / "edges.parquet")
         set_stage("layout")
@@ -437,11 +443,15 @@ class Pipeline:
                 commit_layout(book, self.settings)
         else:
             _stage_reused("layout", root=book, saved=_LAYOUT_SAVED)
+        inputs = provenance(book, self.settings, job_id)
+        view = readers.enter_context(projection_book(book, inputs))
+        if rebuild not in {"parse", "compile"}:
+            ir_cell_edges = _read_ir(view, count_cell_edges=self.settings.graph_stream)
+        if rebuild not in {"parse", "compile", "layout"}:
             _pause_layout_reuse()
             layout = Layout.model_validate_json(
-                (book / "layout" / "layout.json").read_text(encoding="utf-8")
+                (view / "layout" / "layout.json").read_bytes()
             )
-        inputs = provenance(book, self.settings, job_id)
         set_stage("relations")
         relation_profile: dict[str, int] = {}
         with _stage(
@@ -451,12 +461,12 @@ class Pipeline:
             counts=relation_profile,
             settings=self.settings,
         ):
-            relation_cells = load_relation_cells(book, layout)
+            relation_cells = load_relation_cells(view, layout)
             relations = formula_relations(layout, relation_cells)
             relation_profile["cells"] = relation_cells.count
             release_cell_asts(relation_cells)
         relation_cells = None
-        workbook_meta = json.loads((book / "raw" / "workbook.json").read_text(encoding="utf-8"))
+        workbook_meta = json.loads((view / "raw" / "workbook.json").read_bytes())
         status = _final_status()
         set_stage("graph", status="running")
         copy_sources: dict[str, str] = {}
@@ -482,17 +492,18 @@ class Pipeline:
                     job_id=job_id,
                     layout=layout_holder,
                     cell_edges=graph_edges,
-                    book_dir=book,
+                    book_dir=view,
                     settings=self.settings,
                     copy_sources=copy_sources,
                 )
             outputs.update(identities(dest_dir, GRAPH))
             layout = Layout.model_validate_json(
-                (book / "layout" / "layout.json").read_text(encoding="utf-8")
+                (view / "layout" / "layout.json").read_bytes()
             )
         else:
             _stage_reused("graph", root=dest_dir, saved=_GRAPH_SAVED)
-            payload = json.loads((dest_dir / "graph" / "graph.json").read_text(encoding="utf-8"))
+            graph_json = FileSnapshot(dest_dir / GRAPH[0], tuple(outputs[GRAPH[0]]))
+            payload = json.loads(graph_json.read_bytes())
             # Restore the selected edges, including self-copies deliberately
             # omitted from graph.json. An unselected IF branch is not a cycle.
             links = payload.get("links") or []
@@ -505,7 +516,7 @@ class Pipeline:
                 if link.get("formula") and not link.get("value_source_cell")
                 and link["cell"] in (link.get("refs") or ())
             )
-            for cell, ref in value_sources(book, self_refs, include_self=True).items():
+            for cell, ref in value_sources(view, self_refs, include_self=True).items():
                 if cell == ref:
                     copy_sources[cell] = cell
             unexpected = sum(
@@ -544,7 +555,7 @@ class Pipeline:
                 job_id=job_id,
                 workbook_meta=workbook_meta,
                 layout=layout,
-                book_dir=book,
+                book_dir=view,
                 relations=relations,
                 source_filename=source_filename,
                 content_sha256=content_sha256,
@@ -560,6 +571,8 @@ class Pipeline:
             # trims so those pages are not still resident.
             relations = layout = None
             del copy_sources
+        # Verify the still-open inputs before making a publication visible.
+        readers.close()
         outputs.update(identities(dest_dir, CONTEXT[:1]))
         set_stage("render", status="running")
         with _stage("render", root=dest_dir, saved=_RENDER_SAVED, settings=self.settings):
@@ -570,6 +583,7 @@ class Pipeline:
             raise ValueError("shared build changed during publication")
         release = commit_publication(
             dest_dir, book, job_id, inputs, outputs, generation, source_filename, session,
+            current_operation(),
         )
         _write_meta(
             dest_dir, session=session,
@@ -609,7 +623,7 @@ class Pipeline:
                     session_id=self.settings.session_id,
                     job_id=job_id,
                     event="stage_done",
-                    status=status,
+                    status="running",
                     stage=open_stage,
                     generation=generation,
                 )
@@ -829,8 +843,12 @@ def mark_job_failed(
     detail: str | None = None,
 ) -> None:
     dest.mkdir(parents=True, exist_ok=True)
+    failed: dict = {}
 
     def mutate(current: dict) -> dict:
+        nonlocal failed
+        if current_operation() and current.get("operation") != current_operation():
+            return current
         seen = _stored_generation(current)
         if seen is not None and seen != generation:
             return current
@@ -854,10 +872,13 @@ def mark_job_failed(
         return failed
 
     update_json(dest / "meta" / "meta.json", mutate)
-    _emit_failure(dest, job_id, error, generation)
+    if failed:
+        _emit_failure(dest, job_id, error, generation, failed.get("operation"))
 
 
-def _emit_failure(dest: Path, job_id: str, error: str, generation: int) -> None:
+def _emit_failure(
+    dest: Path, job_id: str, error: str, generation: int, operation: str | None,
+) -> None:
     session_id = job_session(dest)
     if session_id is None:
         return
@@ -870,6 +891,7 @@ def _emit_failure(dest: Path, job_id: str, error: str, generation: int) -> None:
         status="failed",
         stage="failed",
         generation=generation,
+        operation=operation,
         error=error,
     )
 
@@ -933,7 +955,11 @@ def _pause_layout_reuse() -> None:
     """Test seam: hold the layout-already-exists read until the pause file is gone."""
     if os.environ.get("FINANCE_CONTEXT_PAUSE_STAGE", "").strip() != "layout_reuse":
         return
-    _wait_for_pause_release()
+    marker = os.environ.get("FINANCE_CONTEXT_PAUSE_FILE", "").strip()
+    if marker:
+        # Distinguish the reuse barrier from an ordinary layout stage.
+        with file_lock(Path(marker + ".entered"), shared=True):
+            _wait_for_pause_release()
 
 
 def _install_stage_pause() -> None:
@@ -1112,6 +1138,8 @@ def _write_meta(dest_dir: Path, *, session: str | None, **fields: object) -> Non
         meta["mode"] = "export"
     else:
         meta["session"] = session
+        if operation := current_operation():
+            meta["operation"] = operation
         # Standalone exports keep deterministic metadata. Only session jobs
         # expose an independently restorable status and SSE record.
         if fields.get("release"):

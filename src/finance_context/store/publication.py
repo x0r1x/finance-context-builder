@@ -14,7 +14,7 @@ import pyarrow as pa
 import pyarrow.parquet as pq
 
 from finance_context.store.fs import file_lock, write_json
-from finance_context.store.paths import job_id_for, job_session
+from finance_context.store.paths import job_id_for, job_session, shared_book_dir
 from finance_context.store.read_view import identity, open_inputs, read_path, verify
 
 COMPILE = "ir/compile.json"
@@ -279,16 +279,26 @@ def unverified_conversion(dest: Path, book: Path) -> bool:
     # A B0 conversion may have been adopted by mtime. Even matching job IDs
     # in all four documents do not establish which XLS supplied their values.
     try:
+        verified = False
         for root in {dest, book}:
             if (root / "source.xls").exists() or (root / "source/conversion.json").exists():
                 return True
-            # After loss of source.xls a ZIP is an original only if its
-            # actual bytes identify this job. Display names can be arbitrary.
             zip_file = FileSnapshot.capture(root / "source/source.xlsx")
             if job_session(dest) and zip_file.identity and zip_file.identity[2]:
                 if job_id_for(zip_file.digest()) != dest.name:
                     return True
-        return _legacy_xls(FileSnapshot.capture(dest / CONTEXT[0]))
+                verified = True
+        # An old staged job can retain the original OLE digest and name
+        # even though every document was built from a different ZIP. Only
+        # an original identifying this job is evidence for a ZIP build.
+        if not verified and job_session(dest) and (
+            (dest / "owner.json").exists()
+            or (book / COMPILE).exists()
+            or (book / "raw/workbook.json").exists()
+            or "stages" in read_stamp(dest / "meta/meta.json")
+        ):
+            return True
+        return not verified and _legacy_xls(FileSnapshot.capture(dest / CONTEXT[0]))
     except (OSError, ValueError):
         return True
 
@@ -298,7 +308,9 @@ def _legacy_documents(dest: Path, parts: tuple[FileSnapshot, ...]) -> bool:
     if job_session(dest) is None:
         # Direct trace_graph callers may have just an IR in an arbitrary path.
         return "stages" not in meta
-    if meta.get("job_id", dest.name) != dest.name:
+    if meta.get("job_id", dest.name) != dest.name or any(
+        key in meta for key in ("release", "session", "operation", "mode")
+    ):
         return False
     context = FileSnapshot.capture(dest / CONTEXT[0])
     graph = FileSnapshot.capture(dest / GRAPH[0])
@@ -307,10 +319,20 @@ def _legacy_documents(dest: Path, parts: tuple[FileSnapshot, ...]) -> bool:
         # when meta.json was lost too. Older pipelines had stages but no tag.
         index = FileSnapshot.capture(dest / "graph/index.parquet")
         if index.identity:
+            # Restoring a pre-marker index cannot erase newer receipts.
             if _schema(index) is not None:
                 return False
+            edges = FileSnapshot.capture(dest / "graph/edges.parquet")
+            if index._revision.exists() or (edges.identity and _schema(edges) is not None):
+                # A pre-marker document-only restore may have lost every
+                # pipeline record. Never let an old index bypass a live IR.
+                book = shared_book_dir(dest.parents[3], dest.name)
+                if meta or (dest / "owner.json").exists() or any(
+                    (root / COMPILE).exists() for root in (dest, book)
+                ):
+                    return False
         elif (
-            "stages" in meta or "release" in meta or meta.get("mode") == "export"
+            "stages" in meta
             or (dest / "owner.json").exists()
             or index._revision.exists()
             or (
@@ -409,6 +431,7 @@ def owns_publication(dest: Path, stamp: dict, *, export: bool = False) -> bool:
 
 def job_matches(
     dest: Path, meta: dict, *, export: bool = False, for_rebuild: bool = False,
+    marker: FileSnapshot | None = None,
 ) -> bool:
     """A lost output invalidates visibility, but not its owner's stage map."""
     session = not export and job_session(dest) is not None
@@ -420,12 +443,18 @@ def job_matches(
         return False
     if meta.get("status") not in {"succeeded", "degraded", "needs_input"}:
         return True
-    marker = dest / PUBLICATION
-    if not marker.exists():
+    marker = marker or FileSnapshot.capture(dest / PUBLICATION)
+    if not marker.identity:
         # Old standalone exports also omitted the random release for
         # reproducibility. They are never evidence of a completed session.
-        return "release" not in meta and "stages" not in meta
-    stamp = read_stamp(FileSnapshot.capture(marker))
+        if session and ("source_filename" in meta or "content_sha256" in meta) and (
+            "generation" in meta or "publisher" in meta
+        ):
+            return False
+        return not any(
+            k in meta for k in ("release", "stages", "session", "operation", "mode", "build_commit")
+        )
+    stamp = read_stamp(marker)
     if session:
         if not meta.get("release") or stamp.get("release") != meta.get("release"):
             return False
@@ -434,10 +463,41 @@ def job_matches(
     return (
         owns_publication(dest, stamp, export=export)
         and (for_rebuild or FileSnapshot.capture(dest / CONTEXT[0]).published(stamp, dest))
+        and stamp.get("operation") == meta.get("operation")
         and stamp.get("generation") == meta.get("generation")
         and stamp.get("source_filename") == meta.get("source_filename")
         and meta.get("content_sha256") in (None, stamp.get("source_sha256"))
     )
+
+
+def release_inputs(
+    dest: Path, book: Path, stamp: dict,
+) -> tuple[dict[Path, FileSnapshot], bool]:
+    """The same set must back a completed status and a pinnable response.
+
+    Keep the selection even when incomplete. Independent unpinned reads
+    can still prove their own inputs. A repair can use the owner's stage map.
+    """
+    shared = (COMPILE, LAYOUT, *SHARED)
+    roots = ((dest, GRAPH + CONTEXT), (book, shared))
+    parts = {
+        root / name: FileSnapshot.capture(root / name)
+        for root, names in roots for name in names
+    }
+    parts[book / STOPS] = FileSnapshot.capture(book / STOPS)
+    ready = (
+        stamp.get("job_id") == dest.name
+        and all(parts[root / n].published(stamp, root) for root, names in roots for n in names)
+        and valid_stops(parts[book / COMPILE], parts[book / STOPS])
+    )
+    return parts, ready
+
+
+def _ready_record(dest: Path, marker: FileSnapshot) -> bool:
+    stamp = read_stamp(marker)
+    book = dest if stamp.get("colocated") else shared_book_dir(dest.parents[3], dest.name)
+    parts, ready = release_inputs(dest, book, stamp)
+    return ready and all(FileSnapshot.capture(path) == part for path, part in parts.items())
 
 
 def read_job_record(dest: Path, *, for_rebuild: bool = False) -> dict | None:
@@ -451,7 +511,12 @@ def read_job_record(dest: Path, *, for_rebuild: bool = False) -> dict | None:
         if (
             meta and meta.get("job_id", dest.name) == dest.name
             and meta.get("mode") != "export"
-            and job_matches(dest, meta, for_rebuild=for_rebuild)
+            and job_matches(dest, meta, for_rebuild=for_rebuild, marker=marker)
+            and (
+                for_rebuild or not marker.identity or job_session(dest) is None
+                or meta.get("status") not in {"succeeded", "degraded", "needs_input"}
+                or _ready_record(dest, marker)
+            )
             and FileSnapshot.capture(record.path) == record
             and FileSnapshot.capture(marker.path) == marker
         ):
@@ -498,6 +563,7 @@ SHARED = ("ir/cells.parquet", "ir/cell_edges.parquet", PRESENCE)
 def commit_publication(
     dest: Path, book: Path, job_id: str, provenance: dict, outputs: dict,
     generation: int, source_filename: str | None, session: str | None,
+    operation: str | None = None,
 ) -> str:
     # compile.json is replaced last by compile_workbook. Its file identity
     # changes even across two runs with identical schemas and edge counts.
@@ -514,6 +580,8 @@ def commit_publication(
     parts["release"] = uuid4().hex
     parts["job_id"] = job_id
     parts["session"] = session
+    if operation:
+        parts["operation"] = operation
     parts["colocated"] = book == dest
     parts["projection_version"] = PROJECTION_VERSION
     for root, names in ((book, SHARED), (dest, GRAPH + CONTEXT)):

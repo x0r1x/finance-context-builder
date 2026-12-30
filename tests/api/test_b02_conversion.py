@@ -204,12 +204,18 @@ def test_legacy_conversion_without_original_or_extension(tmp_path, models, strea
         for name in ("context.json", "context.md"):
             p = dest / "context" / name
             p.write_bytes(p.read_bytes().replace(b"331", b"997"))
+        index = dest / "graph/index.parquet"
+        legacy_index = pq.read_table(index).replace_schema_metadata(None)
         for part in ("meta/publication.json", "meta/meta.json", "graph/index.parquet"):
             (dest / part).unlink()
         (book / CONVERSION).unlink()
         shutil.copyfile(b.with_suffix(".xlsx"), book / SOURCE)
         (book / "source.xls").unlink()
-        assert api.get(url + "context.json").status_code == 409
-        _unavailable(api, url + "catalog", {"If-None-Match": "*"})
+        for lost in (False, True):
+            if lost:
+                (book / SOURCE).unlink()
+                pq.write_table(legacy_index, index)
+            assert api.get(url + "context.json").status_code == 409
+            _unavailable(api, url + "catalog", {"If-None-Match": "*"})
         cli.build(renamed, data_dir=root)
         assert api.get(url + "observations?q=Долг").json()["observations"][0]["value"] == "331"

@@ -9,7 +9,8 @@ from __future__ import annotations
 import logging
 import queue
 import threading
-from collections.abc import Mapping
+from collections.abc import Iterator, Mapping
+from contextlib import contextmanager
 from contextvars import ContextVar
 from datetime import UTC, datetime
 from typing import Any
@@ -26,9 +27,24 @@ _LOGGER = logging.getLogger("finance_context.jobqueue")
 TERMINAL_EVENTS = frozenset({"succeeded", "failed", "queue_lost"})
 TERMINAL_STATUSES = frozenset({"succeeded", "failed", "degraded", "needs_input"})
 
+_operation: ContextVar[str | None] = ContextVar("job_operation", default=None)
 _progress_enabled: ContextVar[bool] = ContextVar("finance_context_job_events", default=False)
 _publishers: dict[str, ProgressPublisher] = {}
 _publishers_lock = threading.Lock()
+
+
+def current_operation() -> str | None:
+    return _operation.get()
+
+
+@contextmanager
+def bind_operation(operation: str | None) -> Iterator[None]:
+    """Carry the POST claim into events before they enter the writer thread."""
+    token = _operation.set(operation)
+    try:
+        yield
+    finally:
+        _operation.reset(token)
 
 
 def progress_enabled() -> bool:
@@ -130,6 +146,8 @@ class ProgressPublisher:
 
 def emit_progress(settings: Settings, **fields: object) -> None:
     """Queue one event. Returns immediately. Redis errors never escape."""
+    if operation := current_operation():
+        fields.setdefault("operation", operation)
     _publisher_for(settings).emit(**fields)
 
 
@@ -189,6 +207,7 @@ def _client_for(settings: Settings) -> Redis:
 def _stream_fields(fields: Mapping[str, object]) -> dict[str, str]:
     error = fields.get("error")
     return {
+        **({"operation": str(fields["operation"])} if fields.get("operation") else {}),
         "event": str(fields.get("event") or ""),
         "job_id": str(fields["job_id"]),
         "status": str(fields.get("status") or ""),
