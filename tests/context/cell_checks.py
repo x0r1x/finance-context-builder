@@ -5,8 +5,9 @@ from decimal import Decimal, localcontext
 
 from tests.context.cell_dependencies import check_ast, check_paths, check_precedents
 from tests.context.cell_document import markdown_tables as markdown_tables
-from tests.context.cell_expression import parse
-from tests.context.cell_oracle import Axis, Point, address, column, row_formula
+from tests.context.cell_expression import parse, same_tree
+from tests.context.cell_oracle import Axis, Point, column, row_formula
+from tests.context.cell_physics import check_storage
 from tests.context.cell_publication import Publication
 
 from finance_context.models.context import ContextDocument
@@ -23,23 +24,16 @@ def unique(items, key):
 
 
 def check_cells(book):
-    for layer, stage in (("raw", book.raw), ("IR", book.ir), ("index", book.index)):
-        assert stage.keys() == book.source.keys()
-        for key, src in book.source.items():
-            cell = stage[key]
-            assert (cell["sheet"], cell["addr"]) == key
-            if stage is book.index:
-                assert cell["node_id"] == "!".join(key)
-                assert cell["node_type"] == ("calculated" if src.formula else "input")
-                continue
-            assert address(cell["col"], cell["row"]) == key[1], key
-            assert cell["cache_type"] == (src.type if src.value is not None else None), key
-            book.compare(layer + " cached_value", key, src.value, cell["cached_value"])
-            book.compare(layer + " formula_raw", key, src.formula, cell["formula_raw"])
-            book.compare(layer + " number_format", key, src.number_format, cell["number_format"])
-            if stage is book.ir:
-                book.check_template("IR template", key, cell["formula_template"])
-                check_ast(book, key, cell)
+    check_storage(book.truth.physics, book.workbook, book.presence, book.raw, book.ir)
+    assert book.index.keys() == book.source.keys(), "index addresses"
+    for key, src in book.source.items():
+        node = book.index[key]
+        book.compare("index address", key, key, (node["sheet"], node["addr"]))
+        book.compare("index id", key, "!".join(key), node["node_id"])
+        kind = "calculated" if src.formula else "input"
+        book.compare("index type", key, kind, node["node_type"])
+        book.check_template("IR template", key, book.ir[key]["formula_template"])
+        check_ast(book, key, book.ir[key])
 
     links = unique(book.links, lambda link: link["cell"])
     assert links.keys() == {"!".join(k) for k, src in book.source.items() if src.formula}
@@ -125,19 +119,24 @@ def markdown_row(points, owner, *, missing_unit=False):
 
 def check_relations(book, axis, axis_id, tables):
     """The direct-copy rows in these grids have one physical alias per owner."""
-    aliases = set()
+    aliases = {}
     for e in book.truth.inputs:
         if e.source[0] != axis.sheet or book.truth.formulas[e.source]["op"] != "ref":
             continue
         src, dst = book.index[e.source], book.index[e.target]
         if any(p.axis == axis and p.addr == e.source[1] for p in book.expected):
-            aliases.add(("alias", src["row_key"], dst["row_key"], ""))
+            aliases["alias", src["row_key"], dst["row_key"], ""] = e.source
     block, = (b for b in book.context["blocks"] if b["axis_ids"] == [axis_id])
     relations = Counter((
         r["kind"], r["source_row_key"], r.get("target_row_key") or "",
         ", ".join(r.get("member_row_keys", [])),
     ) for r in block["relations"])
-    assert relations == Counter(aliases), ("Context Relations", axis, aliases, relations)
+    assert relations == Counter(aliases.keys()), ("Context Relations", axis, aliases, relations)
+    for relation in block["relations"]:
+        identity = relation["kind"], relation["source_row_key"], relation["target_row_key"], ""
+        book.check_template(
+            "Context Relations evidence", aliases[identity], relation.get("evidence")
+        )
     assert len(tables) == 1 + bool(aliases), ("Markdown header or extra table", axis)
     if aliases:
         header, *rows = tables[1]
@@ -153,7 +152,9 @@ def check_summary(layer, point, expected, actual):
         tree = parse(point.addr, actual, template=True)
     except (AssertionError, ValueError) as exc:
         raise AssertionError((layer, key, expected, actual)) from exc
-    assert tree == parse(point.addr, expected, template=True), (layer, key, expected, actual)
+    assert same_tree(parse(point.addr, expected, template=True), tree), (
+        layer, key, expected, actual,
+    )
 
 
 def check_markdown(book, ids, *, text=None, missing_units=()):
@@ -164,8 +165,11 @@ def check_markdown(book, ids, *, text=None, missing_units=()):
         rendered = render_markdown(ContextDocument.model_validate(book.context))
         if rendered != text:
             check_markdown(book, ids, text=rendered, missing_units=missing_units)
-    sections = markdown_tables(text)
     headings = {a: f"{a.sheet} / `{axis_id}`" for a, axis_id in ids.items()}
+    relations = {heading for a, heading in headings.items() if any(
+        b["relations"] for b in book.context["blocks"] if b["axis_ids"] == [ids[a]]
+    )}
+    sections = markdown_tables(text, relations=relations)
     if book.context["warnings"]:
         assert sections.pop("Warnings", None) == [], "Markdown warnings"
     assert sections.keys() == {"Axes", *headings.values()}, ("Markdown sections", sections.keys())

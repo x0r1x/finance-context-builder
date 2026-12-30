@@ -14,6 +14,23 @@ _RC = re.compile(r"R(\[-?\d+\]|[1-9]\d*)C(\[-?\d+\]|[1-9]\d*)", re.I)
 _BINARY = {"&": 1, "+": 2, "-": 2, "*": 3, "/": 3, "^": 4}
 
 
+def same_tree(expected, actual):
+    """An AST number may serialize as 1 or 1.0. JSON true is a different type."""
+    if isinstance(expected, Decimal) and type(actual) is int:
+        return expected == Decimal(actual)
+    if type(expected) is not type(actual):
+        return False
+    if isinstance(expected, dict):
+        return expected.keys() == actual.keys() and all(
+            same_tree(value, actual[k]) for k, value in expected.items()
+        )
+    if isinstance(expected, (list, tuple)):
+        return len(expected) == len(actual) and all(
+            same_tree(a, b) for a, b in zip(expected, actual, strict=True)
+        )
+    return expected == actual
+
+
 class _Expression:
     def __init__(self, addr, text, template):
         self.origin = xl_cell_to_rowcol(addr)

@@ -5,6 +5,7 @@ Use the unmodified publication, never the positive copy from the mutation tests.
 
 import pytest
 from tests.context.cell_checks import check_complete, markdown_tables
+from tests.context.cell_dependencies import formula_class, physical_edges, stop_reason, walk
 from tests.context.cell_publication import publish
 
 
@@ -71,12 +72,15 @@ def test_numeric_exponent_is_not_a_period_reference(tmp_path, stream):
     check_complete(book)
     graph = {link["cell"]: link for link in book.links}
     readings = {o["source"]["cell"]: o for o in book.full["observations"]}
+    points = {(p.axis.sheet, p.addr): p for p in book.expected}
     for addr in ("P14", "O14"):
         key = "Rates", addr
         link = graph["!".join(key)]
         assert not link["refs"]
         actual = link["formula_class"], readings[addr]["formula"]["class"]
-        book.compare("graph and Observations class", key, ("hardcoded", "hardcoded"), actual)
+        expected = formula_class(book.truth, key, points)
+        assert expected == "hardcoded", key
+        book.compare("graph and Observations class", key, (expected, expected), actual)
 
 
 @pytest.mark.parametrize("stream", [False, True])
@@ -84,11 +88,17 @@ def test_shared_input_does_not_establish_a_cycle(tmp_path, stream):
     """Trace. The two paths of this acyclic diamond share a leaf."""
     book = publish(tmp_path, stream, "meter")
     check_complete(book)
+    edges = physical_edges(book.truth)
+    errors = []
     for key, direction in ((("Узел", "AC16"), "precedents"), (("Узел", "AC13"), "dependents")):
-        walked = book.walks[key, direction, 3]
-        assert walked["stopped"] != "cycle", (
-            book.provenance, "Trace", key, direction, "expected DAG", walked["stopped"],
-        )
+        request = key, direction, 3
+        levels, reached = walk(edges, *request)
+        expected = stop_reason(book.truth, request, levels, reached, edges)
+        assert expected in {"input", "complete"}
+        actual = book.walks[request]["stopped"]
+        if actual != expected:
+            errors.append((book.provenance, "Trace", key, direction, expected, actual))
+    assert not errors, errors
 
 
 @pytest.mark.parametrize("stream", [False, True])

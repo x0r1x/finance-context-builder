@@ -5,12 +5,12 @@ from dataclasses import dataclass
 from datetime import datetime
 from decimal import Decimal, localcontext
 from io import BytesIO
-from xml.etree import ElementTree as ET
-from zipfile import ZipFile
 
 import xlsxwriter
 from tests.context.cell_expression import formula_template as formula_template
 from tests.context.cell_expression import parse, references
+from tests.context.cell_physics import Cell, Key, Physics, read_physics
+from tests.context.cell_physics import read_cells as read_cells
 from xlsxwriter.utility import xl_cell_to_rowcol, xl_col_to_name
 
 
@@ -45,44 +45,6 @@ def workbook() -> bytes:
         for col, cache in zip("CDE", [12, 0, ""], strict=True):
             depot.write_formula(f"{col}5", "=6+6", None, cache)
     return data.getvalue()
-
-
-@dataclass(frozen=True)
-class Cell:
-    type: str
-    value: str | None
-    formula: str | None = None
-    number_format: str | None = None
-
-
-def read_cells(data: bytes) -> dict[tuple[str, str], Cell]:
-    """Read the OOXML subset written above. Keep cache text, even for stale formulae."""
-    cells = {}
-    with ZipFile(BytesIO(data)) as archive:
-        def xml(part):
-            return ET.fromstring(archive.read("xl/" + part))
-
-        targets = {r.get("Id"): r.attrib["Target"] for r in xml("_rels/workbook.xml.rels")}
-        strings = [
-            "".join(t.text or "" for t in item.iterfind(".//{*}t"))
-            for item in xml("sharedStrings.xml")
-        ]
-        styles = xml("styles.xml")
-        formats = {"0": None}
-        for fmt in styles.findall("{*}numFmts/{*}numFmt"):
-            formats[fmt.attrib["numFmtId"]] = fmt.attrib["formatCode"]
-        xfs = [formats[xf.attrib["numFmtId"]] for xf in styles.findall("{*}cellXfs/{*}xf")]
-        for sheet in xml("workbook.xml").findall("{*}sheets/{*}sheet"):
-            rel = next(v for k, v in sheet.items() if k.endswith("}id"))
-            for c in xml(targets[rel]).iterfind(".//{*}c"):
-                key = sheet.attrib["name"], c.attrib["r"]
-                assert key not in cells, key
-                kind = c.get("t", "n")
-                value = c.findtext("{*}v") or None
-                if kind == "s":
-                    value = strings[int(value)]
-                cells[key] = Cell(kind, value, c.findtext("{*}f"), xfs[int(c.get("s", "0"))])
-    return cells
 
 
 @dataclass(frozen=True)
@@ -597,9 +559,6 @@ def row_formula(points):
     return winner, [cell for cell, template in formulas if template != winner][:8]
 
 
-type Key = tuple[str, str]
-
-
 @dataclass(frozen=True)
 class Input:
     source: Key
@@ -616,7 +575,8 @@ class Input:
 class Expectations:
     """All physical claims exist before any product code reads the file."""
 
-    cells: dict[tuple[str, str], Cell]
+    physics: Physics
+    cells: dict[Key, Cell]
     points: tuple[Point, ...]
     formulas: dict[Key, dict]
     inputs: tuple[Input, ...]
@@ -633,7 +593,8 @@ class Expectations:
 
     @classmethod
     def from_xlsx(cls, data, annotations):
-        cells = read_cells(data)
+        physics = read_physics(data)
+        cells = physics.cells
         formulas = {}
         for key, cell in cells.items():
             if cell.formula is not None:
@@ -648,4 +609,5 @@ class Expectations:
                 target = sheet, address(operand["col"], operand["row"])
                 assert target in cells, ("unknown physical input", key, target)
                 inputs.append(Input(key, target, operand["abs_col"], operand["abs_row"]))
-        return cls(cells, tuple(expected_points(cells, annotations)), formulas, tuple(inputs))
+        points = tuple(expected_points(cells, annotations))
+        return cls(physics, cells, points, formulas, tuple(inputs))

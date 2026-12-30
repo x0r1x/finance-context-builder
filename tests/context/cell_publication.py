@@ -9,7 +9,7 @@ from pathlib import Path
 
 import pyarrow.parquet as pq
 from fastapi.testclient import TestClient
-from tests.context.cell_expression import parse
+from tests.context.cell_expression import parse, same_tree
 from tests.context.cell_oracle import Expectations, sample
 
 from finance_context.api.app import create_app
@@ -31,6 +31,8 @@ def by_address(path):
 @dataclass
 class Publication:
     truth: Expectations
+    workbook: dict
+    presence: list[dict]
     raw: dict
     ir: dict
     layout: dict
@@ -45,6 +47,7 @@ class Publication:
     full_query: dict
     batches: list[tuple[dict, dict]]
     markdown: str
+    graph: dict
     links: list[dict]
     ir_edges: list[dict]
     cell_edges: list[dict]
@@ -78,7 +81,7 @@ class Publication:
         return control
 
     def compare(self, layer, key, expected, actual):
-        if expected != actual:
+        if not same_tree(expected, actual):
             raise AssertionError(
                 f"{self.provenance} {layer} {'!'.join(key)} "
                 f"expected={expected!r} actual={actual!r}"
@@ -110,12 +113,7 @@ def publication_settings(root, session, stream):
     )
 
 
-def publish(
-    root: Path, stream: bool, name: str = "original", session: str | None = None,
-) -> Publication:
-    data, rows = sample(name)
-    truth = Expectations.from_xlsx(data, rows)
-    expected = truth.points
+def build_artifacts(root, stream, data, session):
     job = sha256(data).hexdigest()
     print(f"XLSX sha256={job} stream={stream}")
     session = session if session is not None else os.getenv("SESSION_ID", "local")
@@ -129,6 +127,16 @@ def publish(
         dest, job_id=job, source_filename="cell-evidence.xlsx", content_sha256=job,
         shared_dir=shared,
     )
+    return settings, job, dest, shared
+
+
+def publish(
+    root: Path, stream: bool, name: str = "original", session: str | None = None,
+) -> Publication:
+    data, rows = sample(name)
+    truth = Expectations.from_xlsx(data, rows)
+    expected = truth.points
+    settings, job, dest, shared = build_artifacts(root, stream, data, session)
     context = json.loads((dest / "context/context.json").read_bytes())
     graph = json.loads((dest / "graph/graph.json").read_bytes())
     with TestClient(create_app(settings)) as client:
@@ -200,6 +208,8 @@ def publish(
     )
     return Publication(
         truth=truth,
+        workbook=json.loads((shared / "raw/workbook.json").read_bytes()),
+        presence=pq.read_table(shared / "raw/cell_presence.parquet").to_pylist(),
         raw=by_address(shared / "raw/cells.parquet"),
         ir=by_address(shared / "ir/cells.parquet"),
         layout=json.loads((shared / "layout/layout.json").read_bytes()),
@@ -214,6 +224,7 @@ def publish(
         full_query=full_query,
         batches=batches,
         markdown=markdown.text,
+        graph=graph,
         links=graph["links"],
         ir_edges=pq.read_table(shared / "ir/edges.parquet").to_pylist(),
         cell_edges=pq.read_table(shared / "ir/cell_edges.parquet").to_pylist(),

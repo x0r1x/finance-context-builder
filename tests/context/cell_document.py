@@ -55,7 +55,8 @@ def project(node, inherited=True):
             if child.text or child.tag == "br":
                 child.tail = " " + (child.tail or "")
             child.drop_tree()
-    return visible or bool(len(node))
+    # A visible but empty span cannot reveal the invisible table around it.
+    return visible or bool(node.text_content().strip())
 
 
 def visible_document(tokens, parser):
@@ -87,20 +88,57 @@ def pieces(node, *, outside=False):
         yield "\n"
 
 
-def markdown_tables(text):
+_ADDRESS = re.compile(
+    r"(?:\[[^\[\]\n]+!\$?[A-Za-z]{1,3}\$?[1-9]\d*\]|"
+    r"(?<!\w)[\w.]+!\$?[A-Za-z]{1,3}\$?[1-9]\d*\b)"
+)
+_AMOUNT = re.compile(r"(?<!\w)(?:[-+−]?\d+(?:[.,]\d+)?%?|empty)(?!\w)")
+_LITERAL_EXAMPLE = re.compile(r"<([a-z][\w-]*)\b[^>]*>.*?</\1\s*>", re.I)
+
+
+def orphan(line):
+    # Escaped tags survive as literal text. Actual tags have already become DOM nodes.
+    line = _LITERAL_EXAMPLE.sub("", line)
+    if line.lstrip().startswith("|"):
+        return True
+    if any(_AMOUNT.fullmatch(field.strip()) for field in line.split("|")[1:]):
+        return True
+    # Allow captions and address mentions. A value with its citation is another fact,
+    # even after a label or inside a raw HTML block without Markdown source positions.
+    for address in _ADDRESS.finditer(line):
+        before = line[:address.start()].rstrip(" :=—|")
+        after = line[address.end():].lstrip(" :=—|")
+        if address[0].startswith("[") and ("|" in before or _AMOUNT.search(before)):
+            return True
+        if _AMOUNT.match(after) or any(m.end() == len(before) for m in _AMOUNT.finditer(before)):
+            return True
+    return False
+
+
+def markdown_tables(text, *, relations=None, bullets=None):
     parser = MarkdownIt().enable("table")
     tokens = parser.parse(text)
     root = visible_document(tokens, parser)
+    if bullets is not None:
+        bullets.extend("".join(pieces(item)).strip() for item in root.iter("li"))
     lines = text.splitlines()
     sections = {}
     section = None
     # Raw HTML blocks, tails and generated paragraphs are all visible to the reader.
     for line in "".join(pieces(root, outside=True)).splitlines():
-        assert not re.search(r"^\s*\||(?:\||^\s*[-+\d]).*\[[^]]+![A-Za-z]+\d+\]", line), (
-            "Markdown header or orphan row",
-            line,
-        )
-    for node in root.iter("h2", "table"):
+        assert not orphan(line), ("Markdown header or orphan row", line)
+    captions = set()
+    for node in root.iter("h2", "p", "table"):
+        if node.tag == "p":
+            caption = "".join(pieces(node, outside=True)).strip()
+            if relations is not None and caption == "Relations:":
+                assert section in relations and section not in captions, (
+                    "Markdown Relations",
+                    section,
+                )
+                assert len(sections[section]) == 1, ("Markdown Relations order", section)
+                captions.add(section)
+            continue
         source = node.get("data-md-token")
         if node.tag == "h2":
             assert source is not None, "extra Markdown section"
@@ -134,4 +172,6 @@ def markdown_tables(text):
                 line,
             )
         sections[section].append(table)
+    if relations is not None:
+        assert captions == relations, ("Markdown Relations captions", relations, captions)
     return sections

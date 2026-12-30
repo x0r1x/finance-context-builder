@@ -105,19 +105,26 @@ def test_transfer_visibility_relations_and_duplicate(meter):
 
 
 @pytest.mark.parametrize("stream", [False, True])
-@pytest.mark.parametrize("case", ["line", "table", "row"])
+@pytest.mark.parametrize("case", ["line", "table", "row", "caption", "empty"])
 def test_corrupt_renderer_and_http_agree(tmp_path, stream, case, monkeypatch):
     from finance_context.render import markdown
 
     original = markdown._row_line
-    false = "999 [Fleet!AA6]"
+    false = "876 [Fleet!AA6]" if case == "caption" else "999 [Fleet!AA6]"
 
     def changed(*args, **kwargs):
         line = original(*args, **kwargs)
         if case == "line":
             return line.replace("17 [Fleet!AA6]", "1<br>7 [Fleet!AA6]")
         if "[Fleet!AH11]" in line:
-            if case == "table":
+            if case == "caption":
+                line += f"\n\n<div>Energy <b>{false}</b></div>"
+            elif case == "empty":
+                line += (
+                    '\n\n<div style="visibility:hidden"><table><tr><td>'
+                    f'{false}<span style="visibility:visible"></span></td></tr></table></div>'
+                )
+            elif case == "table":
                 line += (
                     '\n\n<div style="visibility:hidden"><section>'
                     f'<table style="visibility:visible"><tr><td>{false}</td></tr>'
@@ -131,6 +138,9 @@ def test_corrupt_renderer_and_http_agree(tmp_path, stream, case, monkeypatch):
     book = publish(tmp_path, stream, "varied")
     assert ("1<br>7" if case == "line" else false) in book.markdown
     assert book.source["Fleet", "AA6"].value == "17"
+    if case == "empty":
+        check_complete(book)
+        return
     with pytest.raises(AssertionError, match="Markdown"):
         check_complete(book)
 
@@ -338,4 +348,61 @@ def test_replaced_edge_reaches_http(meter, tmp_path):
                 check_precedents(book, [item], depth, owners)
     book.graph_edges = pq.read_table(path).to_pylist()
     with pytest.raises(AssertionError, match="graph edges.*AC16"):
+        check_complete(book)
+
+
+def test_empty_visible_descendant(meter):
+    _, _, book = meter
+    ids = check_axes(book, {p.axis for p in book.expected})
+    hidden = (
+        '<div style="visibility:hidden"><table><tr><td>923'
+        '<span style="visibility:visible"></span></td></tr></table></div>'
+    )
+    check_markdown(book, ids, text=book.markdown + "\n\n" + hidden)
+
+
+@pytest.mark.parametrize("change", ["typed", "evidence", "class", "stop", "members", "count",
+                                    "hidden", "caption"])
+def test_independent_claims(meter, change):
+    import json
+
+    _, _, positive = meter
+    book = deepcopy(positive)
+    key = "Meter", "AE14"
+    request = (("Узел", "AC16"), "precedents", 3)
+    if change == "typed":
+        tree = json.loads(book.ir[key]["ast_json"])
+        tree["right"]["value"] = True
+        book.ir[key]["ast_json"] = json.dumps(tree)
+    elif change == "evidence":
+        block = next(b for b in book.context["blocks"] if b["sheet"] == "Узел")
+        block["relations"][0]["evidence"] = "=R[-7]C[0]"
+    elif change == "class":
+        for link in book.links:
+            if link["cell"] == "Узел!AC16":
+                link["formula_class"] = "hardcoded"
+        book.graph_markdown = book.graph_markdown.replace("aggregation", "hardcoded")
+        deep = [doc for batches in book.deep.values() for _, doc in batches]
+        for doc in (book.direct, book.full, book.limited, *deep):
+            for item in doc["observations"]:
+                if item["source"]["cell"] == "AC16":
+                    item["formula"]["class"] = "hardcoded"
+    elif change == "stop":
+        doc = book.walks[request]
+        book.trace_markdown[request] = book.trace_markdown[request].replace(doc["stopped"], "empty")
+        doc["stopped"] = "empty"
+    elif change == "members":
+        book.walks[request]["edges"][0].update(members_total=77, members_shown=1)
+    elif change == "count":
+        book.graph["edges"] += 1
+        book.context["graph"]["edges"] += 1
+        book.graph_markdown = book.graph_markdown.replace("- Edges: 5", "- Edges: 6")
+    elif change == "hidden":
+        book.raw[key]["hidden"] = book.ir[key]["hidden"] = True
+    else:
+        ids = check_axes(book, {p.axis for p in book.expected})
+        with pytest.raises(AssertionError, match="Markdown"):
+            check_markdown(book, ids, text=book.markdown + "\n\n<div>Расход 876 [Узел!AC16]</div>")
+        return
+    with pytest.raises(AssertionError):
         check_complete(book)
