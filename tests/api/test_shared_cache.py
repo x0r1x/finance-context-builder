@@ -133,6 +133,7 @@ def test_post_other_session_keeps_shared_layout(
         book = root / "shared" / "books" / job_id
         layout = book / "layout" / "layout.json"
         layout_bytes = layout.read_bytes()
+        layout_stat = layout.stat()
         for name in (
             "context/context.json",
             "context/context.md",
@@ -150,9 +151,13 @@ def test_post_other_session_keeps_shared_layout(
             posted = _upload(beta, source)
             assert posted.status_code == 202
             assert layout.read_bytes() == layout_bytes
+            # A fast rebuild could previously replace the shared file with
+            # identical bytes before the sibling POST returned.
+            assert layout.stat().st_ctime_ns == layout_stat.st_ctime_ns
         finally:
             pause.unlink(missing_ok=True)
         assert _wait_for_terminal(alpha, job_id)["status"] == "succeeded"
         assert _wait_for_terminal(beta, job_id)["status"] == "succeeded"
         assert layout.read_bytes() == layout_bytes
+        assert layout.stat().st_ctime_ns == layout_stat.st_ctime_ns
         assert (dest / "context" / "context.json").is_file()

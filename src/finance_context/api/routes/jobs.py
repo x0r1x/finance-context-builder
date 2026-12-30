@@ -633,7 +633,11 @@ def _enqueue_or_reuse(
     # Physical damage is evaluated again under the book lock. Do not
     # force a second shared compile if another session has repaired it.
     shared.mkdir(parents=True, exist_ok=True)
-    stale = "compile" if rebuild else stale_from_meta(stored)
+    # A missing session document hides the job, but does not make a
+    # verified shared layout stale. Only the stage decision may use an
+    # incomplete operation. The worker checks the book under its lock.
+    stages = stored or read_job_record(dest, for_rebuild=True)
+    stale = "compile" if rebuild else stale_from_meta(stages)
     session_clear = stale if stale is not None else "layout"
     clear_downstream_artifacts(dest, stale_from=session_clear, drop_meta=False)
     record_rebuild_stage(dest, stale, generation=generation)
@@ -650,6 +654,10 @@ def _enqueue_or_reuse(
     def stamp(current: dict) -> dict:
         updated = dict(current)
         updated.pop("mode", None)
+        if stages is None:
+            # Do not carry a foreign map into the new session claim.
+            updated.pop("publisher", None)
+            updated.pop("stages", None)
         updated["job_id"] = job_id
         updated.pop("release", None)
         updated["session"] = settings.session_id

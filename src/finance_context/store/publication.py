@@ -407,8 +407,10 @@ def owns_publication(dest: Path, stamp: dict, *, export: bool = False) -> bool:
     return False
 
 
-def job_matches(dest: Path, meta: dict, *, export: bool = False) -> bool:
-    """Visibility of a job and reuse of its result share one operation identity."""
+def job_matches(
+    dest: Path, meta: dict, *, export: bool = False, for_rebuild: bool = False,
+) -> bool:
+    """A lost output invalidates visibility, but not its owner's stage map."""
     session = not export and job_session(dest) is not None
     if session and (
         meta.get("mode") == "export"
@@ -431,14 +433,14 @@ def job_matches(dest: Path, meta: dict, *, export: bool = False) -> bool:
         return False
     return (
         owns_publication(dest, stamp, export=export)
-        and FileSnapshot.capture(dest / CONTEXT[0]).published(stamp, dest)
+        and (for_rebuild or FileSnapshot.capture(dest / CONTEXT[0]).published(stamp, dest))
         and stamp.get("generation") == meta.get("generation")
         and stamp.get("source_filename") == meta.get("source_filename")
         and meta.get("content_sha256") in (None, stamp.get("source_sha256"))
     )
 
 
-def read_job_record(dest: Path) -> dict | None:
+def read_job_record(dest: Path, *, for_rebuild: bool = False) -> dict | None:
     """One job observation for list, status, SSE, fast POST and validators."""
     record = FileSnapshot.capture(dest / "meta/meta.json")
     if record.identity is None:
@@ -448,7 +450,8 @@ def read_job_record(dest: Path) -> dict | None:
     try:
         if (
             meta and meta.get("job_id", dest.name) == dest.name
-            and meta.get("mode") != "export" and job_matches(dest, meta)
+            and meta.get("mode") != "export"
+            and job_matches(dest, meta, for_rebuild=for_rebuild)
             and FileSnapshot.capture(record.path) == record
             and FileSnapshot.capture(marker.path) == marker
         ):
