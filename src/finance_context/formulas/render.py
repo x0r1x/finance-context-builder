@@ -30,6 +30,8 @@ def _shift_ast(node: dict[str, Any], dc: int, dr: int) -> dict[str, Any]:
     if op == "ref":
         return _shift_point(node, dc, dr, cols=True, rows=True)
     if op == "range":
+        if node.get("named"):
+            return node
         out = dict(node)
         move_cols = not node.get("row_only")
         move_rows = not node.get("col_only")
@@ -78,18 +80,31 @@ def _collect_edges(
         return
     # Validate before suppressing dynamic operands or defaulting to the
     # current sheet. Other operands of the expression are still visited.
-    if node.get("sheet") == "" or (op == "range" and node.get("end", {}).get("sheet") == ""):
+    if node.get("sheet") == "" or (
+        op == "range" and any(node[point].get("sheet") == "" for point in ("start", "end"))
+    ):
         parsed.unparsed = True
         parsed.reason = "empty_qualifier"
         return
     if op == "range":
         if node.get("named"):
-            parsed.note_operand(node["start_name"])
-            parsed.note_operand(node["end_name"])
+            start, end = node["start"], node["end"]
+            external = bool(start.get("external") or end.get("external"))
+            left = _sheet_prefix(start) + start["value"]
+            right = (_sheet_prefix(end) or _sheet_prefix(start)) + end["value"]
+            if not start.get("external"):
+                parsed.note_operand(left)
+            if not end.get("external") and ("sheet" in end or not start.get("external")):
+                parsed.note_operand(right)
             if not suppress:
-                target = f"{node['start_name']}:{node['end_name']}"
                 parsed.edges.append(
-                    Edge(kind="range", source=source, target=target, unresolved=True, named=True)
+                    Edge(
+                        kind="external" if external else "range",
+                        source=source,
+                        target=f"{left}:{right}",
+                        unresolved=not external,
+                        named=True,
+                    )
                 )
             return
         sheet = _range_sheet(node, current_sheet, parsed.sheets)
@@ -256,7 +271,9 @@ def _render(node: dict[str, Any], ocol: int, orow: int, sep: str, decimal: str) 
         return _render_ref(node, ocol, orow)
     if op == "range":
         if node.get("named"):
-            return f"{node['start_name']}:{node['end_name']}"
+            a = _render(node["start"], ocol, orow, sep, decimal)
+            b = _render(node["end"], ocol, orow, sep, decimal)
+            return f"{a}:{b}"
         return _render_range(node, ocol, orow)
     if op == "unary":
         inner = _render(node["expr"], ocol, orow, sep, decimal)

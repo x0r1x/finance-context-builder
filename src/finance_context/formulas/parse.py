@@ -99,16 +99,19 @@ class _Parser:
         if tok.kind == "ERROR":
             self.eat()
             return {"op": "err", "value": tok.value}
-        if tok.kind == "REF":
+        if tok.kind in {"NAME", "REF"}:
             self.eat()
-            return tok.value
-        if tok.kind == "NAME":
-            self.eat()
-            if self.peek() is not None and self.peek().kind == "LPAREN":
+            following = self.peek()
+            if tok.kind == "NAME" and following and following.kind == "LPAREN":
                 return self._parse_call(tok.value)
-            if self.peek() is not None and self.peek().kind == "COLON":
-                return self._parse_named_range(tok.value)
-            return {"op": "name", "value": tok.value}
+            node = _operand(tok)
+            if node["op"] == "name" and following and following.kind == "COLON":
+                self.eat("COLON")
+                end = _operand(self.eat())
+                if end["op"] != "name":
+                    raise FormulaSyntaxError("expected name after :")
+                return {"op": "range", "named": True, "start": node, "end": end}
+            return node
         if tok.kind == "LPAREN":
             self.eat()
             node = self.parse_expr()
@@ -169,17 +172,19 @@ class _Parser:
         self.eat("RPAREN")
         return {"op": "func", "name": _canonical_func_name(name), "args": args}
 
-    def _parse_named_range(self, start: str) -> dict[str, Any]:
-        self.eat("COLON")
-        tok = self.peek()
-        if tok is None or tok.kind != "NAME":
-            raise FormulaSyntaxError("expected name after :")
-        end = self.eat("NAME").value
-        return {"op": "range", "named": True, "start_name": start, "end_name": end}
-
     def _op(self, value: str) -> bool:
         tok = self.peek()
         return tok is not None and tok.kind == "OP" and tok.value == value
+
+
+def _operand(tok: Token) -> dict[str, Any]:
+    # A qualified name arrives as REF. Keep the qualifier on each endpoint,
+    # including an explicitly empty one, until the complete operand is known.
+    if tok.kind == "REF":
+        return tok.value
+    if tok.kind == "NAME":
+        return {"op": "name", "value": tok.value}
+    raise FormulaSyntaxError("expected reference or name")
 
 
 def _canonical_func_name(name: str) -> str:

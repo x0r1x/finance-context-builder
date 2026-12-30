@@ -7,15 +7,20 @@ _MAX_ROW = 1_048_576
 
 # Longer digit sequences cannot denote an Excel row or even fit a defined name.
 MAX_ADDRESS_DIGITS = 255
-_SHEET = re.compile(r"(?<![\w.])[\w.]+!")
+# Backslash is a name character, even before an apparent A1 address.
+# Keep name boundaries identical for whole axes and individual coordinates.
+NAME_TOKEN = re.compile(r"(?:[^\W\d]|\\)[\w.\\]*")
+_START = r"(?<![\w.\\])"
+_END = r"(?![\w.\\(\[])"
+_SHEET = re.compile(_START + r"[\w.]+!")
 # Match the whole pair for both the scanner and shared-formula shifts. The
 # qualifier on a second axis (E:Ops!G) must move with neither coordinate.
 _AXIS_QUALIFIER = r"""((?:'(?:[^']|'')*'|""|(?:\[[^\]]+\])?[\w.]+)!)?"""
 COL_RANGE = re.compile(
-    r"(?<![\w.])(\$?)([A-Za-z]{1,3}):" + _AXIS_QUALIFIER + r"(\$?)([A-Za-z]{1,3})(?![\w.(!\[])"
+    _START + r"(\$?)([A-Za-z]{1,3}):" + _AXIS_QUALIFIER + r"(\$?)([A-Za-z]{1,3})(?![\w.\\(!\[])"
 )
 ROW_RANGE = re.compile(
-    r"(?<![\w.])(\$?)([0-9]+):" + _AXIS_QUALIFIER + r"(\$?)([0-9]+)(?![\w.!])"
+    _START + r"(\$?)([0-9]+):" + _AXIS_QUALIFIER + r"(\$?)([0-9]+)(?![\w.\\!])"
 )
 
 CELL_ADDRESS = re.compile(r"\$?([A-Za-z]+)\$?([0-9]+)")
@@ -26,8 +31,7 @@ CELL_ADDRESS = re.compile(r"\$?([A-Za-z]+)\$?([0-9]+)")
 # accepts non-column letters in names (for example İ6), but the surrounding
 # word boundaries must remain Unicode-aware.
 CELL_TOKEN = re.compile(
-    r"(?<![\w.])"
-    r"(?P<abscol>\$)?(?P<col>[A-Za-z]{1,3})(?P<absrow>\$)?(?P<row>[0-9]+)(?![\w.(\[])"
+    _START + r"(?P<abscol>\$)?(?P<col>[A-Za-z]{1,3})(?P<absrow>\$)?(?P<row>[0-9]+)" + _END
 )
 
 

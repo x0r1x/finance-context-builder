@@ -6,7 +6,9 @@ from dataclasses import replace
 from pathlib import Path
 
 from finance_context.excel.a1 import format_addr
+from finance_context.formulas.identifiers import SheetNames
 from finance_context.formulas.models import as_edge
+from finance_context.formulas.names import NameIndex
 from finance_context.layout.axes import (
     _axis_candidates,
     _series_row_above,
@@ -82,7 +84,7 @@ def detect_layout(
     hidden_columns: dict[str, set[int]] | None = None,
     hidden_rows: dict[str, set[int]] | None = None,
     summary_below: dict[str, bool] | None = None,
-    defined_names: list | None = None,
+    defined_names: list | NameIndex | None = None,
     name_headers: tuple[str, ...] | None = None,
 ) -> Layout:
     hidden = hidden_sheets or set()
@@ -102,6 +104,8 @@ def detect_layout(
             by_sheet[name] = bucket
             order.append(name)
         bucket.append(cell)
+    if not isinstance(defined_names, NameIndex):
+        defined_names = NameIndex(defined_names, sheets=SheetNames(by_sheet))
     sources = fallbacks.source_rows()
     for name, sheet_cells in by_sheet.items():
         if wanted := sources.get(name.casefold()):
@@ -140,7 +144,7 @@ def _sheet_layout(
     hidden_columns: dict[str, set[int]],
     hidden_rows: dict[str, set[int]] | None,
     summary_below: dict[str, bool],
-    defined_names: list | None,
+    defined_names: list | NameIndex | None,
     name_headers: tuple[str, ...] | None = None,
 ) -> SheetLayout:
     """Blocks for one sheet. The caller drops ``sheet_cells`` before the next sheet."""
@@ -173,7 +177,7 @@ def _blocks_for_sheet(
     hidden_cols: set[int] | None = None,
     hidden_row_ids: set[int] | None = None,
     summary_below: bool = True,
-    defined_names: list | None = None,
+    defined_names: list | NameIndex | None = None,
     name_headers: tuple[str, ...] | None = None,
     fallbacks: DateFallbacks | None = None,
 ) -> tuple[list[Block], list[TimeAxis], list[str]]:
@@ -255,7 +259,7 @@ def _blocks_indexed(
     hidden_cols: set[int] | None,
     hidden_row_ids: set[int] | None,
     summary_below: bool,
-    defined_names: list | None,
+    defined_names: list | NameIndex | None,
     name_headers: tuple[str, ...] | None = None,
     fallbacks: DateFallbacks | None = None,
     ancestors: dict[int, list[dict]] | None = None,

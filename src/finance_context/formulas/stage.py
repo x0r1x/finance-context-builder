@@ -143,16 +143,18 @@ def _compile_workbook(
         for item in (meta.get("sheets") or [])
     }
     sheet_names = SheetNames(sheets)
-    engine = FormulaEngine(locale_hint=meta.get("locale_hint"), sheets=sheet_names)
+    name_index = NameIndex(
+        meta.get("defined_names"), sheets=sheet_names, locale_hint=meta.get("locale_hint")
+    )
     raw_path = dest_dir / "raw" / "cells.parquet"
     spill: Path | None = None
     if chosen.parse_streaming:
         cell_count, spill, edge_count, known, _formula_count, pool = _compile_cells_streaming(
-            dest_dir, raw_path, engine, meta, chosen, stops
+            dest_dir, raw_path, name_index, chosen, stops
         )
     else:
         cells, edges, known, formula_count, pool = _compile_cells_loaded(
-            raw_path, engine, meta, chosen, stops
+            raw_path, name_index, chosen, stops
         )
         cell_count = len(cells)
         edge_count = len(edges)
@@ -233,8 +235,7 @@ def _compile_workbook(
 
 def _compile_cells_loaded(
     raw_path: Path,
-    engine: FormulaEngine,
-    meta: dict,
+    name_index: NameIndex,
     chosen: Settings,
     stops: TextIO,
 ) -> tuple[list[IrCell], list[Edge], KnownNodes, int, dict[str, str] | None]:
@@ -244,7 +245,7 @@ def _compile_cells_loaded(
     known = KnownNodes()
     formula_count = 0
     pool: dict[str, str] | None = {} if chosen.compile_string_pool else None
-    name_index = NameIndex(meta.get("defined_names"), sheets=engine.sheets)
+    engine = name_index.engine
     for row, (parsed, release) in zip(raw_rows, _iter_parsed(engine, raw_rows), strict=True):
         cell, added = _take_cell(
             row, parsed, release, pool=pool, edges=edges, known=known, chosen=chosen,
@@ -287,8 +288,7 @@ def _lookup_shared_masters(reader, raw_path: Path, keys: set[_Group]) -> dict[_G
 def _compile_cells_streaming(
     dest_dir: Path,
     raw_path: Path,
-    engine: FormulaEngine,
-    meta: dict,
+    name_index: NameIndex,
     chosen: Settings,
     stops: TextIO,
 ) -> tuple[int, Path, int, KnownNodes, int, dict[str, str] | None]:
@@ -308,7 +308,7 @@ def _compile_cells_streaming(
     cell_count = 0
     edge_count = 0
     pool: dict[str, str] | None = {} if chosen.compile_string_pool else None
-    name_index = NameIndex(meta.get("defined_names"), sheets=engine.sheets)
+    engine = name_index.engine
     published = False
     try:
         try:
@@ -601,9 +601,9 @@ def compile_schema_id() -> str:
     # RANGE_NODE_MIN_CELLS decides which ranges compile to one node edge, so IR
     # compiled under another threshold is stale.
     node_min = f"range-node-min={active_range_node_min_cells()}"
-    # The old index merged distinct names and dropped some sheet aliases.
-    # Reject its IR even if both publisher stage maps are missing.
-    payload = "\n".join([*names, "name-edges-5", "range-nodes-5", node_min])
+    # Older IR can drop a neighbor of a qualified name pair or split an
+    # escaped name. Invalidate it even when both stage maps are missing.
+    payload = "\n".join([*names, "name-edges-6", "range-nodes-5", node_min])
     return hashlib.sha256(payload.encode()).hexdigest()
 
 

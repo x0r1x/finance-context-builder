@@ -4,7 +4,9 @@ import re
 from collections import Counter, defaultdict
 from pathlib import Path
 
-from finance_context.excel.a1 import format_addr, in_grid, index_to_col, parse_addr
+from finance_context.excel.a1 import index_to_col, parse_addr
+from finance_context.formulas.identifiers import SheetNames
+from finance_context.formulas.names import NameIndex
 from finance_context.layout.cells import LayoutCell, parse_number
 from finance_context.layout.format_words import header_role_map, is_entry_instruction
 from finance_context.layout.models import Axis, AxisHeader, Block, LayoutRow, RowCell
@@ -44,7 +46,7 @@ def detect_params_block(
     by_row: dict[int, list[dict]],
     date1904: bool,
     edges: list | Path | None = None,
-    defined_names: list | None = None,
+    defined_names: list | NameIndex | None = None,
 ) -> Block | None:
     if _looks_like_grid(by_row, date1904):
         return _grid_title_block(sheet, by_row, date1904)
@@ -415,23 +417,14 @@ def is_scenario_selector_label(text: str | None) -> bool:
     return bool(blob and _SELECTOR_LABEL.search(blob))
 
 
-_INDEX_CALL = re.compile(r"\bINDEX\s*\(([^()]*)\)", re.IGNORECASE)
-_CHOOSE_CALL = re.compile(r"\bCHOOSE\s*\(([^()]*)\)", re.IGNORECASE)
-_OFFSET_CALL = re.compile(r"\bOFFSET\s*\(([^()]*)\)", re.IGNORECASE)
-_SWITCH_CELL = re.compile(r"^\$?[A-Z]{1,3}\$?\d+$", re.IGNORECASE)
-# A defined name: a letter or underscore, then letters, digits, ``.`` and ``_``.
-_NAME_ARG = re.compile(r"^(?:\\|[^\W\d])[\w.\\]*$")
-# One cell, optionally on a sheet. A range, an external book, or an error is not this.
-_DEFINED_CELL = re.compile(
-    r"^(?:(?:'(?P<quoted>(?:[^']|'')*)'|(?P<bare>[^'!]+))!)?(?P<cell>\$?[A-Z]{1,3}\$?\d+)$",
-    re.IGNORECASE,
-)
+_SWITCH_CALL = re.compile(r"\b(?:INDEX|CHOOSE|OFFSET)\s*\(", re.IGNORECASE)
+SwitchNames = tuple[NameIndex, str]
 
 
 def selector_rows(
     by_row: dict[int, list[dict]],
     date1904: bool,
-    defined_names: list | None = None,
+    defined_names: list | NameIndex | None = None,
     sheet: str | None = None,
 ) -> set[int]:
     """Rows whose constant cell other rows use to pick a column.
@@ -444,7 +437,17 @@ def selector_rows(
     is not a switch. When more than one row qualifies, a selector label keeps
     its row.
     """
-    names = _names_on_sheet(defined_names, sheet) if sheet else {}
+    return set(_selector_cells(by_row, date1904, defined_names, sheet or ""))
+
+
+def _selector_cells(
+    by_row: dict[int, list[dict]],
+    date1904: bool,
+    defined_names: list | NameIndex | None,
+    sheet: str,
+) -> dict[int, list[dict]]:
+    """Keep the qualifying physical cells for both table and orphan projections."""
+    names = _names_on_sheet(defined_names, sheet)
     referenced: dict[str, set[int]] = defaultdict(set)
     for row_n, cells in by_row.items():
         for cell in cells:
@@ -459,24 +462,22 @@ def selector_rows(
     # No switch reads an address. A dense sheet has none, and formatting every
     # cell here rebuilt the string ``_kept_addr`` had just dropped.
     if not referenced:
-        return set()
+        return {}
     by_addr = _selector_addrs(by_row, referenced)
-    candidates: set[int] = set()
+    candidates: dict[int, list[dict]] = {}
     for addr, rows in referenced.items():
         found = by_addr.get(addr)
         if found is None:
             continue
         target_row, target = found
-        if target.get("formula_raw"):
+        if target.get("formula_raw") or len(rows - {target_row}) < 2:
             continue
-        if len(rows - {target_row}) < 2:
-            continue
-        candidates.add(target_row)
+        candidates.setdefault(target_row, []).append(target)
     if len(candidates) < 2:
         return candidates
     labeled = {
-        row
-        for row in candidates
+        row: cells
+        for row, cells in candidates.items()
         if is_scenario_selector_label(_left_text(by_row.get(row, []), date1904))
     }
     return labeled or candidates
@@ -523,97 +524,41 @@ def _selector_plain_addr(cell: dict, wanted: dict[tuple[int, int], str]) -> str 
 
 def _switch_call(formula: str) -> bool:
     """True when ``_switch_args`` might name a cell. Other formulas cannot."""
-    return bool(
-        _INDEX_CALL.search(formula)
-        or _CHOOSE_CALL.search(formula)
-        or _OFFSET_CALL.search(formula)
-    )
+    return _SWITCH_CALL.search(formula) is not None
 
 
-def _switch_args(formula: str, names: dict[str, str]) -> set[str]:
+def _names_on_sheet(defined_names: list | NameIndex | None, sheet: str) -> SwitchNames:
+    if isinstance(defined_names, NameIndex):
+        return defined_names, sheet
+    return NameIndex(defined_names, sheets=SheetNames([sheet])), sheet
+
+
+def _switch_args(formula: str, names: SwitchNames) -> set[str]:
+    """The prefilter locates possible calls. Only parsed arguments can select a cell."""
+    index, sheet = names
+    parsed = index.engine.parse(formula, sheet=sheet, addr="A1")
+    root = parsed.ast or parsed.partial_ast
+    pending = [root] if root else []
     found: set[str] = set()
-    for pattern, skip in ((_INDEX_CALL, 1), (_CHOOSE_CALL, 0), (_OFFSET_CALL, 1)):
-        for match in pattern.finditer(formula):
-            parts = [part.strip() for part in match.group(1).split(",")]
-            for part in parts[skip:]:
-                addr = _plain_addr(part)
-                if addr:
-                    found.add(addr)
-                    continue
-                if _NAME_ARG.match(part):
-                    named = names.get(part.casefold())
-                    if named:
-                        found.add(named)
+    while pending:
+        node = pending.pop()
+        if node["op"] == "func":
+            args = node["args"]
+            pending.extend(args)
+            function = node["name"].upper()
+            if function not in {"CHOOSE", "INDEX", "OFFSET"}:
+                continue
+            for arg in args[:1] if function == "CHOOSE" else args[1:]:
+                target = index.cell_reference(arg, sheet)
+                if target is not None:
+                    owner, _, addr = target.rpartition("!")
+                    if owner == sheet:
+                        found.add(addr)
+        elif node["op"] == "bin":
+            pending.extend((node["left"], node["right"]))
+        elif node["op"] in {"percent", "unary"}:
+            pending.append(node["expr"])
     return found
-
-
-def _names_on_sheet(defined_names: list | None, sheet: str) -> dict[str, str]:
-    """Casefolded name to one cell on ``sheet``. A local name hides a workbook name."""
-    workbook: dict[str, str] = {}
-    local: dict[str, str] = {}
-    for item in defined_names or []:
-        fields = _defined_fields(item)
-        if fields is None:
-            continue
-        name, formula, scope = fields
-        if scope is not None and scope.casefold() != sheet.casefold():
-            continue
-        addr = _cell_on_sheet(formula, sheet, local=scope is not None)
-        if addr is None:
-            continue
-        bucket = local if scope is not None else workbook
-        bucket[name.casefold()] = addr
-    workbook.update(local)
-    return workbook
-
-
-def _defined_fields(item: object) -> tuple[str, str, str | None] | None:
-    if isinstance(item, dict):
-        name = item.get("name")
-        formula = item.get("formula")
-        scope = item.get("sheet")
-    else:
-        name = getattr(item, "name", None)
-        formula = getattr(item, "formula", None)
-        scope = getattr(item, "sheet", None)
-    if not name or formula is None:
-        return None
-    return str(name), str(formula), str(scope) if scope else None
-
-
-def _cell_on_sheet(formula: str, sheet: str, *, local: bool) -> str | None:
-    """A defined-name formula that is one cell on ``sheet``.
-
-    A range, an external workbook, or another sheet's cell is not a switch.
-    An unqualified cell belongs only to a name that is local to this sheet.
-    """
-    text = formula.strip()
-    if text.startswith("="):
-        text = text[1:].strip()
-    if any(ch in text for ch in ":[#"):
-        return None
-    match = _DEFINED_CELL.match(text)
-    if match is None:
-        return None
-    target = (match.group("quoted") or match.group("bare") or "").replace("''", "'")
-    if target:
-        if target.casefold() != sheet.casefold():
-            return None
-    elif not local:
-        return None
-    return _plain_addr(match.group("cell"))
-
-
-def _plain_addr(token: str) -> str | None:
-    if not _SWITCH_CELL.match(token):
-        return None
-    try:
-        col, row = parse_addr(token.replace("$", ""))
-    except ValueError:
-        return None
-    if not in_grid(col, row):
-        return None
-    return format_addr(col, row)
 
 
 def attach_orphan_switches(
@@ -621,7 +566,7 @@ def attach_orphan_switches(
     blocks: list[Block],
     by_row: dict[int, list[dict]],
     date1904: bool,
-    defined_names: list | None,
+    defined_names: list | NameIndex | None,
 ) -> None:
     """Publish a switch that no table owns as its own one-row params block.
 
@@ -630,10 +575,10 @@ def attach_orphan_switches(
     """
     if not blocks:
         return
-    switches = selector_rows(by_row, date1904, defined_names=defined_names, sheet=sheet)
+    switches = _selector_cells(by_row, date1904, defined_names, sheet)
     placed = {row.row for block in blocks for row in block.rows}
-    for row_n in sorted(switches - placed):
-        item = _orphan_switch_row(by_row, row_n, date1904, defined_names, sheet)
+    for row_n in sorted(switches.keys() - placed):
+        item = _orphan_switch_row(by_row, row_n, date1904, switches[row_n])
         if item is None or not item.cells:
             continue
         col = item.cells[0].col
@@ -669,25 +614,8 @@ def _orphan_switch_row(
     by_row: dict[int, list[dict]],
     row_n: int,
     date1904: bool,
-    defined_names: list | None,
-    sheet: str,
+    targets: list[dict],
 ) -> LayoutRow | None:
-    names = _names_on_sheet(defined_names, sheet)
-    referenced: set[str] = set()
-    for row_cells in by_row.values():
-        for cell in row_cells:
-            formula = str(cell.get("formula_raw") or "")
-            if formula:
-                referenced |= _switch_args(formula, names)
-    targets = [
-        cell
-        for cell in by_row.get(row_n, [])
-        if (addr := _plain_addr(str(cell.get("addr") or "")))
-        and addr in referenced
-        and not cell.get("formula_raw")
-    ]
-    if not targets:
-        return None
     target = min(targets, key=lambda cell: int(cell["col"]))
     label, label_col = _switch_caption(by_row, row_n, int(target["col"]), date1904)
     if not label:
@@ -1244,8 +1172,9 @@ def _active_value_col(edges: list | Path | None, sheet: str) -> int | None:
     from finance_context.formulas.edge_file import iterate_edges
 
     counts: Counter[int] = Counter()
-    prefix = sheet.casefold()
     for edge in iterate_edges(edges):
+        if edge.unresolved or edge.kind not in {"ref", "cross_sheet", "range"}:
+            continue
         target = str(edge.target or "")
         source = str(edge.source or "")
         parsed_t = _parse_sheet_addr(target)
@@ -1254,9 +1183,9 @@ def _active_value_col(edges: list | Path | None, sheet: str) -> int | None:
             continue
         t_sheet, col, _row = parsed_t
         s_sheet, _s_col, _s_row = parsed_s
-        if t_sheet.casefold() != prefix:
-            continue
-        if s_sheet.casefold() == prefix:
+        # IR already resolved the spelling. Folding or unquoting it again
+        # would give a different physical sheet a vote for this column.
+        if t_sheet != sheet or s_sheet == sheet:
             continue
         counts[col] += 1
     if not counts:
@@ -1269,7 +1198,6 @@ def _parse_sheet_addr(ref: str) -> tuple[str, int, int] | None:
     if "!" not in ref:
         return None
     sheet, addr = ref.rsplit("!", 1)
-    sheet = sheet.strip().strip("'").replace("''", "'")
     addr = addr.split(":")[0].replace("$", "")
     try:
         col, row = parse_addr(addr)

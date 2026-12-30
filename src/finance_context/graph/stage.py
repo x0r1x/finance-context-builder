@@ -16,6 +16,7 @@ from finance_context.formulas.csr import (
     parse_range_node,
 )
 from finance_context.formulas.edge_file import iterate_edges
+from finance_context.formulas.identifiers import SheetNames
 from finance_context.formulas.models import Edge, as_edge
 from finance_context.formulas.stage import IR_CELL_EDGE_COLUMNS, EdgeCount
 from finance_context.graph.cycles import classify_cycles
@@ -263,6 +264,7 @@ def _links_from_formulas(
 
 def _value_sources(
     book: Path, formulas: dict[str, _Formula], cells=None, *,
+    sheets: SheetNames | None,
     copy_sources: dict[str, str] | None = None,
 ) -> dict[str, str]:
     candidates = (
@@ -270,7 +272,9 @@ def _value_sources(
         for cell, rec in formulas.items()
         if rec.formula and not rec.unparsed
     )
-    sources = value_sources(book, candidates, cells, include_self=copy_sources is not None)
+    sources = value_sources(
+        book, candidates, cells, include_self=copy_sources is not None, sheet_names=sheets
+    )
     if copy_sources is not None:
         # A selected self-reference stops inheritance but is not a published link.
         copy_sources.update(sources)
@@ -531,13 +535,13 @@ def build_formula_graph(
             period_chain=lambda source, member: _member_chain(source, member, period_of),
         )
         hints = circularity_hints(layout, index_rows, cycles, cells_by_row=circular_ids)
-        iterate = _workbook_iterate(book)
+        iterate, sheets = _workbook_settings(book)
         doc = _summary(job_id, node_count, edges, enriched, cycles, iterate, hints)
         lags = _lags_by_source(enriched)
         _add_range_lags(lags, users, view, period_of)
         _bind_refs(formulas, edges)
         _attach_formula_text(book, formulas)
-        sources = _value_sources(book, formulas, cells, copy_sources=copy_sources)
+        sources = _value_sources(book, formulas, cells, sheets=sheets, copy_sources=copy_sources)
         doc.links = _links_from_formulas(formulas, lags, sources=sources)
         if chosen.json_stream:
             _stream_graph_files(dest_dir, doc)
@@ -569,15 +573,18 @@ def build_formula_graph(
     )
 
 
-def _workbook_iterate(dest_dir: Path) -> bool:
+def _workbook_settings(dest_dir: Path) -> tuple[bool, SheetNames | None]:
     path = dest_dir / "raw" / "workbook.json"
     if not path.is_file():
-        return False
+        return False, None
     try:
         payload = json.loads(path.read_text(encoding="utf-8"))
     except (OSError, json.JSONDecodeError):
-        return False
-    return bool(payload.get("iterate")) if isinstance(payload, dict) else False
+        return False, None
+    if not isinstance(payload, dict):
+        return False, None
+    sheets = SheetNames.from_workbook(payload) if payload.get("sheets") else None
+    return bool(payload.get("iterate")), sheets
 
 
 def _cells_by_row(index_rows: list[tuple[object, ...]]) -> dict[tuple[str, int], list[str]]:
@@ -1482,7 +1489,7 @@ def _graph_from_parquet(
     hints = circularity_hints(
         None, index_rows, cycles, cells_by_row=circular_ids, circular=circular
     )
-    iterate = _workbook_iterate(book)
+    iterate, sheets = _workbook_settings(book)
     edge_source = edges if edges is not None else book / "ir" / "edges.parquet"
     unresolved, dynamic, external = _fold_formula_edges(
         formulas, iterate_edges(edge_source), stray_lags
@@ -1509,7 +1516,7 @@ def _graph_from_parquet(
     _rss_mark("before_formula_text", formulas=len(formulas))
     _attach_formula_text(book, formulas)
     _rss_mark("after_formula_text", formulas=len(formulas))
-    sources = _value_sources(book, formulas, copy_sources=copy_sources)
+    sources = _value_sources(book, formulas, sheets=sheets, copy_sources=copy_sources)
     if stream_json:
         _stream_graph_files(dest_dir, doc, formulas, sources=sources)
     else:

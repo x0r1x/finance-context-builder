@@ -9,6 +9,7 @@ from collections.abc import Iterator
 from pathlib import Path
 
 from finance_context.excel.a1 import parse_addr
+from finance_context.formulas.names import NameIndex
 from finance_context.layout.cells import LayoutCell
 from finance_context.layout.date_fallbacks import DateFallbacks
 from finance_context.layout.detect import _sheet_layout, detect_layout
@@ -104,6 +105,8 @@ def layout_workbook(
             if "summary_below" in sheet:
                 summary_below[name] = bool(sheet.get("summary_below"))
     defined_names = None if meta is None else meta.get("defined_names")
+    if meta and meta.get("sheets"):
+        defined_names = NameIndex.from_workbook(meta)
     if cells is None:
         names, groups, facts = _timed_step(
             "layout_cells_read",
@@ -199,7 +202,7 @@ def _detect_from_groups(
     hidden_columns: dict[str, set[int]],
     hidden_rows: dict[str, set[int]] | None,
     summary_below: dict[str, bool],
-    defined_names: list | None,
+    defined_names: list | NameIndex | None,
     meta: dict | None,
 ) -> Layout:
     """Lay out one sheet, then drop its cells. Shared timelines read flag rows only."""

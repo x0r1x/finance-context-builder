@@ -8,6 +8,7 @@ from finance_context.excel.a1 import (
     CELL_TOKEN,
     COL_RANGE,
     MAX_ADDRESS_DIGITS,
+    NAME_TOKEN,
     ROW_RANGE,
     col_to_index,
     in_grid,
@@ -74,19 +75,16 @@ def _tokenize(text: str, decimal: str, sep: str) -> list[Token]:
             value, i = _scan_number(text, i, decimal)
             tokens.append(Token("NUMBER", value, i))
             continue
-        if ch in "\"'[$" or ch.isalpha() or ch == "_":
+        if ch in "\"'[$_\\" or ch.isalpha():
             scanned = _scan_reference(text, i)
             if scanned is not None:
                 node, j = scanned
                 tokens.append(Token("REF", node, i))
                 i = j
                 continue
-            if ch.isalpha() or ch == "_":
-                j = i + 1
-                while j < n and (text[j].isalnum() or text[j] in "_."):
-                    j += 1
-                tokens.append(Token("NAME", text[i:j], i))
-                i = j
+            if name := NAME_TOKEN.match(text, i):
+                tokens.append(Token("NAME", name.group(), i))
+                i = name.end()
                 continue
             raise FormulaSyntaxError("unexpected character")
         if ch == sep:
@@ -251,10 +249,10 @@ def _quoted_qualifier(text: str, i: int) -> tuple[str | None, str, int] | None:
 
 
 def _scan_named_body(text: str, start: int) -> tuple[dict[str, Any], int] | None:
-    match = re.match(r"[^\W\d][\w.]*", text[start:])
+    match = NAME_TOKEN.match(text, start)
     if match is None:
         return None
-    return {"op": "name", "value": match.group()}, start + match.end()
+    return {"op": "name", "value": match.group()}, match.end()
 
 
 def _scan_deleted_ref(text: str, i: int) -> tuple[dict[str, Any], int] | None:

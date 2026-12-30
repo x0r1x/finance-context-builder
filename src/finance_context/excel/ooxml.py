@@ -383,12 +383,20 @@ def _load_names_and_iterate(
             name = node.get("name")
             if not name:
                 continue
+            local_id = node.get("localSheetId")
+            scope = _local_sheet(local_id, sheet_names)
+            if local_id is not None and scope is None:
+                # An orphaned local definition must never enter the workbook scope.
+                logging.getLogger("finance_context.pipeline").warning(
+                    "defined_name_skip reason=invalid_local_sheet_id"
+                )
+                continue
             names.append(
                 DefinedName(
                     name=name,
                     formula=(node.text or "").strip(),
                     hidden=as_bool(node.get("hidden")),
-                    sheet=_local_sheet(node.get("localSheetId"), sheet_names),
+                    sheet=scope,
                 )
             )
     iterate = False
@@ -399,9 +407,15 @@ def _load_names_and_iterate(
 
 
 def _local_sheet(local_sheet_id: str | None, sheet_names: list[str]) -> str | None:
-    if local_sheet_id is None or not str(local_sheet_id).isdigit():
+    if local_sheet_id is None:
         return None
-    index = int(local_sheet_id)
+    digits = local_sheet_id.strip().removeprefix("+")
+    if not digits.isascii() or not digits.isdigit():
+        return None
+    digits = digits.lstrip("0") or "0"
+    if len(digits) > len(str(len(sheet_names))):
+        return None
+    index = int(digits)
     if index >= len(sheet_names):
         return None
     return sheet_names[index]

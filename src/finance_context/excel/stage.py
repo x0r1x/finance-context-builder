@@ -28,7 +28,8 @@ PRESENCE_COLUMNS = (
 
 # A shared member is materialized in raw, before formula IR is compiled.
 # Bump this when the text produced by shift_formula changes.
-_SHARED_FORMULA_VERSION = "shared-refs-2"
+_SHARED_FORMULA_VERSION = "shared-refs-3"
+_NAME_SCOPE_VERSION = 1
 
 
 def _may_have_shared_formulas(cells: pq.ParquetFile) -> bool:
@@ -55,6 +56,10 @@ def shared_formulas_need_reparse(cells: pq.ParquetFile, raw: Path) -> bool:
     try:
         data = json.loads((raw / "workbook.json").read_bytes())
         if not isinstance(data, dict):
+            return True
+        # Old readers silently promoted malformed local names to workbook
+        # scope. The original localSheetId cannot be recovered from that JSON.
+        if data.get("defined_names") and data.get("name_scope_version") != _NAME_SCOPE_VERSION:
             return True
         if "shared_formula_cells_sha256" not in data:
             return _may_have_shared_formulas(cells)
@@ -109,6 +114,7 @@ def parse_workbook(
         )
     payload = meta.model_dump(mode="json")
     payload["shared_formula_version"] = _SHARED_FORMULA_VERSION
+    payload["name_scope_version"] = _NAME_SCOPE_VERSION
     with pq.ParquetFile(cells_path) as table:
         if _may_have_shared_formulas(table):
             payload["shared_formula_cells_sha256"] = _cells_digest(cells_path)

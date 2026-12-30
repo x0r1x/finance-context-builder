@@ -4,26 +4,17 @@ from collections.abc import Iterable, Iterator
 from decimal import Decimal, InvalidOperation
 from pathlib import Path
 
-from finance_context.excel.a1 import format_addr
 from finance_context.formulas.engine import FormulaEngine
-from finance_context.formulas.identifiers import identifier_key, unique_aliases
+from finance_context.formulas.identifiers import SheetNames
 from finance_context.store.fs import cache_columns
 
 _LOGGER = logging.getLogger("finance_context.pipeline")
 
 
-def _ref(node: dict, sheet: str, names: dict[str, str]) -> str | None:
-    if node['op'] != 'ref' or node.get('external'):
-        return None
-    name = node.get("sheet") or sheet
-    resolved = names.get(identifier_key(name), name)
-    return f"{resolved}!{format_addr(node['col'], node['row'])}"
-
-
-def _copy_ref(node: dict, sheet: str, names: dict[str, str]) -> str | None:
+def _copy_ref(node: dict, sheet: str, names: SheetNames) -> str | None:
     if node["op"] == "unary" and node["kind"] == "+":
         node = node["expr"]
-    return _ref(node, sheet, names)
+    return names.cell_reference(node, sheet)
 
 
 # Старые публикации не хранят тип. Строки, похожие на ошибки, не доказывают копию.
@@ -122,6 +113,7 @@ def value_sources(
     cells: Iterable[dict] | None = None,
     *,
     include_self: bool = False,
+    sheet_names: SheetNames | None = None,
 ) -> dict[str, str]:
     """Prove a single-cell copy from the formula shape and saved condition operands.
 
@@ -129,7 +121,7 @@ def value_sources(
     inheritance, which must not treat that cell as an independent chain end.
     An unselected ``IF`` branch is not a cycle: only the proved branch is returned.
     """
-    engine = FormulaEngine()
+    engine = FormulaEngine(sheets=sheet_names)
     direct = {}
     conditional = {}
     wanted = set()
@@ -142,8 +134,10 @@ def value_sources(
         ast = engine.parse(formula, sheet=sheet, addr=addr).ast
         if ast is None:
             continue
-        # Имена берём из уже разрешённых рёбер, в том числе при повторной проверке копии.
-        names = unique_aliases(ref.rpartition("!")[0] for ref in refs)
+        # A formula's own references can omit a competing (even empty)
+        # sheet. Use the full namespace during graph construction. Readers
+        # rechecking an existing projection only have the committed edges.
+        names = sheet_names or SheetNames(ref.rpartition("!")[0] for ref in refs)
         target = _copy_ref(ast, sheet, names)
         if target in refs:
             direct[cell] = target
@@ -156,8 +150,8 @@ def value_sources(
         condition, yes, no = ast['args']
         if condition['op'] != 'bin' or condition['kind'] != '=':
             continue
-        left = _ref(condition['left'], sheet, names)
-        right = _ref(condition['right'], sheet, names)
+        left = names.cell_reference(condition['left'], sheet)
+        right = names.cell_reference(condition['right'], sheet)
         if left not in refs or right not in refs:
             _LOGGER.info("copy_source_skip reason=unresolved_condition")
             continue

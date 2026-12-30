@@ -39,6 +39,7 @@ from finance_context.context.timeline import (
 from finance_context.excel.a1 import format_addr, index_to_col, parse_addr, value_coord
 from finance_context.formulas.csr import SheetUsage
 from finance_context.formulas.edge_file import iterate_edges
+from finance_context.formulas.names import NameIndex
 from finance_context.graph.value_sources import matching_numeric_caches
 from finance_context.layout.adjacency import RangeReads, row_adjacency
 from finance_context.layout.cells import parse_number
@@ -118,6 +119,9 @@ def build_context(
     relations = list(relations or [])
     date1904 = bool(workbook_meta.get("date1904"))
     defined_names = list(workbook_meta.get("defined_names") or [])
+    selectors = (
+        NameIndex.from_workbook(workbook_meta) if workbook_meta.get("sheets") else defined_names
+    )
     hidden_indexes = None
     cell_path: Path | None = None
     memory_by_addr: dict | None = None
@@ -126,7 +130,7 @@ def build_context(
             raise ValueError("build_context needs cells or book_dir")
         cell_path = book_dir / "ir" / "cells.parquet"
         hidden_indexes = _occupied_from_file(cell_path)
-        switch_rows = _switch_rows(cell_path, defined_names)
+        switch_rows = _switch_rows(cell_path, selectors)
         cell_total = _file_rows(cell_path)
     else:
         switch_rows = None
@@ -142,7 +146,7 @@ def build_context(
     else:
         by_sheet_row = switch_rows
     switches = {
-        name: selector_rows(rows, date1904, defined_names=defined_names, sheet=name)
+        name: selector_rows(rows, date1904, defined_names=selectors, sheet=name)
         for name, rows in by_sheet_row.items()
     }
     # Selector rows are plain ints. The formula table is not read again.
@@ -1431,7 +1435,7 @@ def _occupied_from_file(path: Path) -> tuple[dict[str, set[int]], dict[str, set[
 
 
 def _switch_rows(
-    path: Path, defined_names: list | None
+    path: Path, defined_names: list | NameIndex | None
 ) -> dict[str, dict[int, list[dict]]]:
     """INDEX, CHOOSE, and OFFSET formulas, plus the constants they name.
 
@@ -1440,12 +1444,17 @@ def _switch_rows(
     and those other formulas are what made this table large. A formula outside
     the layout still counts: two of them are enough to mark a constant.
     """
-    from finance_context.layout.params import _names_on_sheet, _switch_args, _switch_call
+    from finance_context.layout.params import (
+        SwitchNames,
+        _names_on_sheet,
+        _switch_args,
+        _switch_call,
+    )
     from finance_context.store.fs import read_parquet_dicts
 
     by_sheet: dict[str, dict[int, list[dict]]] = {}
     wanted: dict[str, set[str]] = {}
-    names_by_sheet: dict[str, dict[str, str]] = {}
+    names_by_sheet: dict[str, SwitchNames] = {}
     for sheets, rows, cols, addrs, raw in _iter_cell_columns(
         path, ["sheet", "row", "col", "addr", "formula_raw"]
     ):
@@ -1476,8 +1485,7 @@ def _switch_rows(
                 }
             )
             bucket = wanted.setdefault(sheet, set())
-            for addr in args:
-                bucket.add(addr.upper().replace("$", ""))
+            bucket.update(args)
     if not path.is_file():
         return by_sheet
     for sheet, addrs in wanted.items():

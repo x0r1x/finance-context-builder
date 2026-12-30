@@ -5,6 +5,8 @@ from __future__ import annotations
 import logging
 from collections.abc import Iterable
 
+from finance_context.excel.a1 import format_addr
+
 
 def identifier_key(text: str) -> str:
     """Use context-free case pairs (including both sigmas), without ligature expansion."""
@@ -68,6 +70,21 @@ class SheetNames(IdentifierIndex):
             logging.getLogger("finance_context.pipeline").warning(
                 "sheet_alias_skip reason=ambiguous_case"
             )
+
+    @classmethod
+    def from_workbook(cls, meta: dict) -> SheetNames:
+        return cls(
+            str(s["name"] if isinstance(s, dict) else s.name) for s in meta.get("sheets") or []
+        )
+
+    def cell_reference(self, node: dict, current: str) -> str | None:
+        """One physical cell at this position. Anchors affect shifts, not identity."""
+        if node.get("op") != "ref" or node.get("external"):
+            return None
+        sheet = self.resolve(node.get("sheet", current))
+        if sheet is None:
+            return None
+        return f"{sheet}!{format_addr(node['col'], node['row'])}"
 
     def range_start(self, name: str) -> str | None:
         # Keep ordinary dangling references, but diagnose an ambiguous

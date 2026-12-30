@@ -46,9 +46,13 @@ class NameIndex:
     """
 
     def __init__(
-        self, defined_names: list[Any] | None, *, sheets: SheetNames | None = None
+        self,
+        defined_names: list[Any] | None,
+        *,
+        sheets: SheetNames | None = None,
+        locale_hint: str | None = None,
     ) -> None:
-        self._engine = FormulaEngine(sheets=sheets)
+        self.engine = FormulaEngine(locale_hint, sheets=sheets)
         self._parsed: dict[tuple[str, str | None], _Definition] = {}
         self._entries: dict[str | None, dict[str, str | None]] = {}
         for item in defined_names or []:
@@ -62,8 +66,53 @@ class NameIndex:
         self._names = {scope: IdentifierIndex(entries) for scope, entries in self._entries.items()}
         self._scopes = sheets or SheetNames(scope for scope in self._entries if scope)
 
+    @classmethod
+    def from_workbook(cls, meta: dict) -> NameIndex:
+        """Use the physical book, including hidden and empty sheets, in every projection."""
+        return cls(
+            meta.get("defined_names"),
+            sheets=SheetNames.from_workbook(meta),
+            locale_hint=meta.get("locale_hint"),
+        )
+
+    def cell_reference(self, node: dict, current: str) -> str | None:
+        """Project a selector operand using exactly the compiler's binding rules."""
+        if node["op"] != "name":
+            return self._scopes.cell_reference(node, current)
+        if node.get("external") or node.get("sheet") == "":
+            return None
+        name = node["value"]
+        if "sheet" in node:
+            name = f"{node['sheet']}!{name}"
+        return self._named_cell(name, current)
+
+    def _named_cell(self, name: str, current: str) -> str | None:
+        found = self._binding(name, current)
+        if found is None or found.formula is None:
+            return None
+        definition = self._definition(found.formula, found.scope)
+        cell = _absolute_cell(definition.ast, found.scope)
+        if cell is None:
+            return None
+        sheet, addr = cell
+        physical = self._scopes.resolve(sheet)
+        return f"{physical}!{addr}" if physical is not None else None
+
     def apply(self, edge: Edge) -> str | None:
         """Resolve one edge and retain the reason a definition could not be parsed."""
+        if edge.named and edge.kind == "range" and edge.unresolved and edge.target:
+            # The scanner retained both operands. Only two absolute cells on
+            # one physical sheet establish an area. Stops are recorded per name.
+            left, sep, right = edge.target.partition(":")
+            if sep:
+                current = _source_sheet(edge.source)
+                first = self._named_cell(left, current)
+                last = self._named_cell(right, current)
+                if first and last and _source_sheet(first) == _source_sheet(last):
+                    edge.target = f"{first}:{last.rpartition('!')[2]}"
+                    edge.abs_col = edge.abs_row = edge.abs_col_end = edge.abs_row_end = True
+                    edge.unresolved = False
+            return None
         if not _is_open_name(edge):
             return
         found = self._binding(str(edge.target), _source_sheet(edge.source))
@@ -133,7 +182,7 @@ class NameIndex:
         if key in self._parsed:
             return self._parsed[key]
         text = formula if formula.startswith("=") else f"={formula}"
-        parsed = self._engine.parse(text, sheet=home or "", addr="A1")
+        parsed = self.engine.parse(text, sheet=home or "", addr="A1")
         self._parsed[key] = _Definition(
             parsed.ast, parsed.reason, _has_external_operand(parsed.ast)
         )
@@ -166,7 +215,7 @@ def _defined_fields(item: object) -> tuple[str, str, str | None] | None:
         name = getattr(item, "name", None)
         formula = getattr(item, "formula", None)
         scope = getattr(item, "sheet", None)
-    if not name or formula is None:
+    if not name or formula is None or scope == "":
         return None
     return str(name), str(formula), str(scope) if scope else None
 
@@ -189,18 +238,23 @@ def _is_open_name(edge: Edge) -> bool:
     )
 
 
+def _absolute_cell(ast: dict | None, home: str | None) -> tuple[str, str] | None:
+    """One-level definitions require a fixed local cell, even in a selector or pair."""
+    if not ast or ast.get("op") != "ref" or ast.get("external"):
+        return None
+    sheet = ast.get("sheet", home)
+    if not sheet or not (ast.get("abs_col") and ast.get("abs_row")):
+        return None
+    return sheet, format_addr(ast["col"], ast["row"])
+
+
 def _apply_formula(edge: Edge, ast: dict[str, Any], *, home: str | None) -> None:
-    if ast.get("op") == "ref":
-        if not (ast.get("abs_col") and ast.get("abs_row")):
-            return
-        sheet = ast.get("sheet") or home
-        if not sheet or "col" not in ast or "row" not in ast:
-            return
+    if cell := _absolute_cell(ast, home):
+        sheet, addr = cell
         edge.kind = "ref"
-        edge.target = f"{sheet}!{format_addr(int(ast['col']), int(ast['row']))}"
+        edge.target = f"{sheet}!{addr}"
         edge.unresolved = False
-        edge.abs_col = bool(ast.get("abs_col"))
-        edge.abs_row = bool(ast.get("abs_row"))
+        edge.abs_col = edge.abs_row = True
         return
     if ast.get("op") != "range" or ast.get("named"):
         return
