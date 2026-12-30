@@ -47,7 +47,7 @@ def report_units(
     bands: list[_HeaderBand] = []
     for block in blocks:
         axes = original_axes.get(block.block_id) or []
-        if not block.rows or not axes:
+        if not axes:
             continue
         header_rows = {axis.header_row for axis in axes}
         value_cols = {p.col for axis in axes for p in axis.periods}
@@ -56,7 +56,7 @@ def report_units(
         header = next(iter(header_rows))
         bands.append(_HeaderBand(
             block, axes, header,
-            max(header, max(r.row for r in block.rows)),
+            max(header, max((r.row for r in block.rows), default=header)),
             min(block.label_col, min(value_cols)), max(block.label_col, max(value_cols)),
         ))
 
@@ -146,9 +146,10 @@ def report_units(
             by_measure = {measure: text for measure, text, _on_axis in local}
             texts = list(by_measure.values())
             inheritable[band.block.block_id] = texts
-            # A lone caption at the legacy position continues to take its
-            # original path; an on-axis caption can still contradict a banner.
-            if any(not on_axis for _measure, _text, on_axis in local):
+            # A shared calendar points at another physical corner. Carry this
+            # ruler's own caption to readers that follow the calendar id.
+            shared = any(axis.id not in band.block.axis_ids for axis in band.axes)
+            if shared or any(not on_axis for _measure, _text, on_axis in local):
                 band.block.report_units = texts
             continue
         if len(band.axes) != 1:

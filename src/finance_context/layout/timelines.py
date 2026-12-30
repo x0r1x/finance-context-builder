@@ -4,6 +4,7 @@ from finance_context.excel.a1 import value_coord
 from finance_context.layout.axes import _derived_axis
 from finance_context.layout.cells import _cell_at, _text
 from finance_context.layout.models import (
+    Axis,
     AxisPeriod,
     Block,
     Layout,
@@ -335,16 +336,23 @@ def _share_repeated_axes(
         kept.append(axis)
     if not alias:
         return blocks, axes
-    by_id = {axis.id: axis for axis in kept}
+    by_id = {axis.id: axis for axis in axes}
     for block in blocks:
         seen: list[str] = []
         for axis_id in block.axis_ids:
             mapped = alias.get(axis_id, axis_id)
             if mapped not in seen:
                 seen.append(mapped)
+        # Only the calendar references are shared. The embedded projection
+        # belongs to this physical ruler, even when the table has no rows.
+        if block.axis is None and seen != block.axis_ids:
+            # Several calendars can occupy one physical row. Keep their
+            # columns together without flattening distinct header levels.
+            rulers = [by_id[key] for key in block.axis_ids]
+            if len({a.header_row for a in rulers}) == 1:
+                block.axis = Axis(
+                    id=block.block_id, row=rulers[0].header_row,
+                    headers=[h for a in rulers for h in project_axis(a).headers],
+                )
         block.axis_ids = seen
-        if len(seen) == 1 and seen[0] in by_id:
-            block.axis = project_axis(by_id[seen[0]])
-        elif len(seen) != 1:
-            block.axis = None
     return blocks, kept

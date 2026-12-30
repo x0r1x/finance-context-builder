@@ -124,8 +124,14 @@ def read(tmp_path_factory, request):
             return _read_layout_sheet(dest, name, meta.model_dump())
         return [c for c in cells if c["sheet"] == name]
 
-    def build(name, *ranges, original=False):
+    def build(name, *ranges, original=False, legacy=False):
         sheet, info = sheets[name]
+        if legacy:
+            # Layouts saved before physical rulers were retained copied the
+            # first projection over every subsequent instance of the calendar.
+            first, second = sheet.blocks
+            second = second.model_copy(update={"axis": first.axis})
+            sheet = sheet.model_copy(update={"blocks": [first, second]})
         full = records(name)
         visible = []
         for rect in ranges:
@@ -215,7 +221,10 @@ def test_shared_calendar_is_not_evidence_of_a_shared_caption(read, name):
                 merge = f"AA{row}:AD{row}" if name == "Span" else None
                 expected = (f"AA{row}", "Units: " + currency, merge)
             assert _sources(local, f"AB{row+2}") == [expected]
-        assert _sources(saved, "AB10") == []
+        assert saved.at("AB10") == local.at("AB10")
+        _, legacy = read(name, *ranges, legacy=True)
+        assert legacy.at("AB10").cached_value == "17"
+        assert _sources(legacy, "AB10") == []
 
 
 def test_shared_calendar_does_not_share_a_unit_field(read):

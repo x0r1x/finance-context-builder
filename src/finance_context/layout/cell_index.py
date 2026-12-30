@@ -5,7 +5,7 @@ from __future__ import annotations
 import re
 from bisect import bisect_left, bisect_right
 from collections import defaultdict
-from collections.abc import Iterable, Iterator, Mapping, Sequence
+from collections.abc import Callable, Iterable, Iterator, Mapping, Sequence
 from dataclasses import dataclass, field
 from itertools import accumulate
 
@@ -15,7 +15,7 @@ from finance_context.excel.models import SheetInfo
 from finance_context.layout.cells import LayoutCell, parse_number
 from finance_context.layout.models import Block, LayoutRow, SheetLayout, TimeAxis, is_value_block
 from finance_context.layout.report_units import _DECLARATION
-from finance_context.layout.resolve import axes_for
+from finance_context.layout.resolve import axes_for, time_axis_from_embedded
 from finance_context.layout.rows import _caption_role
 from finance_context.layout.units import is_block_unit_caption, is_measure_value
 
@@ -218,6 +218,31 @@ class _MergedUnits:
         return tuple(sorted(units, key=lambda u: u.location.col))
 
 
+def _physical_axes(sheet: SheetLayout, block: Block) -> list[TimeAxis] | None:
+    """Recover a repeated ruler without changing the calendar consumers use."""
+    ruler = block.axis
+    if not ruler or not block.axis_ids or ruler.id in block.axis_ids or is_value_block(block.kind):
+        return None
+    local = time_axis_from_embedded(ruler)
+    if len(block.axis_ids) == 1:
+        return [local]
+    # Calendar ids partition the physical header by column. Only use that
+    # partition when it accounts for every column exactly once.
+    by_col = {p.col: p for p in local.periods}
+    calendars = axes_for(sheet, block)
+    if len(by_col) != len(local.periods):
+        return None
+    result = []
+    for calendar in calendars:
+        periods = []
+        for p in calendar.periods:
+            if (physical := by_col.pop(p.col, None)) is None:
+                return None
+            periods.append(physical)
+        result.append(local.model_copy(update={"id": calendar.id, "periods": periods}))
+    return None if by_col else result
+
+
 class PhysicalCellIndex:
     """Index one sheet's IR or layout cells, accepting an iterator over a whole book.
 
@@ -233,8 +258,8 @@ class PhysicalCellIndex:
     Without that evidence the read must reach an independent table or the
     sheet edge on each side. Bounds never make an unread position readable.
 
-    For stacked tables pass detect's original_block_axes before calendar
-    deduplication. The saved layout alone may only retain the first header.
+    A block's embedded ruler is physical, even when its calendar is shared.
+    Explicit original_axes also support older layouts without local rulers.
     """
 
     @staticmethod
@@ -307,20 +332,21 @@ class PhysicalCellIndex:
         self._rows: dict[int, list[_Line]] = defaultdict(list)
         self._cols: dict[int, list[_Line]] = defaultdict(list)
         local = original_axes or {}
-        # Layout may collapse repeated calendars to the first ruler. A
-        # later, disjoint table still owns its slots, but the first table's
-        # physical headings are not evidence for it. Use geometry, not the
-        # order of blocks, to identify the end of that first table.
+        # Older layouts may only retain the first ruler. Never borrow its
+        # captions for a later table, even if the first body was empty.
         first_end: dict[str, int] = {}
         for block in sheet.blocks:
-            if block.axis_ids and block.rows:
-                end = max(row.row for row in block.rows)
+            if block.axis_ids:
+                header = block.axis.row if block.axis else 0
+                end = max((row.row for row in block.rows), default=header)
                 for key in block.axis_ids:
                     first_end[key] = min(first_end.get(key, end), end)
         bands = []
         for block in sheet.blocks:
             axes = local.get(block.block_id)
             shared = set()
+            if axes is None:
+                axes = _physical_axes(sheet, block)
             if axes is None:
                 axes = axes_for(sheet, block)
                 start = min((row.row for row in block.rows), default=0)
@@ -408,6 +434,12 @@ class PhysicalCellIndex:
             return None
         return UnitSource(self._location(row, col), cell.value)
 
+    def _blank(self, row: int, col: int) -> bool:
+        cell = self._cells.get((row, col))
+        if cell is not None:
+            return cell.blank()
+        return any(rect.contains(row, col) for rect in self._read)
+
     def _above(self, row: int, col: int) -> int:
         """Closest barrier, including a caption anchored in the margin."""
         rows = self._by_col.get(col, ())
@@ -418,11 +450,7 @@ class PhysicalCellIndex:
             if span.top <= nearest:
                 break
             if span.left <= col <= span.right:
-                anchor = self._cells.get((span.top, span.left))
-                if anchor is None:
-                    if any(rect.contains(span.top, span.left) for rect in self._read):
-                        continue
-                elif anchor.blank():
+                if self._blank(span.top, span.left):
                     continue
                 return span.top
         return nearest
@@ -527,9 +555,10 @@ class PhysicalCellIndex:
 
     def _report_sources(
         self, bands: list[_Band], bottoms: list[int], i: int,
+        is_declaration: Callable[[UnitSource], bool],
     ) -> Iterator[UnitSource]:
         """Find declarations above the stub, independently of the axis type."""
-        from finance_context.context.measure import has_currency_pair
+        from finance_context.context.measure import has_currency_pair, is_iso_unit_caption
 
         band = bands[i]
         reports = band.block.report_units
@@ -561,14 +590,18 @@ class PhysicalCellIndex:
                         and row not in self._hidden_rows and col not in self._hidden_cols
                     )
                     if (caption or text) in reports or explicit:
-                        if unit := self._unit(row, col, banner=True):
+                        unit = self._unit(row, col, banner=True)
+                        if unit and is_declaration(unit):
                             yield unit
-                    break
-                # A report confirmed by Layout may have an intervening
-                # section heading. Never cross a computation or an amount.
+                            break
+                    if caption:
+                        break
+                # An unconfirmed currency on a quote row is not a declaration
+                # or a reason to discard an independent report above it.
                 if (
-                    not reports or cell.formula is not None or cell.kind() != "text"
-                    or parse_number(text) is not None or has_currency_pair(text)
+                    not (reports or is_iso_unit_caption(text) or has_currency_pair(text))
+                    or cell.formula is not None or cell.kind() != "text"
+                    or parse_number(text) is not None
                 ):
                     break
                 row = self._above(row, col)
@@ -607,8 +640,7 @@ class PhysicalCellIndex:
         corner = self._unit(header, block.label_col, banner=True)
         if corner and corner.location.row == header and is_declaration(corner):
             common.append(corner)
-        common.extend(source for source in self._report_sources(bands, bottoms, i)
-                      if is_declaration(source))
+        common.extend(self._report_sources(bands, bottoms, i, is_declaration))
 
         # Both common and merged captions apply to value slots only.
         # A merge reaching a value column applies only within its span.
@@ -668,10 +700,12 @@ class PhysicalCellIndex:
             return _UnitFields([], [])
         header, = headers
         first = min(slots)
-        spans = {span.left: span for span in self._row_merges(header)}
+        spans = {
+            span.left: span for span in self._row_merges(header)
+            if not self._blank(span.top, span.left)
+        }
         headings = spans.keys() | {
-            c for c in self._by_col if (cell := self._cells.get((header, c)))
-            and (cell.value or cell.formula)
+            c for c in self._by_col if (header, c) in self._cells and not self._blank(header, c)
         }
         left = block.label_col
         fields = _UnitFields([], [], header)
@@ -749,9 +783,14 @@ class PhysicalCellIndex:
         vertical: dict[int, list[AxisSlot]] = defaultdict(list)
         if is_value_block(block.kind) and block.axis:
             for head in block.axis.headers:
+                # Numbers in a Note column may have inferred a value slot.
+                # Its physical heading still bounds the report's stub.
+                role = head.role or "unknown"
+                if role == "value" and (heading := _caption_role(head.text)) in {"note", "index"}:
+                    role = heading
                 horizontal[head.col].append(self._slot(
                     block.axis.id, block.axis.row, head.col, None,
-                    head.hidden, head.role or "unknown",
+                    head.hidden, role,
                 ))
         for axis in axes:
             for period in axis.periods:
