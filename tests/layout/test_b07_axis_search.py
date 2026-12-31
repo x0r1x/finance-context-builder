@@ -33,9 +33,69 @@ _VARIANTS = {
 }
 
 
+def _boundary_sheets(book):
+    for name, amount in (("Ordinary", 24), ("Amounts", 2024), ("Restored", 24)):
+        sh = book.add_worksheet(name)
+        sh.write_row("G5", ["USD"] * 3 + ["EUR"] * 3)
+        sh.write_row("F7", ["Статья", *([2039, 2040, 2041] * 2)])
+        sh.write_row("F8", ["Оплата", 2022, amount, 31, 7, 21, 8])
+        sh.write_row("F9", ["Аренда", 33, 21, 33, 33, 21, 33])
+        sh.set_column("L:L", 10, None, {"hidden": True})
+        sh.write_row("F10", ["Year", 2051, 2052, 2053, 2054, 2055, 2056])
+        sh.write_row("F11", ["Rent", 45, 45, 45, 45, 45, 45])
+
+    for name in ("Corner", "Blank", "NoLabel", "EmptyFirst"):
+        sh = book.add_worksheet(name)
+        sh.write_row("F7", ["Year", 2039, 2040, 2041])
+        if name == "Corner":
+            sh.write("J7", "Год")
+        sh.write_row("K7", [2040, 2041, 2042])
+        sh.write_row("F8", ["Payments", 16, 21, 22])
+        if name != "NoLabel":
+            sh.write("J8", "Отгрузка")
+        first = None if name == "EmptyFirst" else 21
+        sh.write_row("K8", [first, 22, 23])
+        sh.write_row("F9", ["Rent", 18, 19, 21, "Тариф", first, 22, 23])
+
+    for name in ("Plain", "Perpendicular", "Exchange", "Identical"):
+        sh = book.add_worksheet(name)
+        codes = {
+            "Exchange": ("CHF", "CAD"), "Identical": ("CAD", "CAD"),
+        }.get(name, ("CAD", "CHF"))
+        for i in range(10):
+            col = 27 + i
+            sh.write(3, col, codes[i % 2])
+            if name == "Plain":
+                sh.write(4, col, 2054 - i // 2)
+            else:
+                sh.merge_range(4, col, 5, col, 2054 - i // 2)
+        for row, label in enumerate(("Сырьё", "Freight", "Rent"), 7):
+            sh.write_row(f"AA{row}", [label, *([73] * 10)])
+        sh.write_blank("AG8", None, book.add_format())
+        sh.set_column("AK:AK", 9, None, {"hidden": True})
+
+    sh = book.add_worksheet("Subheads")
+    sh.write("E5", "Период")
+    for i in range(10):
+        if i % 2 == 0:
+            sh.merge_range(4, i + 5, 4, i + 6, 2036 + i // 2)
+        sh.merge_range(5, i + 5, 6, i + 5, ("CHF", "EUR")[i % 2])
+    for row, label in enumerate(("Аренда", "Тепло", "Вода"), 8):
+        sh.write_row(f"E{row}", [label, *([15] * 10)])
+
+    sh = book.add_worksheet("Upright")
+    sh.write_row("AB5", ["Year", None, "Freight", "Rent"])
+    for n, year in enumerate([2057, 2055, 2053, 2051] * 2, 5):
+        sh.write(n, 26, "CAD" if n < 9 else "CHF")
+        sh.merge_range(n, 27, n, 28, year)
+        sh.write_row(n, 29, [2022 if n == 5 else 2024 if n == 6 else 73, 73])
+    sh.set_row(12, 12, None, {"hidden": True})
+
+
 def _write(path, epoch):
     with Workbook(path, {"date_1904": epoch}) as book:
         book.set_properties({"created": datetime(2026, 12, 12)})
+        _boundary_sheets(book)
         fmt = book.add_format({"num_format": "dd/mm/yyyy"})
         for name, (left, right) in _VARIANTS.items():
             sh = book.add_worksheet(name)
@@ -308,3 +368,143 @@ def test_window_limits_and_missing_edge(data):
     assert points["H8"].group.cached_value == "USD"
     assert points["K8"].group.location.addr == "J5"
     assert "unread_group" in points["K8"].issues
+
+
+def test_year_like_amounts_do_not_cut_a_labelled_series(data):
+    search, xml, _ = data
+    for name in ("Ordinary", "Amounts", "Restored"):
+        result = search(name)
+        points = _points(result)
+        assert set(points) == {f"{c}{r}" for c in "GHIJKL" for r in (8, 9, 11)}
+        for i, col in enumerate("GHIJKL"):
+            for row in (8, 9, 11):
+                point = points[f"{col}{row}"]
+                header = col + ("7" if row < 10 else "10")
+                assert point.header.location.addr == header
+                assert point.period_key == xml[name][1][header]
+                assert point.label.location.addr == f"F{row}"
+                assert point.slot == (i % 3 if row < 10 else i)
+                assert point.position.location.col_hidden == (col == "L")
+                if row < 10:
+                    assert point.group.location.addr == col + "5"
+                    assert point.group.cached_value == xml[name][1][col + "5"]
+                else:
+                    assert point.group is None
+        assert points["H9"].position.cached_value == points["K9"].position.cached_value == "21"
+        assert points["K8"].period_key == points["H9"].period_key == "2040"
+
+
+def test_empty_corner_does_not_move_the_label_across_tables(data):
+    search, _, _ = data
+    for name in ("Corner", "Blank", "NoLabel", "EmptyFirst"):
+        result = search(name)
+        points = _points(result)
+        assert points["H8"].label.location.addr == "F8"
+        assert points["K9"].label.location.addr == "J9"
+        assert points["K9"].slot == 0
+        assert points["K9"].axis_start.addr == "K7"
+        assert "J8" not in points
+        if name == "NoLabel":
+            assert "K8" not in points and "missing_series_label" in result.issues
+        else:
+            assert points["K8"].label.location.addr == "J8"
+            assert points["K8"].header.location.addr == "K7"
+            assert points["K8"].period_key == points["H8"].period_key == "2040"
+            assert len(points) == 12
+            assert (points["K8"].position.kind == "empty") == (name == "EmptyFirst")
+
+    for omit, ranges in [
+        ("J7", ("A1:AP6", "A7:I7", "K7:AP7", "A8:AP24")),
+        ("J8", ("A1:AP7", "A8:I8", "K8:AP8", "A9:AP24")),
+    ]:
+        result = search("Blank", omit=omit, ranges=ranges)
+        points = _points(result)
+        assert result.unread == (omit,) and "incomplete_window" in result.issues
+        assert points["H8"].label.location.addr == "F8"
+        if omit == "J8":
+            assert "K8" not in points and "missing_series_label" in result.issues
+        else:
+            assert points["K8"].label.location.addr == "J8"
+
+
+@pytest.mark.parametrize("name", ["Plain", "Perpendicular", "Exchange", "Identical"])
+def test_unmerged_groups_above_paired_years(data, name):
+    search, xml, _ = data
+    result = search(name)
+    points = _points(result)
+    assert len(points) == 30
+    assert sum(p.position.kind == "number" for p in points.values()) == 29
+    for i, letter in enumerate("BCDEFGHIJK"):
+        col = "A" + letter
+        for row in (7, 8, 9):
+            p = points[f"{col}{row}"]
+            assert p.label.location.addr == f"AA{row}"
+            assert p.header.location.addr == col + "5"
+            assert p.period_key == xml[name][1][col + "5"]
+            assert p.group.location.addr == col + "4"
+            assert p.group.cached_value == xml[name][1][col + "4"]
+            assert p.slot == p.offset == i
+            assert p.position.location.col_hidden == (col == "AK")
+            assert not p.issues
+    partial = search(name, omit="AC4", ranges=("A1:AP3", "A4:AB4", "AD4:AP4", "A5:AP24"))
+    assert partial.unread == ("AC4",)
+    assert "unread_group" in _points(partial)["AC7"].issues
+    assert _points(partial)["AB7"] == points["AB7"]
+
+
+def test_transposed_mixed_values_under_a_cross_merge(data):
+    search, xml, _ = data
+    points = _points(search("Upright"))
+    assert len(points) == 16
+    for col in ("AD", "AE"):
+        for row in range(6, 14):
+            p = points[f"{col}{row}"]
+            assert p.slot == (row - 6) % 4
+            assert p.period_key == xml["Upright"][1][f"AB{row}"]
+            assert p.header.location.addr == f"AB{row}"
+            assert p.group.location.addr == f"AA{row}"
+            assert p.position.location.row_hidden == (row == 13)
+
+
+def test_cross_merged_subheadings_below_shared_periods(data):
+    search, xml, _ = data
+    result = search("Subheads")
+    assert {r.group_line for r in result.proposals} == {6}
+    points = _points(result)
+    assert len(points) == 30
+    for i, col in enumerate("FGHIJKLMNO"):
+        for row in (8, 9, 10):
+            p = points[f"{col}{row}"]
+            assert p.slot == i
+            assert p.header.location.addr == "FHJLN"[i // 2] + "5"
+            assert p.group.location.addr == col + "6"
+            assert p.group.cached_value == xml["Subheads"][1][col + "6"]
+            assert p.group.location.merge == f"{col}6:{col}7"
+            assert not p.issues
+
+
+@pytest.mark.parametrize("name, omit, ranges, affected, size", [
+    ("Perpendicular", "AG5", ("A1:AP4", "A5:AF5", "AH5:AP5", "A6:AP24"), "AG8", 30),
+    ("Subheads", "J5", ("A1:AP4", "A5:I5", "K5:AP5", "A6:AP24"), "K8", 30),
+    ("Upright", "AB7", ("A1:AP6", "A7:AA7", "AC7:AP7", "A8:AP24"), "AD7", 16),
+])
+def test_unread_merged_year_keeps_the_body(data, name, omit, ranges, affected, size):
+    search, _, _ = data
+    result = search(name, omit=omit, ranges=ranges)
+    assert result.unread == (omit,)
+    points = _points(result)
+    assert len(points) == size
+    assert points[affected].period_key is None
+    assert "unread_period" in points[affected].issues
+    assert _points(search(name))[affected].period_key is not None
+
+
+def test_missing_label_cannot_promote_amounts_to_a_ruler(data):
+    search, _, _ = data
+    result = search("Amounts", omit="F8", ranges=("A1:AP7", "A8:E8", "G8:AP8", "A9:AP24"))
+    assert "missing_series_label" in result.issues
+    assert result.unread == ("F8",)
+    points = _points(result)
+    assert "K8" not in points
+    assert points["K9"].header.location.addr == "K7"
+    assert set(points) == {f"{c}{r}" for c in "GHIJKL" for r in (9, 11)}

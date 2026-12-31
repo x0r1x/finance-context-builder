@@ -65,54 +65,81 @@ class _Scan:
     def line_of(self, cell: Position) -> int:
         return cell.location.col if self.transposed else cell.location.row
 
-    def rulers(self, line: int) -> Iterator[range]:
+    def rulers(self, line: int) -> Iterator[tuple[range, int]]:
+        """Return the extent and the number of physically supported period sites."""
         first = last = None
         keys = set()
-        for place in range(self.places.start, self.places.stop + 1):
-            if place < self.places.stop:
-                addr = self.addr(place, line)
-                site = self.index.at(addr)
-                if not self.transposed and site.kind == "unread":
-                    self.unread.append(addr)
-                header = _anchor(self.index, site)
-                # A covered row/column is not a second ruler. Along a
-                # ruler the same anchor can still serve several subcolumns.
-                if self.line_of(header) != line:
-                    continue
+        support = 0
+        for place in self.places:
+            addr = self.addr(place, line)
+            site = self.index.at(addr)
+            if not self.transposed and site.kind == "unread":
+                self.unread.append(addr)
+            header = _anchor(self.index, site)
+            if self.line_of(header) == line:
                 key, issue = _period(header, self.date1904)
                 if issue in {"unknown_date_system", "invalid_date"}:
                     self.issues.add(issue)
                 if key or header.kind == "date":
+                    if last and place > last + 1 and self.separator(line, last, place):
+                        if len(keys) >= 2:
+                            yield range(first, last + 1), support
+                        first = None
+                        keys.clear()
+                        support = 0
                     first = first or place
                     last = place
                     if key:
                         keys.add(key)
+                        support += 1
                     continue
-                # A gap inside a calendar has a physical offset. Do not
-                # project the missing period or cross an intervening label.
                 if header.kind in {"unread", "empty"}:
                     continue
+            # A merge crossing the line is not another calendar anchor.
             if len(keys) >= 2:
-                yield range(first, last + 1)
+                yield range(first, last + 1), support
             first = last = None
             keys.clear()
+            support = 0
+        if len(keys) >= 2:
+            yield range(first, last + 1), support
+
+    def separator(self, ruler: int, left: int, right: int) -> bool:
+        # Inspect the body, skipping subheadings and continuations of
+        # merged years. A missing period above a value is still a slot.
+        for line in range(ruler + 1, self.lines.stop):
+            edge = self.cell(right, line)
+            if self.line_of(edge) != line or _caption(edge):
+                continue
+            gap = [self.cell(p, line) for p in range(left + 1, right)]
+            if any(_caption(c) for c in gap):
+                return True
+            if any(c.kind in _VALUE_KINDS for c in gap):
+                return False
+            if edge.kind in _VALUE_KINDS:
+                # A gutter may include an unread label. Do not borrow
+                # one from across it, even if the adjacent value is blank.
+                return True
+        return False
 
     def banner(self, ruler: int, places: range) -> int | None:
         for line in range(ruler - 1, self.lines.start - 1, -1):
             cells = [self.cell(p, line) for p in places]
             if any(_period(c, self.date1904)[0] for c in cells):
                 break
-            if any(_caption(c) and c.location.merge for c in cells):
+            if any(_caption(c) for c in cells):
                 return line
-            if any(_caption(c) for c in cells) or all(c.kind == "number" for c in cells):
+            if all(c.kind in _VALUE_KINDS for c in cells):
                 break
         return None
 
-    def stub(self, line: int, first: int) -> int | None:
+    def stub(self, line: int, first: int, ruler: int) -> int | None:
         # A local label can be separated from the data by a unit or
         # whitespace. Do not borrow one across values or unread cells.
         stub = None
         for p in range(first - 1, self.places.start - 1, -1):
+            if _period(self.cell(p, ruler), self.date1904)[0]:
+                break
             cell = self.cell(p, line)
             if _caption(cell):
                 stub = p
@@ -132,7 +159,9 @@ class _Scan:
                         break
         return issues
 
-    def series(self, ruler: int, places: range) -> Iterator[AxisProposal]:
+    def series(
+        self, ruler: int, places: range, amounts: set[str]
+    ) -> Iterator[AxisProposal]:
         group = self.banner(ruler, places)
         started = False
         paths = self.group_paths(ruler, group, places)
@@ -144,18 +173,24 @@ class _Scan:
                 if started:
                     break
                 continue
-            keys = {
-                key
-                for c in cells
-                if self.line_of(c) == line and (key := _period(c, self.date1904)[0])
+            # A few amounts can spell years. A replacement calendar
+            # must explain the numeric strip, not just a prefix of it.
+            fresh = [c for c in cells if self.line_of(c) == line]
+            calendar = {
+                c.location.addr: key for c in fresh if (key := _period(c, self.date1904)[0])
             }
-            if len(keys) >= 2:
+            if len(set(calendar.values())) >= 2 and all(
+                c.location.addr in calendar or c.kind not in _VALUE_KINDS for c in fresh
+            ):
                 break
-            if not any(c.kind in _VALUE_KINDS for c in cells):
-                if not started and any(_caption(c) for c in cells):
+            if not any(c.kind in _VALUE_KINDS for c in fresh):
+                if not started and any(_caption(c) for c in fresh):
                     group = line
                     paths = {}
                 continue
+            # Even a missing row label must not turn the amounts into
+            # another header if this table has a labelled neighbour.
+            amounts.update(calendar)
             # A partially read leading header still has a place when
             # the body establishes its extent, but no inferred period.
             first = places.start
@@ -172,7 +207,7 @@ class _Scan:
                 and self.cell(last, line).kind in _VALUE_KINDS
             ):
                 last += 1
-            stub = self.stub(line, first)
+            stub = self.stub(line, first, ruler)
             if stub is None:
                 self.issues.add("missing_series_label")
                 continue
@@ -220,6 +255,8 @@ def discover_local_axes(
     """Scan a bounded rectangle, returning alternatives before owner selection.
 
     Requires two distinct calendar keys and a labelled line with value evidence.
+    Prefer a supported ruler over a shorter fragment of its own values. Ties
+    remain candidates. An unmerged caption covers only its physical position.
     The index supplies hidden cells, merge anchors and coverage of empty sites.
     For serial dates, pass the workbook's date1904 flag. A larger window than
     262144 positions needs smaller overlapping reads on the same snapshot.
@@ -234,17 +271,31 @@ def discover_local_axes(
     cols, rows = range(left, right + 1), range(top, bottom + 1)
     if len(cols) * len(rows) > _MAX_WINDOW_CELLS:
         return AxisSearch(window, (), (), ("window_too_large",))
-    proposals = []
-    issues = set()
-    for vertical in (False, True):
-        places, lines = (rows, cols) if vertical else (cols, rows)
-        scan = _Scan(index, places, lines, vertical, date1904)
-        for ruler in lines:
-            for span in scan.rulers(ruler):
-                proposals.extend(scan.series(ruler, span))
-        if not vertical:
-            unread = tuple(scan.unread)
-        issues.update(scan.issues)
+    scans = [_Scan(index, cols, rows, False, date1904), _Scan(index, rows, cols, True, date1904)]
+    candidates = [
+        (scan, ruler, span, count)
+        for scan in scans
+        for ruler in scan.lines
+        for span, count in scan.rulers(ruler)
+    ]
+    # A short calendar fragment inside a stronger labelled table can form
+    # a spurious ruler in either direction. Compare both orientations before
+    # assigning roles. Equal support leaves alternatives for the caller.
+    body = {}
+    accepted = {}
+    for i in sorted(range(len(candidates)), key=lambda i: -candidates[i][3]):
+        scan, ruler, span, count = candidates[i]
+        if any(body.get(scan.addr(p, ruler), 0) > count for p in span):
+            continue
+        amounts = set()
+        found = list(scan.series(ruler, span, amounts))
+        if found:
+            accepted[i] = found
+            for addr in amounts:
+                body.setdefault(addr, count)
+    proposals = [item for i in sorted(accepted) for item in accepted[i]]
+    unread = tuple(scans[0].unread)
+    issues = scans[0].issues | scans[1].issues
     if unread:
         issues.add("incomplete_window")
     if not proposals:
