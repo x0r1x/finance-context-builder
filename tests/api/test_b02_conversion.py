@@ -217,5 +217,26 @@ def test_legacy_conversion_without_original_or_extension(tmp_path, models, strea
                 pq.write_table(legacy_index, index)
             assert api.get(url + "context.json").status_code == 409
             _unavailable(api, url + "catalog", {"If-None-Match": "*"})
+        # Lose the entire shared directory and the last records of a
+        # pipeline. Even the matching digest of an OLE file at the ZIP
+        # path cannot prove that this was an original ZIP.
+        book.rename(tmp_path / "saved")
+        (dest / "owner.json").unlink()
+        edges = dest / "graph/edges.parquet"
+        pq.write_table(pq.read_table(edges).replace_schema_metadata(None), edges)
+        for receipt in index.parent.glob(".*.revision*"):
+            receipt.unlink()
+        for remove in (False, True):
+            if remove:
+                index.unlink()
+                edges.unlink()
+            for name in ("context.json", "context.md", "graph.json", "graph.md",
+                         "graph/trace?from=Plan!B2"):
+                assert api.get(url + name).status_code == 409
+            for name in ("catalog", "summary", "observations?q=Долг"):
+                _unavailable(api, url + name, {"If-None-Match": "*"})
+        (book / SOURCE).parent.mkdir(parents=True)
+        shutil.copyfile(renamed, book / SOURCE)
+        assert api.get(url + "context.json").status_code == 409
         cli.build(renamed, data_dir=root)
         assert api.get(url + "observations?q=Долг").json()["observations"][0]["value"] == "331"

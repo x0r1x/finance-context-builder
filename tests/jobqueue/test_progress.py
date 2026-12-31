@@ -119,6 +119,52 @@ def test_stream_key_maxlen_and_terminal_ttl(redis_settings: Settings) -> None:
         raw.close()
 
 
+def test_spawned_job_finishes_its_terminal_event(tmp_path, redis_settings, monkeypatch):
+    from threading import Event
+
+    from finance_context.app import pipeline
+    from finance_context.jobqueue import progress
+
+    # The stage and the terminal event share a FIFO. The writer can still
+    # be in Redis when a short job has already returned from Pipeline.run.
+    raw = redis_client(redis_settings)
+    publisher = ProgressPublisher(redis_settings, raw)
+    monkeypatch.setattr(progress, "_publisher_for", lambda settings: publisher)
+    started, sent = Event(), Event()
+    add = raw.xadd
+
+    def slow_add(key, body, **kwargs):
+        if body["event"] == "succeeded":
+            started.set()
+            sent.wait(.1)
+        result = add(key, body, **kwargs)
+        if body["event"] == "succeeded":
+            sent.set()
+        return result
+
+    def finish(self, *args, **kwargs):
+        progress.emit_progress(self.settings, **_fields())
+        progress.emit_progress(self.settings, **_fields(
+            event="succeeded", status="succeeded", stage="done",
+        ))
+        assert started.wait(2)
+
+    monkeypatch.setattr(raw, "xadd", slow_add)
+    monkeypatch.setattr(pipeline.Pipeline, "run", finish)
+    monkeypatch.setattr(pipeline, "prefer_oom_kill", lambda **kwargs: None)
+    monkeypatch.setattr(pipeline, "configure_logging", lambda **kwargs: None)
+    try:
+        with progress.bind_operation("test-run"):
+            pipeline.run_queued_job(str(tmp_path), _JOB, 1, "local")
+        assert sent.is_set()
+        rows = raw.xrange(events_key(redis_settings, "local", _JOB))
+        assert [fields[b"status"] for _, fields in rows] == [b"running", b"succeeded"]
+        assert all(fields[b"operation"] == b"test-run" for _, fields in rows)
+    finally:
+        sent.wait(2)
+        raw.close()
+
+
 def test_events_key_rejects_a_short_job_id() -> None:
     settings = Settings(_env_file=None)
     with pytest.raises(ValueError):

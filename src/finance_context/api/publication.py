@@ -11,10 +11,10 @@ from finance_context.store.publication import (
     GRAPH,
     PUBLICATION,
     FileSnapshot,
+    legacy_sources,
     owns_publication,
     read_stamp,
     release_inputs,
-    unverified_conversion,
 )
 
 HEADER = "FCB-Publication"
@@ -34,14 +34,14 @@ class PublicationRead:
         self.marker = FileSnapshot.capture(self.dest / PUBLICATION)
         self.stamp = read_stamp(self.marker) if self.marker.identity else {}
         self.book = self.dest if self.stamp.get("colocated") else store.shared_dir(job_id)
-        if not self.marker.identity and unverified_conversion(self.dest, self.book):
-            raise ApiError(409, "report_not_ready")
+        self.used = {self.marker}
+        if not self.marker.identity:
+            self._select_legacy()
         if self.marker.identity and not owns_publication(self.dest, self.stamp):
             raise ApiError(409, "report_not_ready")
         self.release = self.stamp.get("release")
         self.pinned = HEADER in request.headers
         self.parts = {self.marker.path: self.marker}
-        self.used = {self.marker}
         self.available = False
         if self.release:
             try:
@@ -53,6 +53,29 @@ class PublicationRead:
             not self.available or request.headers.getlist(HEADER) != [self.release]
         ):
             raise ApiError(409, "report_not_ready")
+
+    def _select_legacy(self) -> None:
+        if not self.dest.exists():
+            raise ApiError(404, "not_found")
+        sources = legacy_sources(self.dest, self.book)
+        if sources is None:
+            raise ApiError(409, "report_not_ready")
+        if not sources:
+            return
+        # The last local tables can disappear together. A static document
+        # still cannot contradict the surviving IR, even on a conditional HEAD.
+        self.used.update(sources)
+        graph = FileSnapshot.capture(self.dest / GRAPH[0])
+        for root in {self.dest, self.book}:
+            cells = FileSnapshot.capture(root / "ir/cells.parquet")
+            self.used.add(cells)
+            if cells.identity:
+                self.used.add(graph)
+                try:
+                    if not graph.identity or formula_changes(cells, graph):
+                        raise ApiError(409, "report_not_ready")
+                except (OSError, ValueError, KeyError, TypeError) as exc:
+                    raise ApiError(409, "report_not_ready") from exc
 
     def require(self, *inputs: FileSnapshot) -> None:
         """Bind even a cache hit to its actual choice of files, before use."""

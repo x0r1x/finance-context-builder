@@ -53,6 +53,7 @@ from finance_context.jobqueue.progress import (
     current_operation,
     emit_progress,
     enable_progress,
+    flush_progress,
     progress_enabled,
     reset_progress,
 )
@@ -741,6 +742,8 @@ def _run_pipeline_child(
         finally:
             # In-process tests call this too. A leftover deadline would outlive the job.
             _clear_child_watchdog()
+            if progress_enabled():
+                flush_progress(settings)
             flush_logs()
 
 

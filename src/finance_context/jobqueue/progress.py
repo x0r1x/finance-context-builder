@@ -71,7 +71,7 @@ class ProgressPublisher:
         self._settings = settings
         self._client = client
         self._warned = False
-        self._pending: queue.SimpleQueue[dict[str, object]] = queue.SimpleQueue()
+        self._pending: queue.SimpleQueue[dict[str, object] | threading.Event] = queue.SimpleQueue()
         self._thread: threading.Thread | None = None
         self._lock = threading.Lock()
 
@@ -80,6 +80,14 @@ class ProgressPublisher:
             return
         self._start()
         self._pending.put(fields)
+
+    def flush(self, timeout: float) -> None:
+        """Fence earlier events without blocking the publisher on a slow Redis."""
+        if self._thread is None or self._warned:
+            return
+        done = threading.Event()
+        self._pending.put(done)
+        done.wait(timeout)
 
     def publish_now(self, **fields: object) -> str | None:
         return self._send(fields)
@@ -98,7 +106,11 @@ class ProgressPublisher:
     def _loop(self) -> None:
         while True:
             try:
-                self._send(self._pending.get())
+                item = self._pending.get()
+                if isinstance(item, threading.Event):
+                    item.set()
+                else:
+                    self._send(item)
             except Exception:
                 # One bad payload must not kill the thread. Later sends no-op.
                 self._disable()
@@ -149,6 +161,12 @@ def emit_progress(settings: Settings, **fields: object) -> None:
     if operation := current_operation():
         fields.setdefault("operation", operation)
     _publisher_for(settings).emit(**fields)
+
+
+def flush_progress(settings: Settings) -> None:
+    # A spawned child's daemon thread dies with the child. Keep the final
+    # event behind all stage events and bound the delay even on Redis failure.
+    _publisher_for(settings).flush(timeout=0.5)
 
 
 def publish_progress(

@@ -27,7 +27,7 @@ from finance_context.observability import configure_logging
 from finance_context.settings import DEFAULT_DATA_DIR, Settings
 from finance_context.store.filesystem import ensure_data_dir_local
 from finance_context.store.fs import file_lock, write_json
-from finance_context.store.publication import next_generation
+from finance_context.store.publication import job_matches, next_generation
 
 app = typer.Typer(no_args_is_help=True, add_completion=False)
 
@@ -54,6 +54,13 @@ def _read_owner(dest: Path) -> dict:
     return payload if isinstance(payload, dict) else {}
 
 
+def _first_cli_claim(meta: dict) -> bool:
+    # Before the first stage older CLIs wrote only these fields. A POST
+    # already had a job id and source fields when it released .lock.
+    initial = {"status": "queued", "stage": "queued", "rebuild_from": "compile", "generation": 1}
+    return meta == initial or meta == {**initial, "cli_generation": 1}
+
+
 def _interrupted_build(
     meta: dict, same_source: bool, job_id: str, settings: Settings,
 ) -> bool:
@@ -71,14 +78,7 @@ def _interrupted_build(
             return queue.status(rq_job_id(settings.session_id, job_id)) in LOST_STATUSES
         except QueueUnavailable:
             return False
-    if meta.get("status") != "queued" or meta.get("stage") != "queued":
-        return False
-    # The first build of an older CLI left just this minimal record. POST
-    # always adds job_id and source fields under .lock before enqueueing.
-    return (
-        same_source and meta.get("rebuild_from") == "compile"
-        and set(meta) == {"stage", "status", "generation", "rebuild_from"}
-    )
+    return same_source and _first_cli_claim(meta)
 
 
 @app.command()
@@ -142,9 +142,23 @@ def build(
                 dest / "owner.json",
                 {"content_sha256": digest, "source_filename": source.name},
             )
-            stale = "compile" if source_changed else stale_from_meta(meta)
+            # A crash before the first stage leaves only this claim. Scope
+            # it as strictly as the eventual result, including for -o.
+            claim = {
+                "job_id": job_id, "source_filename": source.name, "content_sha256": digest,
+                **({"mode": "export"} if export else {"session": settings.session_id}),
+            }
+            # Recover the first CLI generation under both locks only. An
+            # unscoped record never establishes session ownership for HTTP.
+            if not source_changed and _first_cli_claim(meta):
+                meta = {**meta, **claim}
+            if not source_changed and job_matches(dest, meta, export=export, for_rebuild=True):
+                for key in ("publisher", "stages"):
+                    if key in meta:
+                        claim[key] = meta[key]
+            stale = "compile" if source_changed else stale_from_meta(claim)
             generation = next_generation(dest, meta, export=export)
-            record_rebuild_stage(dest, stale, generation=generation, cli=True)
+            record_rebuild_stage(dest, stale, generation=generation, cli=True, claim=claim)
         try:
             doc = execute_job(
                 Pipeline(settings, export=export),

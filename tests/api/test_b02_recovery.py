@@ -100,6 +100,9 @@ def test_interrupted_build_and_two_concurrent_retries(tmp_path, monkeypatch, cap
     assert subprocess.run([sys.executable, "-c", crash, *args]).returncode == 81
     queued = json.loads(meta.read_bytes())
     assert (queued["generation"], queued["status"]) == (1, "queued")
+    assert (queued["session"], queued["job_id"], queued["source_filename"]) == (
+        "local", job, file.name,
+    )
     execute = cli.execute_job
 
     def overlap(*args, **kwargs):
@@ -118,6 +121,28 @@ def test_interrupted_build_and_two_concurrent_retries(tmp_path, monkeypatch, cap
     cli.build(file, data_dir=tmp_path)
     assert capsys.readouterr().out.strip().endswith("reused")
     assert json.loads(meta.read_bytes()) == done
+
+
+@pytest.mark.parametrize("with_counter", [False, True])
+def test_first_cli_claim_survives_an_upgrade(tmp_path, monkeypatch, capsys, with_counter):
+    monkeypatch.setenv("SESSION_ID", "local")
+    file = tmp_path / "first.xlsx"
+    digest = sha256(_source(file, True)).hexdigest()
+    dest = session_job_dir(tmp_path, job_id_for(digest))
+    record = dest / "meta/meta.json"
+    record.parent.mkdir(parents=True)
+    (dest / "owner.json").write_text(json.dumps({
+        "content_sha256": digest, "source_filename": file.name,
+    }))
+    initial = {"stage": "queued", "status": "queued", "generation": 1, "rebuild_from": "compile"}
+    if with_counter:
+        initial["cli_generation"] = 1
+    record.write_text(json.dumps(initial))
+    for expected in ("succeeded", "reused"):
+        cli.build(file, data_dir=tmp_path)
+        assert capsys.readouterr().out.strip().endswith(expected)
+        done = json.loads(record.read_bytes())
+        assert (done["generation"], done["session"]) == (2, "local")
 
 
 def test_cli_cannot_take_a_real_queued_job(tmp_path, monkeypatch):

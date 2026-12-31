@@ -9,6 +9,7 @@ from hashlib import file_digest, sha256
 from pathlib import Path
 from stat import S_ISREG
 from uuid import uuid4
+from zipfile import is_zipfile
 
 import pyarrow as pa
 import pyarrow.parquet as pq
@@ -269,38 +270,82 @@ def _legacy_owner(part: FileSnapshot) -> str | None:
 
 
 @lru_cache(maxsize=128)
-def _legacy_xls(context: FileSnapshot) -> bool:
-    # A partial restore may leave only the export, without source or owner.
-    data = read_stamp(context).get("meta")
-    return isinstance(data, dict) and str(data.get("source_filename")).lower().endswith(".xls")
+def _original_zip(part: FileSnapshot, job_id: str) -> bool:
+    # A restored OLE file can have the correct digest even at the ZIP path.
+    if job_id_for(part.digest()) != job_id:
+        return False
+    with open_inputs(part), read_path(part.path).open("rb") as stream:
+        return stream.read(4) == b"PK\x03\x04" and is_zipfile(stream)
+
+
+@lru_cache(maxsize=128)
+def _unversioned_report(context: FileSnapshot, record: FileSnapshot, job_id: str) -> bool:
+    """Identify direct reports from before the upload pipeline."""
+    meta = read_stamp(record)
+    if any(k in meta for k in ("generation", "publisher", "stages", "build_commit")):
+        return False
+    if not context.identity:
+        return meta.get("job_id") == job_id
+    report = read_stamp(context)
+    embedded = report.get("meta")
+    if not isinstance(embedded, dict) or embedded.get("job_id") != job_id:
+        return False
+    if "content_sha256" not in embedded and "source_filename" not in embedded:
+        return "schema_version" not in embedded and "schema_version" not in report
+    # Direct publishers assigned their own ids. Their mutable ETag record
+    # can differ from the document. Neither digest may identify an upload:
+    # the original id survives even the loss of the shared directory.
+    if meta.get("job_id") != job_id:
+        return False
+    for fields in (embedded, meta):
+        digest = fields.get("content_sha256")
+        if not isinstance(digest, str) or not digest or job_id_for(digest) == job_id:
+            return False
+        if str(fields.get("source_filename")).lower().endswith(".xls"):
+            return False
+    return True
+
+
+def legacy_sources(dest: Path, book: Path) -> tuple[FileSnapshot, ...] | None:
+    """Return the selected upload evidence, () for direct reports, None on uncertainty."""
+    try:
+        roots = {dest, book}
+        conversion = tuple(
+            FileSnapshot.capture(root / name)
+            for root in roots for name in ("source.xls", "source/conversion.json")
+        )
+        if any(part.identity for part in conversion):
+            return None
+        if not job_session(dest):
+            return ()
+        sources = tuple(FileSnapshot.capture(root / "source/source.xlsx") for root in roots)
+        present = [part for part in sources if part.identity and part.identity[2]]
+        if present:
+            # Old builds may have accepted a newer ZIP from a different XLS.
+            # Its actual bytes, not the report's filename, must identify the job.
+            if not all(_original_zip(part, dest.name) for part in present):
+                return None
+            return conversion + sources
+        pipeline = (dest / "owner.json", book / COMPILE, book / "raw/workbook.json")
+        if any(path.exists() for path in pipeline):
+            return None
+        context = FileSnapshot.capture(dest / CONTEXT[0])
+        record = FileSnapshot.capture(dest / "meta/meta.json")
+        return () if _unversioned_report(context, record, dest.name) else None
+    except (OSError, ValueError):
+        return None
 
 
 def unverified_conversion(dest: Path, book: Path) -> bool:
-    # A B0 conversion may have been adopted by mtime. Even matching job IDs
-    # in all four documents do not establish which XLS supplied their values.
-    try:
-        verified = False
-        for root in {dest, book}:
-            if (root / "source.xls").exists() or (root / "source/conversion.json").exists():
-                return True
-            zip_file = FileSnapshot.capture(root / "source/source.xlsx")
-            if job_session(dest) and zip_file.identity and zip_file.identity[2]:
-                if job_id_for(zip_file.digest()) != dest.name:
-                    return True
-                verified = True
-        # An old staged job can retain the original OLE digest and name
-        # even though every document was built from a different ZIP. Only
-        # an original identifying this job is evidence for a ZIP build.
-        if not verified and job_session(dest) and (
-            (dest / "owner.json").exists()
-            or (book / COMPILE).exists()
-            or (book / "raw/workbook.json").exists()
-            or "stages" in read_stamp(dest / "meta/meta.json")
-        ):
-            return True
-        return not verified and _legacy_xls(FileSnapshot.capture(dest / CONTEXT[0]))
-    except (OSError, ValueError):
-        return True
+    return legacy_sources(dest, book) is None
+
+
+def _pre_marker_table(part: FileSnapshot) -> bool:
+    receipt = part._revision
+    return (
+        not receipt.exists() and not receipt.with_suffix(".revision.head").exists()
+        and (not part.identity or _schema(part) is None)
+    )
 
 
 def _legacy_documents(dest: Path, parts: tuple[FileSnapshot, ...]) -> bool:
@@ -315,33 +360,21 @@ def _legacy_documents(dest: Path, parts: tuple[FileSnapshot, ...]) -> bool:
     context = FileSnapshot.capture(dest / CONTEXT[0])
     graph = FileSnapshot.capture(dest / GRAPH[0])
     try:
-        # A table carrying our provenance tag requires a commit marker even
-        # when meta.json was lost too. Older pipelines had stages but no tag.
-        index = FileSnapshot.capture(dest / "graph/index.parquet")
-        if index.identity:
-            # Restoring a pre-marker index cannot erase newer receipts.
-            if _schema(index) is not None:
+        # A pre-marker pipeline wrote a pair of untagged tables. Losing
+        # compile.json cannot make a surviving revision or tag disappear.
+        tables = tuple(FileSnapshot.capture(dest / name) for name in GRAPH[2:])
+        if not all(_pre_marker_table(part) for part in tables):
+            return False
+        if any(part.identity for part in tables):
+            if not all(part.identity for part in tables):
                 return False
-            edges = FileSnapshot.capture(dest / "graph/edges.parquet")
-            if index._revision.exists() or (edges.identity and _schema(edges) is not None):
-                # A pre-marker document-only restore may have lost every
-                # pipeline record. Never let an old index bypass a live IR.
-                book = shared_book_dir(dest.parents[3], dest.name)
-                if meta or (dest / "owner.json").exists() or any(
-                    (root / COMPILE).exists() for root in (dest, book)
-                ):
-                    return False
-        elif (
-            "stages" in meta
-            or (dest / "owner.json").exists()
-            or index._revision.exists()
-            or (
-                (edges := FileSnapshot.capture(dest / "graph/edges.parquet")).identity
-                and _schema(edges) is not None
-            )
-        ):
-            # Loss of a publication and its index cannot turn an interrupted
-            # job into a standalone four-document export.
+            book = shared_book_dir(dest.parents[3], dest.name)
+            if not all(
+                _pre_marker_table(FileSnapshot.capture(root / name))
+                for root in {book, dest} for name in ("ir/cells.parquet", "ir/cell_edges.parquet")
+            ):
+                return False
+        elif "stages" in meta or (dest / "owner.json").exists():
             return False
         if not context.identity and not graph.identity:
             # During legacy invalidation a direct trace can still use the
@@ -434,16 +467,24 @@ def job_matches(
     marker: FileSnapshot | None = None,
 ) -> bool:
     """A lost output invalidates visibility, but not its owner's stage map."""
-    session = not export and job_session(dest) is not None
-    if session and (
-        meta.get("mode") == "export"
-        or meta.get("job_id", dest.name) != dest.name
-        or meta.get("session", dest.parent.parent.name) != dest.parent.parent.name
-    ):
-        return False
+    session = None if export else job_session(dest)
+    marker = marker or FileSnapshot.capture(dest / PUBLICATION)
+    if session:
+        if meta.get("job_id", dest.name) != dest.name or meta.get("mode") == "export":
+            return False
+        if "session" in meta:
+            if meta["session"] != session:
+                return False
+        elif (
+            marker.identity or any((dest / name).exists() for name in ("owner.json", *GRAPH[2:]))
+            or any(k in meta for k in ("operation", "release", "build_commit"))
+            or ("generation" in meta and ("schema_version" in meta or "questions" in meta))
+        ):
+            # Old queue records predate session claims. A pipeline record
+            # needs an explicit owner even if failure erased its stages.
+            return False
     if meta.get("status") not in {"succeeded", "degraded", "needs_input"}:
         return True
-    marker = marker or FileSnapshot.capture(dest / PUBLICATION)
     if not marker.identity:
         # Old standalone exports also omitted the random release for
         # reproducibility. They are never evidence of a completed session.

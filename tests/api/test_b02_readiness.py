@@ -4,6 +4,7 @@ import json
 import shutil
 import time
 from concurrent.futures import ThreadPoolExecutor
+from hashlib import sha256
 from threading import Event
 
 import pyarrow.parquet as pq
@@ -23,6 +24,7 @@ from tests.api.test_b02_recovery import _replace
 from tests.api.test_b02_restore import _rewrite
 
 from finance_context.api.app import create_app
+from finance_context.app import pipeline
 from finance_context.jobqueue.progress import events_key, read_events
 from finance_context.jobqueue.queue import INFLIGHT_STATUSES, redis_client, rq_job_id
 from finance_context.jobqueue.spawn import run_lock_busy
@@ -73,10 +75,13 @@ def test_completed_record_requires_the_whole_release(tmp_path, monkeypatch, stre
 
 
 @pytest.mark.parametrize("stream", [False, True])
-def test_old_index_does_not_downgrade_an_incomplete_release(tmp_path, stream):
+@pytest.mark.parametrize("lost", ["compile", "edges"])
+def test_old_index_does_not_downgrade_an_incomplete_release(tmp_path, stream, lost):
     data = _model(tmp_path / "input.xlsx", "SUM(M18:M18)", "44", "44")
     api, dest, book, url = _publish(tmp_path, data, stream=stream)
     index = dest / "graph/index.parquet"
+    edges = dest / "graph/edges.parquet"
+    old_edges = pq.read_table(edges).replace_schema_metadata(None)
     cells = book / "ir/cells.parquet"
     with api:
         pin = api.head(url + "catalog").headers[PIN]
@@ -97,6 +102,42 @@ def test_old_index_does_not_downgrade_an_incomplete_release(tmp_path, stream):
         (dest / "meta/meta.json").unlink()
         assert api.get(url + "context.json").status_code == 409
         assert api.get(url + "graph.json").status_code == 409
+        (dest / "owner.json").unlink(missing_ok=True)
+        if lost == "compile":
+            (book / "ir/compile.json").unlink()
+        else:
+            for receipt in index.parent.glob(".*.revision*"):
+                receipt.unlink()
+            (dest / "graph/edges.parquet").unlink()
+        assert api.get(url + "graph.json").status_code == 409
+        assert api.get(url + "context.json").status_code == 409
+        for name in ("summary", "catalog", "observations?q=Result&precedent_depth=1"):
+            _unavailable(api, url + name, {"If-None-Match": "*"})
+
+        # Even a bare four-document restore or a fully untagged pair
+        # must not validate the old formula against contradictory live IR.
+        index_data = index.read_bytes()
+        for receipt in index.parent.glob(".*.revision*"):
+            receipt.unlink()
+        index.unlink()
+        edges.unlink(missing_ok=True)
+        (book / "ir/compile.json").unlink(missing_ok=True)
+        assert api.get(url + "graph.json").status_code == 409
+        _unavailable(api, url + "summary", {"If-None-Match": "*"})
+        index.write_bytes(index_data)
+        pq.write_table(old_edges, edges)
+        pq.write_table(pq.read_table(cells).replace_schema_metadata(None), cells)
+        assert api.get(url + "graph.json").status_code == 409
+        _unavailable(api, url + "summary", {"If-None-Match": "*"})
+
+        again, _, _, _ = _publish(tmp_path, data, stream=stream, generation=2)
+        again.close()
+        assert api.get(url + "graph.json", headers={PIN: pin}).status_code == 409
+        fresh = api.head(url + "summary").headers[PIN]
+        assert fresh != pin
+        trace = api.get(url + "graph/trace?from=Plan!M20", headers={PIN: fresh})
+        assert trace.status_code == 200
+        assert any(node["addr"] == "M18" for node in trace.json()["nodes"])
 
 
 @pytest.mark.parametrize("stream", [False, True])
@@ -120,6 +161,61 @@ def test_untagged_export_without_stages_is_not_a_job(tmp_path, stream):
                 _replace(record, json.dumps(metadata).encode())
                 _hidden(api, url.rstrip("/"))
                 assert "External.xlsx" not in api.get(url + "context.json").text
+
+
+@pytest.mark.parametrize("stream", [False, True])
+def test_interrupted_export_cannot_advance_a_session(tmp_path, monkeypatch, stream):
+    for flag in ("PARSE_STREAMING", "JSON_STREAM", "GRAPH_STREAM"):
+        monkeypatch.setenv(flag, str(stream))
+    source = tmp_path / "source.xlsx"
+    data = _model(source, "M18", "44", "44")
+    client, dest, _, url = _publish(tmp_path / "data", data, session="local", stream=stream)
+    export = tmp_path / "outside"
+    (export / "source").mkdir(parents=True)
+    (export / "source/source.xlsx").write_bytes(data)
+    settings = client.app.state.ctx.settings
+    client.close()
+
+    def interrupt(**kwargs):
+        raise RuntimeError("interrupted")
+
+    with monkeypatch.context() as patch:
+        patch.setattr(pipeline, "build_context", interrupt)
+        with pytest.raises(RuntimeError, match="interrupted"):
+            pipeline.Pipeline(settings, export=True).run(
+                export, job_id=dest.name, generation=9, source_filename="Внешний.xlsx",
+                content_sha256=sha256(data).hexdigest(),
+            )
+    exported = export / "meta/meta.json"
+    interrupted = json.loads(exported.read_bytes())
+    pipeline.mark_job_failed(export, dest.name, "RuntimeError", 9)
+    failed = json.loads(exported.read_bytes())
+    assert interrupted["status"] == "running"
+    assert failed["status"] == "failed" and "stages" not in failed
+    for old in (interrupted, failed):
+        old.pop("mode")  # The old exporter did not record its mode.
+    partial = dict(failed)
+    partial.pop("build_commit")
+    partial.pop("schema_version")
+    with _app(tmp_path) as api:
+        record = dest / "meta/meta.json"
+        assert api.get(url.rstrip("/")).json()["status"] == "succeeded"
+        marker = dest / PUBLICATION
+        saved = marker.read_bytes()
+        for lost in (False, True):
+            if lost:
+                marker.unlink()
+            for foreign in (interrupted, failed, partial):
+                _replace(record, json.dumps(foreign).encode())
+                _hidden(api, url.rstrip("/"))
+                assert "Внешний" not in api.get(url + "summary").text
+        _replace(marker, saved)
+        assert _upload(api, source).status_code == 202
+        assert _wait_for_terminal(api, dest.name)["status"] == "succeeded"
+        own = json.loads(record.read_bytes())
+        assert (own["generation"], own["source_filename"]) == (2, "model.xlsx")
+        assert api.get(ROOT).json()[0]["source_filename"] == "model.xlsx"
+        assert '"generation":2' in api.get(url + "events").text
 
 
 def _wait_idle(api, dest):

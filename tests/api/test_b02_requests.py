@@ -84,20 +84,36 @@ def test_missing_range_input_is_not_an_empty_grid(tmp_path, stream, span, first,
 def test_unpinned_pipeline_tables_require_republication(tmp_path, stream):
     data = _source(tmp_path / "legacy.xlsx", True)
     api, dest, book, url = _publish(tmp_path, data, stream=stream)
-    (dest / PUBLICATION).unlink()
-    for path in (dest / "graph/index.parquet", book / "ir/cells.parquet"):
-        table = pq.read_table(path).replace_schema_metadata(None)
-        pq.write_table(table, path)
+    pin = "FCB-Publication"
     with api:
-        for name in _DOCS:
-            assert api.get(url + name).status_code == 200
-        trace = url + "graph/trace?from=Budget!F11"
-        deep = url + "observations?q=Copy&precedent_depth=1"
-        _unavailable(api, deep, {"If-None-Match": "*"})
-        assert api.get(trace).status_code == 409
-        _publish(tmp_path, data, generation=2, stream=stream)
-        assert api.get(trace).json()["nodes"][1]["cached_value"] == "13"
-        assert api.get(deep).status_code == 200
+        trace = "graph/trace?from=Budget!F11"
+        deep = "observations?q=Copy&precedent_depth=1"
+        routes = (*_DOCS, trace, "graph/trace.md?from=Budget!F11", "observations?q=Copy", deep)
+        before = {name: api.get(url + name) for name in routes}
+        original = before["catalog"].headers[pin]
+        assert all(r.status_code == 200 and r.headers[pin] == original for r in before.values())
+
+        # Removing a marker and two tags leaves the session's v3 receipt.
+        # It does not recreate an older, standalone document export.
+        (dest / PUBLICATION).unlink()
+        for path in (dest / "graph/index.parquet", book / "ir/cells.parquet"):
+            table = pq.read_table(path).replace_schema_metadata(None)
+            pq.write_table(table, path)
+        assert json.loads((dest / "meta/meta.json").read_bytes())["release"] == original
+        for name in routes:
+            assert api.get(url + name).status_code == 409
+        for name in ("summary", "catalog", "observations?q=Copy", deep):
+            _unavailable(api, url + name, {"If-None-Match": before[name].headers["etag"]})
+
+        again, _, _, _ = _publish(tmp_path, data, generation=2, stream=stream)
+        again.close()
+        current = api.head(url + "catalog").headers[pin]
+        assert current != original
+        for name in routes:
+            assert api.get(url + name, headers={pin: original}).status_code == 409
+            restored = api.get(url + name, headers={pin: current})
+            assert restored.status_code == 200 and restored.content == before[name].content
+        assert api.get(url + trace).json()["nodes"][1]["cached_value"] == "13"
 
 
 @pytest.mark.parametrize("stream", [False, True])

@@ -238,8 +238,23 @@ def test_legacy_restore_without_pipeline_records(tmp_path, stream):
     pq.write_table(pa.Table.from_pylist(rows, schema=table.schema), path)
     damaged = path.read_bytes()
     with api:
-        for route in ("context.json", "graph.json", "context.md", "graph.md", "catalog", "summary"):
-            assert api.get(url + route).status_code == 200
+        routes = ("context.json", "graph.json", "context.md", "graph.md", "catalog", "summary")
+        # The remaining tags and receipts still identify an incomplete v3.
+        for route in routes:
+            assert api.get(url + route).status_code == 409
+        # Model the pre-marker table pair and IR, neither of which had
+        # table provenance or revision records. Keep the real original ZIP.
+        for part in (dest / "graph/edges.parquet", book / "ir/cell_edges.parquet"):
+            pq.write_table(pq.read_table(part).replace_schema_metadata(None), part)
+        for folder in (dest / "graph", book / "ir"):
+            for receipt in folder.glob(".*.revision*"):
+                receipt.unlink()
+        for stage in ("raw", "layout"):
+            (book / stage / "inputs.json").unlink()
+        for route in routes:
+            response = api.get(url + route)
+            assert response.status_code == 200 and "FCB-Publication" not in response.headers
+        assert api.head(url + "summary", headers={"If-None-Match": "*"}).status_code == 304
         assert api.get(url + "graph/trace?from=Budget!F11").status_code == 409
         deep = url + "observations?q=Copy&precedent_depth=1"
         _unavailable(api, deep, {"If-None-Match": "*"})
