@@ -513,6 +513,11 @@ class PhysicalCellIndex:
             if other.left > band.right or (row < band.header and other.right >= band.right):
                 right = min(right, other.left - 1)
 
+        complete = left == right and (row, left) in self._cells
+        complete = complete or self._last_unread(row, right) < left
+        if not complete and row in bounds:
+            return _CaptionRow()
+
         # Both transposed series and non-calendar value fields have
         # their own names. Still check these cells for a quote below.
         series = {line.label.col for line in band.series}
@@ -520,6 +525,8 @@ class PhysicalCellIndex:
             series.update(slot.header.col for slot in band.slots if slot.role == "value")
         candidates = set()
         plain = []
+        rate = None
+        label = None
         for col in self._columns(left, right):
             if col in periods:
                 continue
@@ -530,9 +537,12 @@ class PhysicalCellIndex:
             if cell.value is None or cell.type in {"e", "b", "d"}:
                 return _CaptionRow()
             if parse_number(text) is not None or has_currency_pair(text):
-                return _CaptionRow(rate_col=col)
+                rate = col
+                continue
             if cell.type == "n":
                 return _CaptionRow()
+            if _RATE_LABEL.fullmatch(text):
+                label = col
             if col in series:
                 continue
             role = _caption_role(text)
@@ -546,11 +556,15 @@ class PhysicalCellIndex:
             elif text and role != "label":
                 plain.append(col)
 
-        # A visible rate can rule out a caption in a crop, but confirming
-        # a standalone caption requires both edges of the physical row.
-        singleton = left == right and (row, left) in self._cells
-        if not singleton and self._last_unread(row, right) >= left:
+        # Without physical bounds only a contiguous, explicitly labelled
+        # quote can establish its own extent. Never infer a caption from it.
+        if not complete and (
+            label is None or rate is None
+            or self._last_unread(row, max(label, rate)) >= min(label, rate)
+        ):
             return _CaptionRow()
+        if rate is not None:
+            return _CaptionRow(rate_col=rate)
 
         # A merge physically connects a caption to its columns even next
         # to free text. An unmerged caption still needs to stand alone.
@@ -569,7 +583,11 @@ class PhysicalCellIndex:
         caption_row: Callable[[int], _CaptionRow],
     ) -> Iterator[UnitSource]:
         """Find declarations above the stub, independently of the axis type."""
-        from finance_context.context.measure import has_currency_pair, is_iso_unit_caption
+        from finance_context.context.measure import (
+            has_currency_pair,
+            is_currency_pair,
+            is_iso_unit_caption,
+        )
 
         band = bands[i]
         reports = band.block.report_units
@@ -593,18 +611,16 @@ class PhysicalCellIndex:
                     break
                 text = (cell.value or "").strip()
                 caption = _declaration(text)
-                quote = is_iso_unit_caption(text) or has_currency_pair(text)
+                quote = (
+                    is_iso_unit_caption(text) or has_currency_pair(text)
+                    or _RATE_LABEL.fullmatch(text) is not None
+                )
                 # A heading covering values belongs only to those columns.
                 # Cross it only with evidence of a quote in this table.
-                if span and span.right >= band.first_value:
-                    if caption or not (quote or _RATE_LABEL.fullmatch(text)):
-                        break
-                    rate = caption_row(row).rate_col
-                    if rate is None:
-                        break
-                    if self._last_unread(row, max(span.right, rate)) >= min(anchor, rate):
-                        break
-                if caption or text in reports:
+                covers_values = span is not None and span.right >= band.first_value
+                if covers_values and (caption or not quote):
+                    break
+                if not covers_values and (caption or text in reports):
                     # Without Layout confirmation require a visible, named
                     # declaration over the stub, never just a nearby currency.
                     explicit = (
@@ -625,7 +641,16 @@ class PhysicalCellIndex:
                     break
                 # A quoted currency has the same role whether its text was
                 # typed or cached. Other computations still stop the search.
-                if not quote and (not reports or cell.formula is not None):
+                if quote:
+                    # A standalone pair proves itself within its own span.
+                    # A separate rate requires evidence from the whole row.
+                    rate = anchor if is_currency_pair(text) else caption_row(row).rate_col
+                    if rate is None:
+                        break
+                    end = span.right if span else col
+                    if self._last_unread(row, max(end, rate)) >= min(anchor, rate):
+                        break
+                elif not reports or cell.formula is not None:
                     break
                 row = self._above(row, col)
 

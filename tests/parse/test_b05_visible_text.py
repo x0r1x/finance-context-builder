@@ -73,6 +73,32 @@ def test_ir_without_raw_cannot_certify_visible_text(tmp_path, stream):
 
 
 @pytest.mark.parametrize("stream", [False, True])
+def test_fresh_raw_does_not_certify_surviving_ir(tmp_path, stream):
+    source = tmp_path / "report.xlsx"
+    build_xlsx(source, sheets=[SheetSpec("Report", [CellSpec("H2", "EU", type="inlineStr")])])
+    cfg = Settings(parse_streaming=stream, _env_file=None)
+    raw = tmp_path / "raw"
+    meta = raw / "workbook.json"
+    parse_workbook(source, tmp_path, settings=cfg)
+    original = meta.read_bytes()
+    legacy = json.loads(original)
+    legacy.pop("visible_text_version")
+    meta.write_text(json.dumps(legacy), encoding="utf-8")
+    compile_workbook(tmp_path, settings=cfg)
+    meta.write_bytes(original)
+    assert raw_needs_reparse(raw)
+
+    compile_workbook(tmp_path, settings=cfg)
+    assert not raw_needs_reparse(raw)
+    manifest = tmp_path / "ir/compile.json"
+    current = json.loads(manifest.read_bytes())
+    assert current.pop("visible_text_version") == json.loads(original)["visible_text_version"]
+    for payload in (current, dict(current, visible_text_version="old"), []):
+        manifest.write_text(json.dumps(payload), encoding="utf-8")
+        assert raw_needs_reparse(raw)
+
+
+@pytest.mark.parametrize("stream", [False, True])
 def test_only_a_fresh_parse_certifies_visible_text(tmp_path, stream):
     path = tmp_path / "book.xlsx"
     build_xlsx(path, sheets=[SheetSpec("Статьи", [CellSpec("B4", "EUR", type="inlineStr")])])

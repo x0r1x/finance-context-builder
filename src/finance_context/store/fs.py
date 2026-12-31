@@ -374,11 +374,13 @@ def raw_needs_reparse(raw: Path) -> bool:
     """Без типа исходной ячейки кэш нельзя использовать для новой сборки."""
     cells = raw / "cells.parquet"
     meta = raw / "workbook.json"
+    ir = raw.parent / "ir"
+    manifest = ir / "compile.json"
+    reusable_ir = manifest.is_file() and (ir / "cells.parquet").is_file()
     if not cells.is_file() and not meta.is_file():
         # Parsing fresh metadata cannot certify the text of surviving IR.
         # Without a compile manifest the pipeline already recompiles cells.
-        ir = raw.parent / "ir"
-        return (ir / "cells.parquet").is_file() and (ir / "compile.json").is_file()
+        return reusable_ir
     logger = logging.getLogger("finance_context.pipeline")
     if not cells.is_file() or not meta.is_file():
         logger.warning("cache_rebuild reason=incomplete_raw")
@@ -394,6 +396,16 @@ def raw_needs_reparse(raw: Path) -> bool:
     if version != VISIBLE_TEXT_VERSION:
         logger.info("cache_rebuild reason=legacy_visible_text")
         return True
+    # The raw files can be replaced independently of an older compilation.
+    if reusable_ir:
+        try:
+            compiled = json.loads(manifest.read_bytes())
+        except (OSError, ValueError):
+            logger.warning("cache_rebuild reason=invalid_compile_manifest")
+            return True
+        if not isinstance(compiled, dict) or compiled.get("visible_text_version") != version:
+            logger.info("cache_rebuild reason=legacy_ir_visible_text")
+            return True
     try:
         if "cache_type" in pq.read_schema(cells).names:
             return False

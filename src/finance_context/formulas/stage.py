@@ -178,7 +178,11 @@ def compile_workbook(
             spill.unlink(missing_ok=True)
     write_json(
         dest_dir / "ir" / "compile.json",
-        {"schema_id": compile_schema_id(), "files": list(COMPILE_FILES)},
+        {
+            "schema_id": compile_schema_id(),
+            "files": list(COMPILE_FILES),
+            "visible_text_version": meta.get("visible_text_version"),
+        },
         stream=chosen.json_stream,
     )
     if spill is None:

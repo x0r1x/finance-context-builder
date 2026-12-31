@@ -104,6 +104,29 @@ def _book(path):
             sheet.write_row("N9", ["Статья", "Примечание", 2042, 2043, 2044])
             sheet.write_row("N10", ["Сбор", "База", 21, 21, 21])
             sheet.write_row("N11", ["Налог", "План", 21, 21, 21])
+        for label in ("Курс валют", "Exchange rate", "PairInMerge", "PairOutside"):
+            sheet = book.add_worksheet(label)
+            sheet.write("O4", "Units: CHF")
+            caption = {"PairInMerge": "CAD/JPY", "PairOutside": "CAD"}.get(label, label)
+            sheet.merge_range("N7:Q7", caption)
+            sheet.write_formula("N7", f'="{caption}"', None, caption)
+            sheet.write("S7", "CAD/JPY" if label == "PairOutside" else 0.87)
+            if label.startswith("Pair"):
+                sheet.write("M7", "FX quote")
+            sheet.write_row("N9", ["Item", "Note", 2032, 2033, 2034])
+            sheet.write_row("N10", ["Rent", "base", 21, 21, 21])
+            sheet.write_row("N11", ["Tax", "plan", 21, 21, 21])
+        for side in ("AA", "AH"):
+            for gap, pair in _GAPS.items():
+                sheet = book.add_worksheet(side + gap)
+                sheet.write("AC4", "Units: CHF")
+                sheet.merge_range("AB7:AE7", "CHF")
+                sheet.write("AG7", 0.87)
+                if pair:
+                    sheet.write_formula(side + "7", pair[0], None, pair[1])
+                sheet.write_row("AB9", ["Item", "Note", 2032, 2033, 2034])
+                sheet.write_row("AB10", ["Rent", "base", 21, 21, 21])
+                sheet.write_row("AB11", ["Tax", "plan", 21, 21, 21])
         for kind, names in (("Params", ["Actual", "Plan", "Base"]), ("Years", [2037, 2038, 2039])):
             for gap, pair in _GAPS.items():
                 for prefix in ("", "Span"):
@@ -272,9 +295,39 @@ def test_local_heading_without_quote_is_not_transparent(read):
         assert _units(idx, "R10") == []
     for _, idx in read("Draft", "M4:S11"):
         assert _units(idx, "R10") == []
-    for name in ("Rate", "FX"):
+    for name in ("Rate", "FX", "Курс валют", "Exchange rate"):
         for _, idx in read(name, "M4:S11"):
             assert _units(idx, "R10") == [("O4", "Units: CHF")]
+        for _, idx in read(name, "M4:O7", "Q7:S7", "M8:S11"):
+            assert _units(idx, "R10") == []
+
+
+@pytest.mark.parametrize("side", ["AA", "AH"])
+@pytest.mark.parametrize("gap", _GAPS)
+def test_rate_requires_both_edges_of_the_same_row(read, side, gap):
+    name = side + gap
+    expected = [] if gap in ("Fault", "Missing") else [("AC4", "Units: CHF")]
+    for _, idx in read(name, "A1:XFD11"):
+        assert _units(idx, "AF10") == expected
+    for _, idx in read(name, "AA4:AH6", "AB7:AG7", "AA8:AH11"):
+        assert idx.at(side + "7").kind == "unread"
+        owner, = idx.at("AF10").owners
+        assert (owner.axis.header.addr, idx.at("AF10").cached_value) == ("AF9", "21")
+        assert _units(idx, "AF10") == (expected if gap == "Absent" else [])
+    for _, idx in read(name, "AA4:AH6", "AA7:AC7", "AE7:AH7", "AA8:AH11"):
+        assert idx.at("AD7").kind == "unread"
+        assert _units(idx, "AF10") == []
+
+
+@pytest.mark.parametrize("name", ["PairInMerge", "PairOutside"])
+def test_only_a_self_contained_pair_can_be_read_without_its_flanks(read, name):
+    expected = [("O4", "Units: CHF")]
+    for _, idx in read(name, "M4:S11"):
+        assert _units(idx, "R10") == expected
+    for _, idx in read(name, "N4:O6", "N7:Q7", "N8:R11"):
+        assert _units(idx, "R10") == (expected if name == "PairInMerge" else [])
+    for _, idx in read(name, "N4:O6", "N7:O7", "Q7:S7", "N8:R11"):
+        assert _units(idx, "R10") == []
 
 
 @pytest.mark.parametrize("kind", ["Params", "Years", "SpanParams", "SpanYears"])
