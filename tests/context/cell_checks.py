@@ -3,7 +3,13 @@
 from collections import Counter, defaultdict
 from decimal import Decimal, localcontext
 
-from tests.context.cell_dependencies import check_ast, check_paths, check_precedents
+from tests.context.cell_dependencies import (
+    check_ast,
+    check_paths,
+    check_precedents,
+    observation_formula,
+    records,
+)
 from tests.context.cell_document import markdown_tables as markdown_tables
 from tests.context.cell_expression import parse, same_tree
 from tests.context.cell_oracle import Axis, Point, column, row_formula, row_pattern
@@ -35,7 +41,8 @@ def check_cells(book):
         book.check_template("IR template", key, book.ir[key]["formula_template"])
         check_ast(book, key, book.ir[key])
 
-    links = unique(book.links, lambda link: link["cell"])
+    assert type(book.traces) is dict, "Trace snapshots"
+    links = unique(records(book.links, "graph links"), lambda link: link["cell"])
     assert links.keys() == {"!".join(k) for k, src in book.source.items() if src.formula}
     for key, src in book.source.items():
         if src.formula is None:
@@ -47,6 +54,8 @@ def check_cells(book):
             assert link[field] == book.index[key][field], (key, field)
 
     for key, nodes in book.traces.items():
+        for node in records(nodes, "Trace nodes"):
+            assert type(node["depth"]) is int, ("Trace depth", key, node)
         if key not in book.source:
             assert not nodes, key
             continue
@@ -83,7 +92,7 @@ def check_period(period, year, location):
     assert period.get("calendar_year") in (None, year), (location, "calendar_year", year)
     for field in ("start_date", "end_date", "group_key"):
         assert period.get(field) is None, (location, field, year)
-    assert not period.get("flags"), (location, "flags")
+    assert same_tree({}, period.get("flags", {})), (location, "flags")
 
 
 def markdown_point(p):
@@ -418,10 +427,14 @@ def check_row(points, axis_id, layout, row, catalog):
 def check_response(doc, points, ids, owners, limit):
     """No duplicate can hide a missing address, even inside a truncated response."""
     expected = unique(points, lambda p: (p.axis.sheet, p.addr))
-    items = doc["observations"]
-    assert doc["truncated"] == (len(expected) > limit)
+    assert type(doc) is dict, "Observations object"
+    items = records(doc["observations"], "Observations")
+    assert doc["truncated"] is (len(expected) > limit), ("Observations truncated", doc["truncated"])
     assert len(items) == min(limit, len(expected))
     for item in items:
+        for field in ("source", "timeline", "unit"):
+            assert type(item[field]) is dict, ("Observations", field)
+        formula = observation_formula(item, "Observations")
         key = item["source"]["sheet"], item["source"]["cell"]
         assert key in expected, ("duplicate or foreign observation", key)
         p = expected.pop(key)
@@ -431,11 +444,11 @@ def check_response(doc, points, ids, owners, limit):
         assert item["row_key"] == owners[p.axis, p.row], key
         assert item["label"] == p.label and item["period_id"] == p.year, key
         assert (item["value"], item["value_status"]) == (p.value, p.status), key
-        assert item["formula"]["text"] == p.formula, key
+        assert formula["text"] == p.formula, key
         assert item["unit"] == {
             "kind": m.kind, "currency": m.currency, "scale": m.scale,
         }, key
-        assert item["scale_factor"] == m.factor, key
+        assert same_tree(m.factor, item["scale_factor"]), ("Observations scale_factor", key)
         assert item["normalized_value"] == p.normalized, key
     return items
 
@@ -480,12 +493,15 @@ def check_projections(book: Publication):
     for query, doc, limit in (
         (book.limited_query, book.limited, 24), (book.full_query, book.full, 48),
     ):
-        assert Counter(query["row_key"]) == Counter(owners.values())
-        assert check_response(doc, book.expected, ids, owners, limit) == direct[:limit]
+        keys = records(query["row_key"], "Observations row_key", str)
+        assert Counter(keys) == Counter(owners.values())
+        http = check_response(doc, book.expected, ids, owners, limit)
+        assert same_tree(direct[:limit], http), ("Observations HTTP", limit)
     if len(direct) <= 48:
-        assert not book.batches and book.full == book.direct
+        assert book.batches == [] and same_tree(book.direct, book.full), "Observations full"
     else:
         check_batches(book, ids, owners, book.batches, 0)
+    assert type(book.deep) is dict and all(type(k) is int for k in book.deep), "Observations depths"
     assert set(book.deep) == ({1, 3} if book.truth.formulas else set()), "Observations depths"
     for depth, batches in book.deep.items():
         check_batches(book, ids, owners, batches, depth)
@@ -495,16 +511,20 @@ def check_projections(book: Publication):
 def check_batches(book, ids, owners, batches, depth):
     """Validate each requested subset first, then the union of actual addresses."""
     received = Counter()
+    assert type(batches) is list, "Observations batches"
     for sent, doc in batches:
+        assert type(doc) is dict and type(sent) is dict, "Observations batch"
         query = sent.copy()
         if depth:
             assert query.pop("precedent_depth", None) == [str(depth)], sent
         assert {"row_key", "limit"} <= query.keys() <= {"row_key", "period_id", "limit"}
-        assert query["limit"] == ["48"] and not doc["truncated"], query
-        keys = query["row_key"]
+        assert query["limit"] == ["48"], query
+        assert doc["truncated"] is False, ("Observations truncated", query)
+        keys = records(query["row_key"], "Observations row_key", str)
         assert keys and len(set(keys)) == len(keys) and set(keys) <= set(owners.values())
         years = query.get("period_id")
         if years is not None:
+            records(years, "Observations period_id", str)
             assert years and len(set(years)) == len(years)
             assert set(years) <= {p.year for p in book.expected}
         selected = [

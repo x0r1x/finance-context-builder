@@ -5,7 +5,7 @@ import re
 from lxml import etree, html
 from markdown_it import MarkdownIt
 
-_BREAKS = {"br", "p", "div", "section", "article", "li", "hr", "pre", "blockquote"}
+_BREAKS = {"p", "div", "section", "article", "li", "hr", "pre", "blockquote"}
 
 
 def styles(node):
@@ -82,28 +82,52 @@ def visible_document(tokens, parser):
     return root
 
 
-def pieces(node, *, outside=False):
-    """Keep hard breaks, including ones inside addresses. Inline emphasis adds no break."""
+def pieces(node, *, outside=False, boundary="\n"):
+    """Keep breaks between boxes distinct from literal text and explicit br tags."""
     if outside and node.tag in {"table", "pre", "code"}:
+        yield boundary
+        return
+    if node.tag == "br":
         yield "\n"
         return
-    display = styles(node).get("display")
-    block = node.tag == "br" or (not display and node.tag in _BREAKS) or display in {
-        "block", "list-item", "flex", "grid", "flow-root", "table", "table-row", "table-cell",
-    }
-    items = display in {"grid", "inline-grid", "flex", "inline-flex"}
+    # Outer display separates this box from its siblings. Inner display
+    # separates grid/flex items, even for an inline-level container.
+    display = set(styles(node).get("display", "").split())
+    if display:
+        block = "inline" not in display and bool(display & {
+            "block", "list-item", "flex", "grid", "flow", "flow-root",
+            "table", "table-row", "table-cell",
+        })
+    else:
+        block = node.tag in _BREAKS
+    items = display & {"grid", "inline-grid", "flex", "inline-flex"}
     if block:
-        yield "\n"
+        yield boundary
     yield node.text or ""
     for child in node:
         if items:
-            yield "\n"
-        yield from pieces(child, outside=outside)
+            yield boundary
+        yield from pieces(child, outside=outside, boundary=boundary)
         if items:
-            yield "\n"
+            yield boundary
         yield child.tail or ""
-    if block and node.tag != "br":
-        yield "\n"
+    if block:
+        yield boundary
+
+
+def field_text(node):
+    """A box at the edge of a cell adds no content. Never join two tokens across it."""
+    result = []
+    separated = False
+    for part in pieces(node, boundary=None):
+        if part is None:
+            separated = True
+        elif part:
+            if separated and result and not (result[-1][-1].isspace() or part[0].isspace()):
+                result.append(" ")
+            result.append(part)
+            separated = False
+    return "".join(result)
 
 
 _ADDRESS = re.compile(
@@ -112,13 +136,32 @@ _ADDRESS = re.compile(
 )
 _NUMBER = r"[-+−]?(?:\d+(?:[.,]\d*)?|[.,]\d+)(?:[eE][-+−]?\d+)?%?"
 _AMOUNT = re.compile(rf"(?<!\w)(?:{_NUMBER}(?:\s+\({_NUMBER}\))?|empty)(?!\w)")
+# A trailing comma or full stop before a word is prose punctuation.
+_UNIT_NUMBER = rf"(?<!\w){_NUMBER}(?<![.,])"
+# Measured quantities are visible claims even when markup puts the
+# citation in another box. A caption year or an isolated number isn't one.
+_QUANTITY = re.compile(
+    rf"{_UNIT_NUMBER}\s*(?:(?:тыс|млн|млрд)\.?\s*)?"
+    r"(?:[kmgt]?w(?:[·⋅* ]?h)?|[кмгт]?вт(?:[·⋅* ]?ч)?|руб\.?|шт\.?|т|м|pieces|"
+    r"usd|eur|gbp|rub|chf|[$€₽£])(?!\w)",
+    re.I,
+)
+# With a citation, accept arbitrary unit symbols and ratios as evidence of
+# another claim. Do not need to resolve the unit or trust the published unit.
+_SYMBOL = r"(?:[^\W\d_]+[²³23]?\.?|[€$£₽%])"
+_CITED_QUANTITY = re.compile(
+    rf"{_UNIT_NUMBER}\s*(?:(?:тыс|млн|млрд|million|billion)\.?\s+)?"
+    rf"{_SYMBOL}(?:(?:\s*[/·⋅*]\s*|\s+per\s+){_SYMBOL})*$",
+    re.I,
+)
+_YEAR_CAPTION = re.compile(r"\d{4}\s+(?:г\.?|год(?:а|у|ом)?|year)", re.I)
 _LITERAL_EXAMPLE = re.compile(r"<([a-z][\w-]*)\b[^>]*>.*?</\1\s*>", re.I)
 
 
 def orphan(line):
     # Escaped tags survive as literal text. Actual tags have already become DOM nodes.
     line = _LITERAL_EXAMPLE.sub("", line)
-    if line.lstrip().startswith("|"):
+    if line.lstrip().startswith("|") or _QUANTITY.search(line):
         return True
     if any(_AMOUNT.fullmatch(field.strip()) for field in line.split("|")[1:]):
         return True
@@ -127,8 +170,10 @@ def orphan(line):
     for address in _ADDRESS.finditer(line):
         before = line[:address.start()].rstrip(" :=—|")
         after = line[address.end():].lstrip(" :=—|")
-        # A year in a caption is not a value attached to the address.
         if _AMOUNT.match(after) or any(m.end() == len(before) for m in _AMOUNT.finditer(before)):
+            return True
+        measured = _CITED_QUANTITY.search(before)
+        if measured and not _YEAR_CAPTION.fullmatch(measured[0]):
             return True
     return False
 
@@ -171,7 +216,7 @@ def markdown_tables(text, *, relations=None, bullets=None):
         assert source is not None, ("extra HTML table in Markdown", section, node.text_content())
         assert section is not None, "orphan Markdown table"
         table = [
-            tuple("".join(pieces(cell)) for cell in row.iterchildren("th", "td"))
+            tuple(field_text(cell) for cell in row.iterchildren("th", "td"))
             for row in node.xpath("./thead/tr | ./tbody/tr | ./tfoot/tr | ./tr")
         ]
         assert table and table[0], ("Markdown header", section)

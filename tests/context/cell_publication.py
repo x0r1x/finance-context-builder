@@ -9,6 +9,7 @@ from pathlib import Path
 
 import pyarrow.parquet as pq
 from fastapi.testclient import TestClient
+from tests.context.cell_dependencies import trace_nodes
 from tests.context.cell_expression import parse, same_tree
 from tests.context.cell_oracle import Expectations, sample
 
@@ -152,8 +153,8 @@ def publish(
 
         graph_markdown = text("graph.md")
         assert graph_markdown == (dest / "graph/graph.md").read_text()
-        assert get("context.json") == context
-        assert get("graph.json") == graph
+        assert same_tree(context, get("context.json")), "HTTP context.json"
+        assert same_tree(graph, get("graph.json")), "HTTP graph.json"
         markdown = client.get(f"/v1/context-jobs/{job}/context.md")
         markdown.raise_for_status()
         assert markdown.content == (dest / "context/context.md").read_bytes()
@@ -195,11 +196,14 @@ def publish(
             (a.sheet, f"{col}{a.header}") for a, _ in rows
             for col in (a.label_col, a.unit_col, *a.columns)
         )
-        traces = {key: walks[key, "precedents", 1]["nodes"] for key in truth.formulas}
+        traces = {
+            key: trace_nodes(walks[key, "precedents", 1], f"HTTP Trace {key}")
+            for key in truth.formulas
+        }
         for sheet, addr in sorted(addresses):
-            traces[sheet, addr] = get(
-                "graph/trace", **{"from": f"{sheet}!{addr}", "depth": 1}
-            )["nodes"]
+            trace = get("graph/trace", **{"from": f"{sheet}!{addr}", "depth": 1})
+            traces[sheet, addr] = trace_nodes(trace, f"HTTP Trace {sheet}!{addr}")
+            assert trace["edges"] == [], ("Trace header edges", sheet, addr)
 
     direct = build_observations(
         ContextDocument.model_validate(context),

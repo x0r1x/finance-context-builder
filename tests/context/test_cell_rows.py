@@ -140,3 +140,156 @@ def test_document_wrappers_and_separate_projections(copies):
             book.markdown += claim
         with pytest.raises(AssertionError, match="orphan row"):
             check_complete(book)
+
+
+@pytest.mark.parametrize("layer", ["context", "graph", "trace"])
+def test_cited_quantity_outside_the_table(copies, layer):
+    request = ("Парк", "R18"), "precedents", 3
+    cite = "[Парк!U18]"
+    assert f"21 {cite}" in copies.markdown
+    for extra, valid in (
+        (f"Обзор за 2024 год, ссылка {cite}", True),
+        (f"<span hidden>876 MWh {cite}</span>", True),
+        (f'<span style="display:none">876 MWh {cite}</span>', True),
+        (f'<span hidden style="display:block grid">876 MWh {cite}</span>', False),
+        (f"876 MWh {cite}", False),
+        (f"94 кг {cite}", False),
+        (f"3.25 GJ {cite}", False),
+        (f"76 ящ./смену {cite}", False),
+        (f"План на 2026 год {cite}", True),
+        (f"Report for 2025, see {cite}", True),
+        (f"394,5 МВт·ч {cite}", False),
+        (f"876 {cite}", False),
+        (f"7E3 {cite}", False),
+        (f"7E3 <i>МВт·ч</i> {cite}", False),
+    ):
+        book = deepcopy(copies)
+        fragment = f"\n\n<div>Выработка {extra}</div>"
+        if layer == "context":
+            book.markdown += fragment
+        elif layer == "graph":
+            book.graph_markdown += fragment
+        else:
+            book.trace_markdown[request] += fragment
+        # Comparing two identical renders is insufficient evidence of a valid document.
+        with patch("tests.context.cell_checks.render_markdown", return_value=book.markdown):
+            if valid:
+                check_complete(book)
+            else:
+                with pytest.raises(AssertionError, match="orphan row"):
+                    check_complete(book)
+
+
+@pytest.mark.parametrize("display", ["block grid", "block flow-root", "grid"])
+def test_one_box_and_two_fragments(copies, display):
+    ids = check_axes(copies, {p.axis for p in copies.expected})
+    claim = "21 [Парк!U18]"
+    box = f'<span style="display:{display}">{{}}</span>'
+    for correct in (box.format(claim), box.format("21") + " [Парк!U18]"):
+        text = copies.markdown.replace(claim, correct)
+        assert text != copies.markdown
+        check_markdown(copies, ids, text=text)
+    split = "2" + box.format("1") + " [Парк!U18]"
+    with pytest.raises(AssertionError, match="Markdown row"):
+        check_markdown(copies, ids, text=copies.markdown.replace(claim, split))
+
+
+@pytest.mark.parametrize("field", [
+    "edges", "precedents", "truncated", "cycles", "dangling_classes", "iterate",
+    "neighbors", "precedents_total", "circularity_hints", "depth", "formula",
+])
+def test_json_types_before_iteration_or_comparison(copies, field):
+    book = deepcopy(copies)
+    leaf = book.walks[("Парк", "R17"), "precedents", 3]
+    first = next(
+        x for x in book.deep[1][0][1]["observations"]
+        if x["source"] == {"sheet": "Парк", "cell": "R17"}
+    )
+    reserve = next(
+        r for b in book.context["blocks"] if b["sheet"] == "Парк"
+        for r in b["rows"] if r["row"] == 19
+    )
+    target, correct, invalid = {
+        "edges": (leaf, [], {}),
+        "precedents": (first["formula"], [], {}),
+        "truncated": (book.full, False, 0),
+        "cycles": (book.graph, [], {}),
+        "dangling_classes": (book.graph, {}, []),
+        "iterate": (book.graph, False, 0),
+        "neighbors": (reserve, [], {}),
+        "circularity_hints": (book.graph, [], {}),
+        "depth": (leaf["nodes"][0], 0, False),
+        "formula": (
+            first, {"text": None, "class": None, "precedents": [], "precedents_total": 0}, [],
+        ),
+        "precedents_total": (book.limited["observations"][0]["formula"], 0, False),
+    }[field]
+    assert type(target[field]) is type(correct) and target[field] == correct
+    target[field] = invalid
+    with pytest.raises(AssertionError, match=field):
+        check_complete(book)
+
+
+@pytest.mark.parametrize("stream", [False, True])
+def test_extra_quantity_in_both_shared_render_and_published_http(tmp_path, stream, monkeypatch):
+    from finance_context.models.context import ContextDocument
+    from finance_context.render import markdown
+
+    render_row = markdown._row_line
+    claim = "Выработка 876 MWh [Парк!U18]"
+
+    def changed(*args, **kwargs):
+        line = render_row(*args, **kwargs)
+        if "[Парк!U19]" in line:
+            line += f"\n\n<aside>{claim}</aside>"
+        return line
+
+    monkeypatch.setattr(markdown, "_row_line", changed)
+    book = published_rows(tmp_path, stream, "alias")
+    assert book.markdown == markdown.render_markdown(ContextDocument.model_validate(book.context))
+    assert claim in book.markdown and "21 [Парк!U18]" in book.markdown
+    assert book.source["Парк", "U18"].value == "21"
+    with pytest.raises(AssertionError, match="orphan row"):
+        check_complete(book)
+
+
+def test_wire_shapes_on_other_origins_and_depths(copies):
+    for depth in (1, 3):
+        book = deepcopy(copies)
+        doc = book.deep[depth][0][1]
+        doc["truncated"] = 0
+        with pytest.raises(AssertionError, match="truncated"):
+            check_complete(book)
+        doc["truncated"] = False
+        item = next(
+            x for x in doc["observations"] if x["source"] == {"sheet": "Port", "cell": "Z6"}
+        )
+        assert item["formula"]["precedents"] == []
+        item["formula"]["precedents"] = {}
+        with pytest.raises(AssertionError, match="precedents"):
+            check_complete(book)
+    # Reverse leaf walk, same value, different source and period.
+    book = deepcopy(copies)
+    doc = book.walks[("Port", "AA7"), "dependents", 3]
+    assert doc["edges"] == []
+    doc["edges"] = {}
+    with pytest.raises(AssertionError, match="edges"):
+        check_complete(book)
+
+
+def test_projection_collections_fail_at_their_boundary(copies):
+    for layer in ("traces", "walks", "trace_markdown", "deep"):
+        book = deepcopy(copies)
+        setattr(book, layer, [])
+        with pytest.raises(AssertionError, match="Trace|Observations"):
+            check_complete(book)
+    for field, wrong in (("nodes", {}), ("edges", [[]]), ("depth", True)):
+        book = deepcopy(copies)
+        book.walks[("Port", "AA7"), "dependents", 3][field] = wrong
+        with pytest.raises(AssertionError, match=field):
+            check_complete(book)
+    for field, wrong in (("observations", {}), ("observations", [[]]), ("truncated", None)):
+        book = deepcopy(copies)
+        book.limited[field] = wrong
+        with pytest.raises(AssertionError, match="Observations"):
+            check_complete(book)

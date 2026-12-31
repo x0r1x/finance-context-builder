@@ -10,6 +10,22 @@ from tests.context.cell_expression import same_tree
 from tests.context.cell_oracle import column
 
 
+def records(value, layer, item_type=dict):
+    """Guard the container before an empty iterable can erase its original type."""
+    assert type(value) is list, (layer, "expected list", type(value).__name__)
+    for i, item in enumerate(value):
+        assert type(item) is item_type, (layer, i, item_type.__name__, type(item).__name__)
+    return value
+
+
+def trace_nodes(doc, layer):
+    """Validate both collections, even on routes where we only retain nodes."""
+    assert type(doc) is dict, (layer, "expected object")
+    assert type(doc["depth"]) is int, (layer, "depth", doc["depth"])
+    records(doc["edges"], layer + " edges")
+    return records(doc["nodes"], layer + " nodes")
+
+
 def node_id(key):
     return "!".join(key)
 
@@ -48,7 +64,7 @@ def check_edges(book, points, edges):
     for edge in book.truth.inputs:
         raw[node_id(edge.source)].append((node_id(edge.target), edge.kind))
     observed = defaultdict(list)
-    for e in book.ir_edges:
+    for e in records(book.ir_edges, "IR edges"):
         observed[e["source"]].append((e["target"], e["kind"]))
         for flag in ("unresolved", "truncated", "named"):
             assert e[flag] is False, ("IR edge", flag, e)
@@ -62,7 +78,7 @@ def check_edges(book, points, edges):
             if rows is book.cell_edges:
                 lag = offset = None
             expected[s, t, kind, lag, offset, t, e.abs_col, e.abs_row] += 1
-        for row in rows:
+        for row in records(rows, layer):
             assert all(type(row[k]) is bool for k in ("abs_col", "abs_row")), (layer, row)
             if rows is book.graph_edges:
                 assert type(row["col_offset"]) is int, (layer, row)
@@ -131,6 +147,8 @@ def check_totals(book, edges):
     counts = {"nodes": len(book.source), "edges": len(edges)}
     graph = book.graph
     for label, data in (("graph.json", graph), ("Context graph", book.context["graph"])):
+        assert type(data) is dict, (label, "expected object")
+        assert data["iterate"] is False, (label, "iterate", data["iterate"])
         for field, expected in counts.items():
             assert type(data[field]) is int and data[field] == expected, (
                 label,
@@ -139,7 +157,8 @@ def check_totals(book, edges):
                 data[field],
             )
     assert same_tree(dict(kinds), graph["kinds"]), ("graph kinds", kinds, graph["kinds"])
-    assert not graph["cycles"] and not graph["dangling_classes"], "graph cycles or dangling"
+    for name, empty in (("cycles", []), ("dangling_classes", {}), ("circularity_hints", [])):
+        assert same_tree(empty, graph[name]), ("graph", name, graph[name])
     for name in ("unresolved", "truncated", "dangling", "external", "dynamic"):
         assert same_tree({"count": 0, "ids": []}, graph[name]), ("graph", name, graph[name])
     for field in (
@@ -150,9 +169,11 @@ def check_totals(book, edges):
         "empty_range_members",
     ):
         assert same_tree(0, book.context["graph"][field]), ("Context graph", field)
-    assert graph["links"] == book.links, "graph links"
+    records(graph["links"], "graph links")
+    assert same_tree(graph["links"], book.links), "graph links"
     workbook = book.context["workbook"]
     for field, value in (
+        ("iterate", False),
         ("sheets", list(book.truth.physics.sheets)),
         ("sheet_count", len(book.truth.physics.sheets)),
         ("cell_count", len(book.source)),
@@ -257,6 +278,7 @@ def check_trace(book, request, points, edges):
     key, direction, depth = request
     doc = book.walks[request]
     layer = f"HTTP Trace {direction}/{depth}"
+    nodes_in_trace = trace_nodes(doc, layer)
     book.compare(
         layer,
         key,
@@ -265,7 +287,6 @@ def check_trace(book, request, points, edges):
     )
     levels, reached = walk(edges, *request)
     stop = stop_reason(book.truth, request, levels, reached, edges)
-    assert type(doc["depth"]) is int, (layer, key, doc["depth"])
     for edge in doc["edges"]:
         assert type(edge["col_offset"]) is int, (layer, key, edge)
         for field in ("members_total", "members_shown"):
@@ -285,7 +306,7 @@ def check_trace(book, request, points, edges):
             )
         )
     nodes = []
-    for node in doc["nodes"]:
+    for node in nodes_in_trace:
         assert type(node["depth"]) is int, (layer, key, node)
         target = node["sheet"], node["addr"]
         book.compare(layer + " node", key, node_id(target), node["node_id"])
@@ -347,10 +368,11 @@ def check_paths(book):
         if left != right:
             neighbors[left].add(f"{right[0]}!{right[1]}")
             neighbors[right].add(f"{left[0]}!{left[1]}")
-    for block in book.context["blocks"]:
-        for row in block["rows"]:
+    for block in records(book.context["blocks"], "Context blocks"):
+        for row in records(block["rows"], "Context rows"):
             key = block["sheet"], row["row"]
-            assert Counter(row["neighbors"]) == Counter(neighbors[key]), (
+            refs = records(row["neighbors"], "Context neighbors", str)
+            assert Counter(refs) == Counter(neighbors[key]), (
                 "Context neighbors",
                 key,
                 neighbors[key],
@@ -358,6 +380,7 @@ def check_paths(book):
             )
     links = {link["cell"]: link for link in book.links}
     check_links(book, links, edges, points)
+    assert type(book.walks) is dict and type(book.trace_markdown) is dict, "Trace documents"
     walks = set(book.truth.walks())
     assert book.walks.keys() == walks, ("Trace requests", walks ^ book.walks.keys())
     assert book.trace_markdown.keys() == {w for w in walks if w[2] == 3}, "Trace.md requests"
@@ -365,19 +388,27 @@ def check_paths(book):
         check_trace(book, request, points, edges)
 
 
+def observation_formula(item, layer):
+    """Also used for shallow HTTP results compared with the direct observations."""
+    formula = item["formula"]
+    assert type(formula) is dict, (layer, "formula")
+    assert type(formula["precedents_total"]) is int, (layer, "precedents_total")
+    for entry in records(formula["precedents"], layer + " precedents"):
+        assert type(entry["depth"]) is int, (layer, "depth", entry)
+    return formula
+
+
 def check_precedents(book, items, depth, owners):
     points = {(p.axis.sheet, p.addr): p for p in book.expected}
     edges = physical_edges(book.truth)
-    for item in items:
+    layer = f"Observations/{depth}"
+    for item in records(items, layer):
         key = item["source"]["sheet"], item["source"]["cell"]
-        formula = item["formula"]
-        layer = f"Observations/{depth}"
+        formula = observation_formula(item, layer)
         kind = formula_class(book.truth, key, points)
         book.compare(layer + " class", key, kind, formula["class"])
         levels, _ = walk(edges, key, "precedents", depth)
         expected = Counter()
-        for entry in formula["precedents"]:
-            assert type(entry["depth"]) is int, (layer, key, entry)
         for target, level in levels.items():
             if level:
                 p = points[target]
