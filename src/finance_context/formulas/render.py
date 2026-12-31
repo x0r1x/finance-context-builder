@@ -2,7 +2,7 @@ from __future__ import annotations
 
 from typing import Any
 
-from finance_context.excel.a1 import in_grid, index_to_col
+from finance_context.excel.a1 import format_addr, in_grid, index_to_col
 from finance_context.formulas.bounds import FormulaLimit
 from finance_context.formulas.identifiers import SheetNames, identifier_key
 from finance_context.formulas.models import Edge, ParsedFormula
@@ -30,17 +30,13 @@ def _shift_ast(node: dict[str, Any], dc: int, dr: int) -> dict[str, Any]:
     if op == "ref":
         return _shift_point(node, dc, dr, cols=True, rows=True)
     if op == "range":
-        if node.get("named"):
-            return node
         out = dict(node)
         move_cols = not node.get("row_only")
         move_rows = not node.get("col_only")
-        if isinstance(node.get("start"), dict):
-            out["start"] = _shift_point(
-                node["start"], dc, dr, cols=move_cols, rows=move_rows
-            )
-        if isinstance(node.get("end"), dict):
-            out["end"] = _shift_point(node["end"], dc, dr, cols=move_cols, rows=move_rows)
+        for side in ("start", "end"):
+            point = node.get(side)
+            if isinstance(point, dict) and point.get("op") != "name":
+                out[side] = _shift_point(point, dc, dr, cols=move_cols, rows=move_rows)
         return out
     if op == "func":
         return {**node, "args": [_shift_ast(arg, dc, dr) for arg in node.get("args") or []]}
@@ -90,12 +86,8 @@ def _collect_edges(
         if node.get("named"):
             start, end = node["start"], node["end"]
             external = bool(start.get("external") or end.get("external"))
-            left = _sheet_prefix(start) + start["value"]
-            right = (_sheet_prefix(end) or _sheet_prefix(start)) + end["value"]
-            if not start.get("external"):
-                parsed.note_operand(left)
-            if not end.get("external") and ("sheet" in end or not start.get("external")):
-                parsed.note_operand(right)
+            left = _range_operand(start, start, parsed)
+            right = _range_operand(end, start, parsed)
             if not suppress:
                 parsed.edges.append(
                     Edge(
@@ -104,6 +96,10 @@ def _collect_edges(
                         target=f"{left}:{right}",
                         unresolved=not external,
                         named=True,
+                        abs_col=start.get("abs_col"),
+                        abs_row=start.get("abs_row"),
+                        abs_col_end=end.get("abs_col"),
+                        abs_row_end=end.get("abs_row"),
                     )
                 )
             return
@@ -134,6 +130,18 @@ def _collect_edges(
         return
     if op == "ref":
         parsed.edges.append(_ref_edge(node, current_sheet, source))
+
+
+def _range_operand(point: dict, start: dict, parsed: ParsedFormula) -> str:
+    """Keep an inherited qualifier and record diagnostics only for names."""
+    owner = point if "sheet" in point or point.get("external") else start
+    prefix = _sheet_prefix(owner)
+    if point["op"] == "ref":
+        return prefix + format_addr(point["col"], point["row"])
+    token = prefix + point["value"]
+    if not owner.get("external"):
+        parsed.note_operand(token)
+    return token
 
 
 def _range_sheet(

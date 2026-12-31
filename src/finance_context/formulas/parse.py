@@ -105,11 +105,13 @@ class _Parser:
             if tok.kind == "NAME" and following and following.kind == "LPAREN":
                 return self._parse_call(tok.value)
             node = _operand(tok)
-            if node["op"] == "name" and following and following.kind == "COLON":
+            if node["op"] in {"name", "ref"} and following and following.kind == "COLON":
                 self.eat("COLON")
                 end = _operand(self.eat())
-                if end["op"] != "name":
-                    raise FormulaSyntaxError("expected name after :")
+                # The scanner handles address pairs. A name on either side
+                # needs binding later, while the other end can still move.
+                if end["op"] not in {"name", "ref"} or "name" not in {node["op"], end["op"]}:
+                    raise FormulaSyntaxError("expected named range")
                 return {"op": "range", "named": True, "start": node, "end": end}
             return node
         if tok.kind == "LPAREN":

@@ -98,19 +98,30 @@ class NameIndex:
         physical = self._scopes.resolve(sheet)
         return f"{physical}!{addr}" if physical is not None else None
 
+    def _range_cell(self, token: str, current: str, anchor: bool | None) -> str | None:
+        # A parsed address has explicit True/False anchors, even when relative.
+        # Only a name has no anchors until its definition has been resolved.
+        if anchor is None:
+            return self._named_cell(token, current)
+        sheet, qualified, addr = token.rpartition("!")
+        physical = self._scopes.resolve(sheet if qualified else current)
+        return f"{physical}!{addr}" if physical is not None else None
+
     def apply(self, edge: Edge) -> str | None:
         """Resolve one edge and retain the reason a definition could not be parsed."""
         if edge.named and edge.kind == "range" and edge.unresolved and edge.target:
-            # The scanner retained both operands. Only two absolute cells on
-            # one physical sheet establish an area. Stops are recorded per name.
+            # Both endpoints must identify cells on the same physical sheet.
             left, sep, right = edge.target.partition(":")
             if sep:
                 current = _source_sheet(edge.source)
-                first = self._named_cell(left, current)
-                last = self._named_cell(right, current)
+                first = self._range_cell(left, current, edge.abs_col)
+                last = self._range_cell(right, current, edge.abs_col_end)
                 if first and last and _source_sheet(first) == _source_sheet(last):
                     edge.target = f"{first}:{last.rpartition('!')[2]}"
-                    edge.abs_col = edge.abs_row = edge.abs_col_end = edge.abs_row_end = True
+                    if edge.abs_col is None:
+                        edge.abs_col = edge.abs_row = True
+                    if edge.abs_col_end is None:
+                        edge.abs_col_end = edge.abs_row_end = True
                     edge.unresolved = False
             return None
         if not _is_open_name(edge):

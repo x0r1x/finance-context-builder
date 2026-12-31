@@ -1,0 +1,156 @@
+"""Keep selector roles and mixed range endpoints at their physical addresses."""
+
+import json
+
+import pytest
+from tests.helpers.xlsx import CellSpec as C
+from tests.helpers.xlsx import SheetSpec as S
+from tests.helpers.xlsx import build_xlsx
+
+from finance_context.app.pipeline import Pipeline
+from finance_context.context.build import _switch_rows
+from finance_context.excel.a1 import shift_formula
+from finance_context.formulas.engine import FormulaEngine, shift_parsed
+from finance_context.formulas.identifiers import SheetNames
+from finance_context.formulas.names import NameIndex
+from finance_context.graph.trace import trace_graph
+from finance_context.layout.params import selector_rows
+from finance_context.settings import Settings
+from finance_context.store.fs import read_parquet
+
+
+def _build(path, stream, cells, definitions):
+    src = build_xlsx(
+        path / "source/source.xlsx", sheets=[S("Names", cells)], defined_names=definitions
+    )
+    settings = Settings(
+        data_dir=path / "data",
+        parse_streaming=stream,
+        graph_stream=stream,
+        json_stream=stream,
+        embedded_worker=False,
+        _env_file=None,
+    )
+    Pipeline(settings).run(path, job_id="mixed", source_filename=src.name)
+
+
+@pytest.mark.parametrize("stream", [False, True])
+@pytest.mark.parametrize("reverse", [False, True])
+def test_selector_tie_uses_caption_and_keeps_both_calendar_series(tmp_path, stream, reverse):
+    # A visually blank cell before the caption must not hide it in the projection.
+    cells = [C("B5", "Indicator", type="str"), C("A6", " \t\u00a0", type="str")]
+    cells += [C(col + "5", str(year)) for year, col in enumerate("DEFG", 2030)]
+    for i, label in enumerate(["Scenario Chosen", "Base rate", "Neighbor"], 6):
+        cells.append(C(f"B{i}", label, type="str"))
+        cells.extend(C(f"{col}{i}", "17" if i == 8 else "1") for col in "DEFG")
+    for i, token in enumerate(("Maße", "Masse", "Maße", "Masse"), 9):
+        cells += [
+            C(f"B{i}", f"Revenue {i}", type="str"),
+            C(f"D{i}", "17", f"INDEX(H{i}:I{i},{token})"),
+            C(f"H{i}", "17"),
+            C(f"I{i}", "17"),
+        ]
+    defs = [("Maße", "Names!$D$6"), ("Masse", "Names!$D$7")]
+    _build(tmp_path, stream, cells, defs[::-1] if reverse else defs)
+    layout = json.loads((tmp_path / "layout/layout.json").read_text())
+    ctx = json.loads((tmp_path / "context/context.json").read_text())
+    for blocks in [layout["sheets"][0]["blocks"], ctx["blocks"]]:
+        rows = {r["row"]: r for b in blocks for r in b["rows"]}
+        assert [rows[i]["kind"] for i in (6, 7, 8)] == ["flag", "fact", "fact"]
+    for i in (6, 7, 8):
+        assert rows[i]["values"] == ["17" if i == 8 else "1"] * 4
+        assert rows[i]["value_statuses"] == ["cached"] * 4
+    md = (tmp_path / "context/context.md").read_text()
+    for i in (6, 7):
+        assert all(f"1 [Names!{col}{i}]" in md for col in "DEFG")
+    index = NameIndex.from_workbook(json.loads((tmp_path / "raw/workbook.json").read_text()))
+    selected = _switch_rows(tmp_path / "ir/cells.parquet", index)
+    assert selector_rows(selected["Names"], False, index, "Names") == {6}
+    for i, consumers in [(6, {"D9", "D11"}), (7, {"D10", "D12"})]:
+        trace = trace_graph(tmp_path, origin=f"Names!D{i}", direction="dependents")
+        assert {n.addr for n in trace.nodes} == {f"D{i}", *consumers}
+
+
+def test_only_a_referenced_caption_breaks_a_tie():
+    rows = {
+        i: [
+            dict(row=i, col=3, addr=f"C{i}", cached_value=label),
+            dict(row=i, col=8, addr=f"H{i}", cached_value="1"),
+        ]
+        for i, label in enumerate(["Базовая ставка", "Выбор сценария", "Scenario Chosen"], 12)
+    }
+    for i, ref in enumerate([12, 13, 12, 13, 14], 20):
+        rows[i] = [dict(row=i, col=8, addr=f"H{i}", formula_raw=f"INDEX(I{i}:J{i},$H${ref})")]
+    assert selector_rows(rows, False, sheet="План") == {13}
+    rows[12][0]["cached_value"], rows[13][0]["cached_value"] = (
+        rows[13][0]["cached_value"],
+        rows[12][0]["cached_value"],
+    )
+    assert selector_rows(rows, False, sheet="План") == {12}
+
+
+@pytest.mark.parametrize("stream", [False, True])
+def test_mixed_ranges_keep_only_verified_precedents(tmp_path, stream):
+    cells = [C("C6", "17"), C("D6", "17"), C("F6", "5")]
+    pairs = [
+        "''!firstRate:D6",
+        "C6:''!lastRate",
+        "'Names'!firstRate:D6",
+        "$C$6:Names!lastRate",
+        "firstRate:lastRate",
+        "C6:D6",
+        "Missing!firstRate:D6",
+        "C6:Missing!lastRate",
+    ]
+    for i, pair in enumerate(pairs, 10):
+        cells.append(C(f"J{i}", None if i % 2 else "39", f"SUM({pair})+F6"))
+    _build(tmp_path, stream, cells, [("firstRate", "$C$6", 0), ("lastRate", "$D$6", 0)])
+    rows = {r["addr"]: r for r in read_parquet(tmp_path / "ir/cells.parquet")}
+    for i in range(10, 18):
+        addr = f"J{i}"
+        valid = 12 <= i <= 15
+        expect = {addr, "F6"}
+        if valid:
+            expect.update(("C6", "D6"))
+            assert not rows[addr]["unparsed"]
+        assert rows[addr]["cached_value"] == (None if i % 2 else "39")
+        assert {n.addr for n in trace_graph(tmp_path, origin="Names!" + addr).nodes} == expect
+    trace = trace_graph(tmp_path, origin="Names!C6", direction="dependents")
+    assert {n.addr for n in trace.nodes} == {"C6", "J12", "J13", "J14", "J15"}
+
+
+@pytest.mark.parametrize(
+    "pair,shifted,target",
+    [
+        ("Names!firstRate:D6", "Names!firstRate:E9", "Names!C6:E9"),
+        ("Names!$C6:lastRate", "Names!$C9:lastRate", "Names!C9:D6"),
+        ('""!firstRate:$D$6', '""!firstRate:$D$6', None),
+        ("C$6:''!lastRate", "D$6:''!lastRate", None),
+    ],
+)
+def test_shift_mixed_pair_like_an_explicit_copy(pair, shifted, target):
+    sheets = SheetNames(["Names", "View"])
+    names = NameIndex(
+        [
+            dict(sheet="Names", name="firstRate", formula="$C$6"),
+            dict(sheet="Names", name="lastRate", formula="$D$6"),
+        ],
+        sheets=sheets,
+    )
+    engine = FormulaEngine(sheets=sheets)
+    text = f"SUM({pair})+F6"
+    master = engine.parse(text, sheet="View", addr="J15")
+    assert shift_formula(text, 10, 15, 11, 18) == f"SUM({shifted})+G9"
+    copy = shift_parsed(
+        master, sheet="View", from_col=10, from_row=15, to_col=11, to_row=18, sep=",", decimal="."
+    )
+    assert copy == engine.parse(f"SUM({shifted})+G9", sheet="View", addr="K18")
+    assert copy.reason == (None if target else "empty_qualifier")
+    for edge in copy.edges:
+        names.apply(edge)
+    assert [e.target for e in copy.edges] == ([target] if target else []) + ["View!G9"]
+    if target:
+        area = copy.edges[0]
+        assert (area.abs_col, area.abs_row, area.abs_col_end, area.abs_row_end) == (
+            (True, True, False, False) if "firstRate" in pair else (True, False, True, True)
+        )

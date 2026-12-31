@@ -9,7 +9,14 @@ from finance_context.formulas.identifiers import SheetNames
 from finance_context.formulas.names import NameIndex
 from finance_context.layout.cells import LayoutCell, parse_number
 from finance_context.layout.format_words import header_role_map, is_entry_instruction
-from finance_context.layout.models import Axis, AxisHeader, Block, LayoutRow, RowCell
+from finance_context.layout.models import (
+    Axis,
+    AxisHeader,
+    Block,
+    LayoutRow,
+    RowCell,
+    is_series_column,
+)
 from finance_context.layout.periods import display_cell_text, period_like_header
 from finance_context.layout.units import annotated_unit_caption, is_measure_value, is_unit_text
 from finance_context.layout.units import unit_kind_from_text as unit_kind_from_text
@@ -36,7 +43,8 @@ _TRAILING_INDEX = re.compile(r"\s*(?:number|no\.?|#|№)\s*$", re.IGNORECASE)
 _CHECK = re.compile(r"check|проверк|контроль|tie[- ]?out", re.IGNORECASE)
 _CAPS_SECTION = re.compile(r"^[A-Z0-9][A-Z0-9 &/,'-]{2,}$")
 _SELECTOR_LABEL = re.compile(
-    r"\bscenario\s+(chosen|selected|choice)\b|\b(chosen|selected)\s+scenario\b",
+    r"\bscenario\s+(chosen|selected|choice)\b|\b(chosen|selected)\s+scenario\b|"
+    r"\bвыбор\s+сценария\b|\bвыбран(?:ный)?\s+сценарий\b|\bсценарий\s+выбран\b",
     re.IGNORECASE,
 )
 
@@ -413,7 +421,7 @@ def is_scenario_selector_label(text: str | None) -> bool:
     The row itself comes from :func:`selector_rows`. This phrase only picks
     among several constants that formulas use as an index.
     """
-    blob = re.sub(r"[^a-z0-9]+", " ", (text or "").casefold()).strip()
+    blob = re.sub(r"[\W_]+", " ", (text or "").casefold()).strip()
     return bool(blob and _SELECTOR_LABEL.search(blob))
 
 
@@ -568,7 +576,7 @@ def attach_orphan_switches(
     date1904: bool,
     defined_names: list | NameIndex | None,
 ) -> None:
-    """Publish a switch that no table owns as its own one-row params block.
+    """Mark selectors in existing series and publish unowned switches as parameters.
 
     The constant is still the control other rows pass to ``INDEX``, ``CHOOSE``,
     or ``OFFSET``. The row is a flag. Its name is the caption above that cell.
@@ -576,6 +584,24 @@ def attach_orphan_switches(
     if not blocks:
         return
     switches = _selector_cells(by_row, date1904, defined_names, sheet)
+    if not switches:
+        return
+    for block in blocks:
+        if block.kind != "timeline":
+            continue
+        for row in block.rows:
+            targets = switches.get(row.row)
+            if not targets or row.kind != "fact" or row.value_col is not None:
+                continue
+            # A separate table may use other columns on the same sheet row.
+            cols = {int(cell["col"]) for cell in targets} - set(row.excluded_cols)
+            if block.axis is not None:
+                cols.intersection_update(
+                    h.col for h in block.axis.headers
+                    if h.row is None and is_series_column(h.kind, h.period_key)
+                )
+            if cols:
+                row.kind = "flag"
     placed = {row.row for block in blocks for row in block.rows}
     for row_n in sorted(switches.keys() - placed):
         item = _orphan_switch_row(by_row, row_n, date1904, switches[row_n])

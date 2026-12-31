@@ -552,7 +552,9 @@ def _stream_one_block(
                 series: list[RowSeries] = []
                 for axis_id, headers in views:
                     row_headers = headers
-                    if layout_row.row in switches.get(sheet.name, ()):
+                    # Calendar headers have no params role. A selector on a
+                    # time axis keeps its cached values just like any fact.
+                    if is_value_block(kind) and layout_row.row in switches.get(sheet.name, ()):
                         row_headers = [header for header in headers if header.role == "value"]
                     fingerprint, exceptions, summary = _row_formula_and_numbers(
                         allow_plain_text=allow_plain_text,
@@ -1507,7 +1509,47 @@ def _switch_rows(
         )
         for cell in fetched:
             by_sheet.setdefault(sheet, {}).setdefault(int(cell["row"]), []).append(cell)
+        target_rows = {int(cell["row"]) for cell in fetched if not cell.get("formula_raw")}
+        if len(target_rows) > 1:
+            _switch_captions(path, sheet, by_sheet[sheet], target_rows)
     return by_sheet
+
+
+def _switch_captions(
+    path: Path, sheet: str, rows: dict[int, list[dict]], candidates: set[int]
+) -> None:
+    """Keep the leftmost visible value for tie-breaking, even outside the layout."""
+    import pyarrow.parquet as pq
+
+    from finance_context.store.fs import read_parquet_dicts
+
+    fields = pq.read_schema(path).names
+    if "cached_value" not in fields:
+        return
+    columns = ["row", "col", "addr", "cached_value", "formula_raw", "sheet"]
+    if "number_format" in fields:
+        columns.append("number_format")
+    visible = "AND NOT coalesce(hidden, false)" if "hidden" in fields else ""
+    captions = read_parquet_dicts(
+        path,
+        columns,
+        where=(
+            'sheet = ? AND "row" IN (SELECT unnest(?::INTEGER[])) '
+            # Match display_cell_text's str.strip() before choosing the first column.
+            r"AND regexp_matches(cached_value, '[^[:space:]\p{Z}\x{85}\x1c-\x1f]') "
+            f"{visible} "
+            'QUALIFY row_number() OVER (PARTITION BY "row" ORDER BY col) = 1'
+        ),
+        params=[sheet, sorted(candidates)],
+    )
+    for caption in captions:
+        cells = rows[int(caption["row"])]
+        for cell in cells:
+            if cell["col"] == caption["col"]:
+                cell.update(caption)
+                break
+        else:
+            cells.append(caption)
 
 
 def _period_warnings(path: Path, date1904: bool) -> list[str]:
