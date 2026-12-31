@@ -426,6 +426,9 @@ def is_scenario_selector_label(text: str | None) -> bool:
 
 
 _SWITCH_CALL = re.compile(r"\b(?:INDEX|CHOOSE|OFFSET)\s*\(", re.IGNORECASE)
+# Full scan and Parquet projection both skip blanks and ordinal numbers
+# before the first caption. Match the whole value after removing whitespace.
+SELECTOR_PREFIX = r"(?:[№#]?[0-9]+(?:[.)]|[.,]0+)?)?"
 SwitchNames = tuple[NameIndex, str]
 
 
@@ -486,9 +489,23 @@ def _selector_cells(
     labeled = {
         row: cells
         for row, cells in candidates.items()
-        if is_scenario_selector_label(_left_text(by_row.get(row, []), date1904))
+        if is_scenario_selector_label(_selector_caption(by_row[row], cells, date1904))
     }
     return labeled or candidates
+
+
+def _selector_caption(row: list[dict], targets: list[dict], date1904: bool) -> str | None:
+    """A note to the right of a switch or another caption cannot break the tie."""
+    first_target = min(int(cell["col"]) for cell in targets)
+    for cell in sorted(row, key=lambda item: int(item["col"])):
+        if int(cell["col"]) >= first_target:
+            break
+        if cell.get("hidden"):
+            continue
+        value = cell.get("cached_value")
+        if value is not None and not re.fullmatch(SELECTOR_PREFIX, "".join(str(value).split())):
+            return _text(cell, date1904)
+    return None
 
 
 def _selector_addrs(

@@ -33,7 +33,7 @@ class ParsedFormula:
     reason: str | None = None
     # Dynamic operands and endpoints of named ranges have no individual edges.
     operand_names: dict[str, None] | None = None
-    # Only for shifting shared formulas with an invalid qualifier.
+    # Only for shifting shared formulas with an invalid reference or qualifier.
     # Consumers must never treat this tree as a complete parsed formula.
     partial_ast: dict[str, Any] | None = field(default=None, repr=False)
     # Shared shifts must use the same physical sheet index as their master.

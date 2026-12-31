@@ -3,7 +3,6 @@ from __future__ import annotations
 from typing import Any
 
 from finance_context.excel.a1 import format_addr, in_grid, index_to_col
-from finance_context.formulas.bounds import FormulaLimit
 from finance_context.formulas.identifiers import SheetNames, identifier_key
 from finance_context.formulas.models import Edge, ParsedFormula
 from finance_context.formulas.parse import _canonical_func_name
@@ -21,7 +20,7 @@ def _shift_point(
     if rows and "row" in out and not out.get("abs_row"):
         out["row"] = int(out["row"]) + dr
     if not in_grid(out.get("col", 1), out.get("row", 1)):
-        raise FormulaLimit("address")
+        return {"op": "invalid_ref"}
     return out
 
 
@@ -37,6 +36,8 @@ def _shift_ast(node: dict[str, Any], dc: int, dr: int) -> dict[str, Any]:
             point = node.get(side)
             if isinstance(point, dict) and point.get("op") != "name":
                 out[side] = _shift_point(point, dc, dr, cols=move_cols, rows=move_rows)
+                if out[side].get("op") == "invalid_ref":
+                    return out[side]
         return out
     if op == "func":
         return {**node, "args": [_shift_ast(arg, dc, dr) for arg in node.get("args") or []]}
@@ -76,6 +77,10 @@ def _collect_edges(
         return
     # Validate before suppressing dynamic operands or defaulting to the
     # current sheet. Other operands of the expression are still visited.
+    if op == "invalid_ref":
+        parsed.unparsed = True
+        parsed.reason = "address"
+        return
     if node.get("sheet") == "" or (
         op == "range" and any(node[point].get("sheet") == "" for point in ("start", "end"))
     ):

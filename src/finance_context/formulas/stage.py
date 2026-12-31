@@ -413,7 +413,7 @@ def _take_cell(
                     ast_json = zlib.compress(ast_json.encode("utf-8"), 1)
                 edges.extend(parsed.edges)
         elif parsed.partial_ast is not None:
-            # Only operands with invalid qualifiers were suppressed. Keep independent
+            # Only invalid references and qualifiers were suppressed. Keep independent
             # references and name diagnostics without publishing a partial AST.
             _intern_resolved_edges(parsed, names, pool, stops, sheet_s, addr_s)
             edges.extend(parsed.edges)
@@ -601,9 +601,9 @@ def compile_schema_id() -> str:
     # RANGE_NODE_MIN_CELLS decides which ranges compile to one node edge, so IR
     # compiled under another threshold is stale.
     node_min = f"range-node-min={active_range_node_min_cells()}"
-    # Older IR discarded mixed name/address ranges and their independent
+    # Older IR dropped ranges ending in grid-like names and their independent
     # neighbors. Reject it even when both stage maps are missing.
-    payload = "\n".join([*names, "name-edges-7", "range-nodes-5", node_min])
+    payload = "\n".join([*names, "name-edges-8", "range-nodes-5", node_min])
     return hashlib.sha256(payload.encode()).hexdigest()
 
 

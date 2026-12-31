@@ -96,21 +96,23 @@ class _Parser:
         if tok.kind == "STRING":
             self.eat()
             return {"op": "str", "value": tok.value}
-        if tok.kind == "ERROR":
-            self.eat()
-            return {"op": "err", "value": tok.value}
-        if tok.kind in {"NAME", "REF"}:
+        if tok.kind in {"NAME", "REF", "ERROR"}:
             self.eat()
             following = self.peek()
             if tok.kind == "NAME" and following and following.kind == "LPAREN":
                 return self._parse_call(tok.value)
             node = _operand(tok)
-            if node["op"] in {"name", "ref"} and following and following.kind == "COLON":
+            if following and following.kind == "COLON":
                 self.eat("COLON")
                 end = _operand(self.eat())
+                # A shifted #REF! or an impossible anchored address invalidates
+                # the pair. Neither endpoint is an independent precedent.
+                points = (node, end)
+                if any(p["op"] == "invalid_ref" or p.get("value") == "#REF!" for p in points):
+                    return {"op": "invalid_ref"}
                 # The scanner handles address pairs. A name on either side
                 # needs binding later, while the other end can still move.
-                if end["op"] not in {"name", "ref"} or "name" not in {node["op"], end["op"]}:
+                if {node["op"], end["op"]} not in ({"name"}, {"name", "ref"}):
                     raise FormulaSyntaxError("expected named range")
                 return {"op": "range", "named": True, "start": node, "end": end}
             return node
@@ -186,6 +188,8 @@ def _operand(tok: Token) -> dict[str, Any]:
         return tok.value
     if tok.kind == "NAME":
         return {"op": "name", "value": tok.value}
+    if tok.kind == "ERROR":
+        return {"op": "err", "value": tok.value}
     raise FormulaSyntaxError("expected reference or name")
 
 

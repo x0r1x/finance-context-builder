@@ -1518,9 +1518,10 @@ def _switch_rows(
 def _switch_captions(
     path: Path, sheet: str, rows: dict[int, list[dict]], candidates: set[int]
 ) -> None:
-    """Keep the leftmost visible value for tie-breaking, even outside the layout."""
+    """Keep one visible caption per row, even outside the layout."""
     import pyarrow.parquet as pq
 
+    from finance_context.layout.params import SELECTOR_PREFIX
     from finance_context.store.fs import read_parquet_dicts
 
     fields = pq.read_schema(path).names
@@ -1535,12 +1536,13 @@ def _switch_captions(
         columns,
         where=(
             'sheet = ? AND "row" IN (SELECT unnest(?::INTEGER[])) '
-            # Match display_cell_text's str.strip() before choosing the first column.
-            r"AND regexp_matches(cached_value, '[^[:space:]\p{Z}\x{85}\x1c-\x1f]') "
+            # Match _selector_caption's str.split() before choosing the first column.
+            r"AND NOT regexp_full_match(regexp_replace(cached_value, "
+            r"'[[:space:]\p{Z}\x{85}\x1c-\x1f]', '', 'g'), ?) "
             f"{visible} "
             'QUALIFY row_number() OVER (PARTITION BY "row" ORDER BY col) = 1'
         ),
-        params=[sheet, sorted(candidates)],
+        params=[sheet, sorted(candidates), SELECTOR_PREFIX],
     )
     for caption in captions:
         cells = rows[int(caption["row"])]

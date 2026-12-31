@@ -36,9 +36,17 @@ def _build(path, stream, cells, definitions):
 
 @pytest.mark.parametrize("stream", [False, True])
 @pytest.mark.parametrize("reverse", [False, True])
-def test_selector_tie_uses_caption_and_keeps_both_calendar_series(tmp_path, stream, reverse):
+@pytest.mark.parametrize("numbered", [False, True])
+def test_selector_tie_uses_caption_and_keeps_both_calendar_series(
+    tmp_path, stream, reverse, numbered
+):
     # A visually blank cell before the caption must not hide it in the projection.
-    cells = [C("B5", "Indicator", type="str"), C("A6", " \t\u00a0", type="str")]
+    cells = [C("B5", "Indicator", type="str")]
+    if numbered:
+        cells.append(C("A5", "№", type="str"))
+        cells.extend(C(f"A{i}", str(i - 5)) for i in range(6, 13))
+    else:
+        cells.append(C("A6", " \t\u00a0", type="str"))
     cells += [C(col + "5", str(year)) for year, col in enumerate("DEFG", 2030)]
     for i, label in enumerate(["Scenario Chosen", "Base rate", "Neighbor"], 6):
         cells.append(C(f"B{i}", label, type="str"))
@@ -60,6 +68,7 @@ def test_selector_tie_uses_caption_and_keeps_both_calendar_series(tmp_path, stre
     for i in (6, 7, 8):
         assert rows[i]["values"] == ["17" if i == 8 else "1"] * 4
         assert rows[i]["value_statuses"] == ["cached"] * 4
+    assert [p["flags"] for p in ctx["axes"][0]["periods"]] == [{"scenario chosen": True}] * 4
     md = (tmp_path / "context/context.md").read_text()
     for i in (6, 7):
         assert all(f"1 [Names!{col}{i}]" in md for col in "DEFG")
@@ -86,6 +95,11 @@ def test_only_a_referenced_caption_breaks_a_tie():
         rows[13][0]["cached_value"],
         rows[12][0]["cached_value"],
     )
+    assert selector_rows(rows, False, sheet="План") == {12}
+    for i in (12, 13):
+        rows[i].append(dict(row=i, col=1, addr=f"A{i}", cached_value=f"№\u00a0{i}."))
+        rows[i].append(dict(row=i, col=10, addr=f"J{i}", cached_value="Выбор сценария"))
+    rows[13][0]["cached_value"] = None
     assert selector_rows(rows, False, sheet="План") == {12}
 
 
@@ -119,11 +133,54 @@ def test_mixed_ranges_keep_only_verified_precedents(tmp_path, stream):
     assert {n.addr for n in trace.nodes} == {"C6", "J12", "J13", "J14", "J15"}
 
 
+@pytest.mark.parametrize("stream", [False, True])
+def test_grid_boundary_name_is_symmetric_and_local(tmp_path, stream):
+    pairs = [
+        "C6:XFE6",
+        "XFE6:C6",
+        "$C$6:A1048577",
+        "C6:D6",
+        "C6:XFE7",  # No definition.
+        "C6:''!XFE6",
+        "C6:$XFE$6",  # An anchored coordinate cannot be a name.
+        "$A$1048577:C6",
+    ]
+    cells = [C(addr, "17") for addr in ("C6", "D6", "F6")]
+    cells += [C(f"J{i}", None, f"SUM({pair})+F6") for i, pair in enumerate(pairs, 10)]
+    _build(tmp_path, stream, cells, [("A1048577", "$D$6", 0), ("XFE6", "$D$6", 0)])
+    edges = read_parquet(tmp_path / "ir/edges.parquet")
+    for i in range(10, 18):
+        source = f"Names!J{i}"
+        actual = [e["target"] for e in edges if e["source"] == source and not e["unresolved"]]
+        area = "Names!D6:C6" if i == 11 else "Names!C6:D6"
+        assert actual == ([area] if i < 14 else []) + ["Names!F6"]
+        assert sorted(n.addr for n in trace_graph(tmp_path, origin=source).nodes) == (
+            (["C6", "D6"] if i < 14 else []) + ["F6", f"J{i}"]
+        )
+
+
+@pytest.mark.parametrize("pair", ["XFC6:XFD6", "A1048575:A1048576"])
+def test_shift_past_last_cell_loses_only_its_own_range(pair):
+    engine = FormulaEngine()
+    text = f"SUM({pair})+F6"
+    master = engine.parse(text, sheet="Names", addr="J15")
+    assert not master.edges[0].named and master.edges[0].target == "Names!" + pair
+    copy = shift_parsed(
+        master, sheet="Names", from_col=10, from_row=15, to_col=11, to_row=16, sep=",", decimal="."
+    )
+    direct = engine.parse(shift_formula(text, 10, 15, 11, 16), sheet="Names", addr="K16")
+    assert copy == direct
+    assert copy.reason == "address" and copy.ast is None and copy.template is None
+    assert [edge.target for edge in copy.edges] == ["Names!G7"]
+
+
 @pytest.mark.parametrize(
     "pair,shifted,target",
     [
         ("Names!firstRate:D6", "Names!firstRate:E9", "Names!C6:E9"),
         ("Names!$C6:lastRate", "Names!$C9:lastRate", "Names!C9:D6"),
+        ("Names!$C6:XFE6", "Names!$C9:XFE6", "Names!C9:D6"),
+        ("Names!$C6:A1048577", "Names!$C9:A1048577", "Names!C9:D6"),
         ('""!firstRate:$D$6', '""!firstRate:$D$6', None),
         ("C$6:''!lastRate", "D$6:''!lastRate", None),
     ],
@@ -134,6 +191,8 @@ def test_shift_mixed_pair_like_an_explicit_copy(pair, shifted, target):
         [
             dict(sheet="Names", name="firstRate", formula="$C$6"),
             dict(sheet="Names", name="lastRate", formula="$D$6"),
+            dict(sheet="Names", name="XFE6", formula="$D$6"),
+            dict(sheet="Names", name="A1048577", formula="$D$6"),
         ],
         sheets=sheets,
     )

@@ -277,32 +277,36 @@ def _cell_node(match: re.Match[str]) -> dict[str, Any]:
     }
 
 
-def _grid_cell(text: str, i: int) -> re.Match[str] | None:
+def _scan_cell(text: str, i: int) -> tuple[dict[str, Any], int] | None:
+    """Only grid coordinates are cells. Leave XFE6 and A1048577 for name binding."""
     cell = CELL_TOKEN.match(text, i)
-    if cell and len(cell.group("row")) > MAX_ADDRESS_DIGITS:
+    if not cell:
+        return None
+    if len(cell.group("row")) > MAX_ADDRESS_DIGITS:
         raise FormulaLimit("address")
-    if cell and in_grid(col_to_index(cell.group("col")), int(cell.group("row"))):
-        return cell
+    node = _cell_node(cell)
+    if in_grid(node["col"], node["row"]):
+        return node, cell.end()
+    if node["abs_col"] or node["abs_row"]:
+        # A dollar sign rules out a name. Only this operand is invalid.
+        return {"op": "invalid_ref"}, cell.end()
     return None
 
 
 def _scan_range_body(text: str, i: int) -> tuple[dict[str, Any], int] | None:
-    cell = _grid_cell(text, i)
+    cell = _scan_cell(text, i)
     if cell:
-        start = _cell_node(cell)
-        j = cell.end()
-        if j < len(text) and text[j] == ":":
+        start, j = cell
+        if start["op"] == "ref" and j < len(text) and text[j] == ":":
             qualifier = _qualifier(text, j + 1)
             k = qualifier[2] if qualifier else j + 1
-            cell2 = _grid_cell(text, k)
-            if cell2 is None and CELL_TOKEN.match(text, k):
-                raise FormulaLimit("address")
-            if cell2:
-                end = _cell_node(cell2)
+            cell2 = _scan_cell(text, k)
+            if cell2 and cell2[0]["op"] == "ref":
+                end, pos = cell2
                 if qualifier:
                     _qualify_end(end, qualifier)
-                return {"op": "range", "start": start, "end": end}, cell2.end()
-        return start, j
+                return {"op": "range", "start": start, "end": end}, pos
+        return cell
     cols = COL_RANGE.match(text, i)
     if cols and in_grid(col_to_index(cols.group(2))) and in_grid(col_to_index(cols.group(5))):
         return _axis_range(cols, "col"), cols.end()
