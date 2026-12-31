@@ -284,15 +284,13 @@ def _derived_axis(axis: TimeAxis, other: TimeAxis, by_row: dict[int, list[dict]]
     """Header cells that compute from another axis's ruler (`=YEAR(M7)`) are that axis."""
     if axis.header_row <= other.header_row:
         return False
-    # A quarter and a cumulative period may even reference the same end
-    # dates. Keep their local starts when deciding whether this is a copy.
-    keys = {p.col: p for p in other.periods}
-    periods = [period for period in axis.periods if period.col in keys]
-    if len(periods) < 2 or len(periods) < 0.8 * len(axis.periods):
+    # Sharing the id replaces the whole ruler for graph and context readers.
+    # A partially copied calendar must neither gain nor lose a physical slot.
+    periods = axis.periods
+    if len(periods) < 2 or len(periods) != len(other.periods):
         return False
-    for p in periods:
-        source = keys[p.col]
-        if source.period_key != p.period_key:
+    for p, source in zip(periods, other.periods, strict=True):
+        if source.col != p.col or source.period_key != p.period_key:
             return False
         # A computed year with no bounds can still reuse its dated source.
         if p.start_date or p.end_date:

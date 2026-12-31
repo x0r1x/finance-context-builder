@@ -175,6 +175,8 @@ class _UnitFields:
     ends: list[int]
     header: int = 0
     notes: frozenset[int] = frozenset()
+    # A source before the label must reach this column (possibly by a merge).
+    min_end: int = 0
 
     def __contains__(self, col: int) -> bool:
         i = bisect_right(self.starts, col) - 1
@@ -226,21 +228,18 @@ def _physical_axes(sheet: SheetLayout, block: Block) -> list[TimeAxis] | None:
     local = time_axis_from_embedded(ruler)
     if len(block.axis_ids) == 1:
         return [local]
-    # Calendar ids partition the physical header by column. Only use that
-    # partition when it accounts for every column exactly once.
-    by_col = {p.col: p for p in local.periods}
-    calendars = axes_for(sheet, block)
-    if len(by_col) != len(local.periods):
-        return None
-    result = []
-    for calendar in calendars:
-        periods = []
-        for p in calendar.periods:
-            if (physical := by_col.pop(p.col, None)) is None:
-                return None
-            periods.append(physical)
-        result.append(local.model_copy(update={"id": calendar.id, "periods": periods}))
-    return None if by_col else result
+    # Older snapshots can reference a wider or narrower calendar. Partition
+    # only the local slots. An unmatched or ambiguous slot keeps its own ruler.
+    owners = {}
+    for calendar in axes_for(sheet, block):
+        for period in calendar.periods:
+            key = period.col, period.period_key
+            owners[key] = calendar.id if key not in owners else local.id
+    groups = defaultdict(list)
+    for period in local.periods:
+        groups[owners.get((period.col, period.period_key), local.id)].append(period)
+    return [local.model_copy(update={"id": key, "periods": periods})
+            for key, periods in groups.items()]
 
 
 class PhysicalCellIndex:
@@ -465,17 +464,14 @@ class PhysicalCellIndex:
                 cursor = rect.bottom + 1
         return cursor >= header
 
-    def _covered_row(self, row: int, left: int, right: int) -> bool:
-        """Check the union of read intervals without enumerating blank cells."""
-        for start, end in sorted(
-            (r.left, r.right) for r in self._read if r.top <= row <= r.bottom
-        ):
-            if start > left:
+    def _last_unread(self, row: int, right: int) -> int:
+        """Rightmost uncovered position at or before right, or zero at the sheet edge."""
+        intervals = ((r.right, r.left) for r in self._read if r.top <= row <= r.bottom)
+        for end, start in sorted(intervals, reverse=True):
+            if end < right:
                 break
-            left = max(left, end + 1)
-            if left > right:
-                return True
-        return left > right
+            right = min(right, start - 1)
+        return right
 
     def _caption_columns(
         self, row: int, bands: list[_Band], bottoms: list[int], i: int,
@@ -507,7 +503,7 @@ class PhysicalCellIndex:
             if other.left > band.right or (row < band.header and other.right >= band.right):
                 right = min(right, other.left - 1)
         singleton = left == right and (row, left) in self._cells
-        if not singleton and not self._covered_row(row, left, right):
+        if not singleton and self._last_unread(row, right) >= left:
             return set()
 
         # Both transposed series and non-calendar value fields have
@@ -598,11 +594,12 @@ class PhysicalCellIndex:
                         break
                 # An unconfirmed currency on a quote row is not a declaration
                 # or a reason to discard an independent report above it.
-                if (
-                    not (reports or is_iso_unit_caption(text) or has_currency_pair(text))
-                    or cell.formula is not None or cell.kind() != "text"
-                    or parse_number(text) is not None
-                ):
+                if cell.kind() != "text" or parse_number(text) is not None:
+                    break
+                # A quoted currency has the same role whether its text was
+                # typed or cached. Other computations still stop the search.
+                quote = is_iso_unit_caption(text) or has_currency_pair(text)
+                if not quote and (not reports or cell.formula is not None):
                     break
                 row = self._above(row, col)
 
@@ -684,49 +681,60 @@ class PhysicalCellIndex:
         self, block: Block, slots: dict[int, list[AxisSlot]], shared: set[str],
     ) -> _UnitFields:
         """Keep whole headings in the table's stub on either side of the label."""
-        if is_value_block(block.kind) and block.axis:
+        value_fields = is_value_block(block.kind) and block.axis is not None
+        if value_fields:
             # A declaration above a note can influence the inferred column
             # role. The note heading itself is not a literal Unit field.
             notes = frozenset(h.col for h in block.axis.headers if _caption_role(h.text) == "note")
-            cols = sorted(
-                h.col for h in block.axis.headers if h.role == "unit" and h.col not in notes
-            )
-            return _UnitFields(cols, cols, block.axis.row, notes)
-        headers = {
-            slot.header.row for items in slots.values() for slot in items
-            if slot.axis_id not in shared
-        }
-        if len(headers) != 1:
-            return _UnitFields([], [])
-        header, = headers
-        first = min(slots)
+            header = block.axis.row
+            fields = _UnitFields([], [], header, notes)
+            first = block.label_col
+        else:
+            headers = {
+                slot.header.row for items in slots.values() for slot in items
+                if slot.axis_id not in shared
+            }
+            if len(headers) != 1:
+                return _UnitFields([], [])
+            header, = headers
+            fields = _UnitFields([], [], header)
+            first = min(slots)
+        # All unit paths, including inferred row roles, must stay on the
+        # label's side of a barrier. A missing record is only blank in a read.
+        if header and first >= block.label_col:
+            fields.min_end = self._last_unread(header, block.label_col - 1)
         spans = {
             span.left: span for span in self._row_merges(header)
             if not self._blank(span.top, span.left)
         }
         headings = spans.keys() | {
-            c for c in self._by_col if (header, c) in self._cells and not self._blank(header, c)
+            c for c in self._columns(fields.min_end, first - 1)
+            if (header, c) in self._cells and not self._blank(header, c)
         }
-        left = block.label_col
-        fields = _UnitFields([], [], header)
         for col in sorted(headings, reverse=True):
             span = spans.get(col)
             end = span.right if span else col
             if end >= first or col == block.label_col:
                 continue
+            if end < fields.min_end:
+                break
             cell = self._cells.get((span.top if span else header, col))
             role = _caption_role(cell.value or "") if cell else None
-            if col < block.label_col:
-                # A verified blank spacer can separate a field from its label.
-                # Never cross another caption, a calendar or an unread gap.
-                if role not in {"unit", "note", "index"} or end >= left:
-                    break
-                if end + 1 < left and not self._covered_row(header, end + 1, left - 1):
-                    break
-                left = col
-            if role == "unit":
+            if col < block.label_col and (
+                role not in {"unit", "note", "index"} or end >= block.label_col
+            ):
+                fields.min_end = end
+                break
+            if not value_fields and role == "unit":
                 fields.starts.append(col)
                 fields.ends.append(end)
+        if value_fields:
+            cols = sorted(
+                h.col for h in block.axis.headers
+                if h.role == "unit" and h.col not in fields.notes and h.col >= fields.min_end
+            )
+            fields.starts = fields.ends = cols
+            return fields
         fields.starts.reverse()
         fields.ends.reverse()
         return fields
@@ -743,6 +751,10 @@ class PhysicalCellIndex:
         if fields.starts:
             cols.update(c for c in self._text_cols.get(row.row, ()) if c in fields)
         for col in sorted(cols.difference(row.excluded_cols, fields.notes)):
+            if col < fields.min_end:
+                span = self._merge(row.row, col)
+                if not span or span.right < fields.min_end:
+                    continue
             declared = col in fields
             if declared and (span := self._merge(row.row, col)) and span.bottom > span.top:
                 continue  # Indexed once for the entire merge below.
