@@ -151,11 +151,18 @@ def test_genuine_measure_covers_both_rows(index):
 @pytest.mark.parametrize("name", ["Note", "Spacer"])
 def test_partial_stub_never_reclassifies_a_row_source_as_a_banner(index, name):
     full = index(name)
-    hole = index(name, ["A1:B1", "D1:G1", "A2:G7"], {"C1"}, shuffle=True)
+    ranges = ["A1:B1", "D1:G1", "A2:G7"]
+    hole = index(name, ranges, {"C1"}, shuffle=True)
+    split = index(name, [*ranges, "C1"], shuffle=True)
     assert full.at("C1").kind == ("text" if name == "Note" else "empty")
     assert hole.at("C1").kind == "unread"
-    for sheet in (full, hole):
+    # The merged row still contains USD. It cannot certify the header gap.
+    assert hole.at("B2").cached_value == "USD"
+    assert hole.at("F2").owners[0].label.addr == "D2"
+    assert _units(hole, "F2") == []
+    for sheet in (full, split):
         assert _units(sheet, "F2") == [("B2", "USD", "B2:C2")]
+    for sheet in (full, split, hole):
         for addr in ("B6", "C6", "B7", "C7"):
             assert _units(sheet, addr) == []
 

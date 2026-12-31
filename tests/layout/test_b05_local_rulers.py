@@ -17,7 +17,7 @@ from finance_context.excel.stage import parse_workbook
 from finance_context.formulas.stage import compile_workbook
 from finance_context.graph.ownership import GraphCells
 from finance_context.layout.cell_index import PhysicalCellIndex
-from finance_context.layout.models import Layout
+from finance_context.layout.models import Layout, SheetLayout
 from finance_context.layout.stage import _read_layout_sheet, layout_workbook
 from finance_context.settings import Settings
 from finance_context.store.fs import read_parquet
@@ -70,14 +70,31 @@ def _book(path):
             sheet.write_row("G6", ["Item", "Note", 2032, 2033, 2034])
             sheet.write_row("G7", ["Expenses", "base", 12, 16, 21])
             sheet.write_row("G8", ["Tax", "plan", 15, 18, 22])
+        for name in ("Right", "Left", "Quoted", "OtherCode", "NoTitle"):
+            sheet = book.add_worksheet(name)
+            if name != "NoTitle":
+                sheet.write("N4" if name == "Left" else "O4", "  Units: CHF  ")
+            sheet.write("M7", "FX quote")
+            sheet.merge_range("N7:O7", "EUR" if name == "OtherCode" else "CHF")
+            if name == "Quoted":
+                sheet.write_formula("N7", '="CHF"', None, "CHF")
+            sheet.write("P7", 0.954)
+            sheet.write_row("N9", ["Item", "Note", 2032, 2033, 2034])
+            sheet.write_row("N10", ["Rent", "base", 12, 16, 21])
+            sheet.write_row("N11", ["Tax", "plan", 15, 18, 21])
         for kind, names in (("Params", ["Actual", "Plan", "Base"]), ("Years", [2037, 2038, 2039])):
             for gap, pair in _GAPS.items():
-                sheet = book.add_worksheet(kind + gap)
-                sheet.write_row("Z5", ["Unit", None, "Item", *names])
-                if pair:
-                    sheet.write_formula("AA5", pair[0], None, pair[1])
-                for i, label in enumerate(["Cost", "Tax", "Rent", "Storage", "Transport"]):
-                    sheet.write_row(5 + i, 25, ["CHF", None, label, 5 + i, 21 + i, 39 + i])
+                for prefix in ("", "Span"):
+                    sheet = book.add_worksheet(prefix + kind + gap)
+                    sheet.write_row("Z5", ["Unit", None, "Item", *names])
+                    if pair:
+                        sheet.write_formula("AA5", pair[0], None, pair[1])
+                    for i, label in enumerate(["Cost", "Tax", "Rent", "Storage", "Transport"]):
+                        if prefix:
+                            sheet.merge_range(5 + i, 25, 5 + i, 26, "CHF")
+                        else:
+                            sheet.write(5 + i, 25, "CHF")
+                        sheet.write_row(5 + i, 27, [label, 5 + i, 21 + i, 39 + i])
     with ZipFile(buf) as src, ZipFile(path, "w") as out:
         for entry in src.infolist():
             out.writestr(entry, src.read(entry).replace(b"<v>EMPTY_TEXT</v>", b"<v/>"))
@@ -174,8 +191,14 @@ def test_local_columns_bound_calendar_sharing(read, width, mode, body):
 
 @pytest.mark.parametrize("width", [4, 6])
 def test_old_projection_beats_a_mismatched_calendar(read, width):
-    for _, idx in read(f"Links{width}", "A1:XFD15", legacy=True):
+    for sheet, idx in read(f"Links{width}", "A1:XFD15", legacy=True):
         _check_ruler(idx, width)
+        # A projected copy can recover individual cells, but its calendar
+        # ids must not reach either consumer through a persisted layout.
+        with pytest.raises(ValueError, match="rebuild"):
+            SheetLayout.model_validate_json(sheet.model_dump_json())
+        with pytest.raises(ValueError, match="rebuild"):
+            Layout.model_validate({"sheets": [sheet.model_dump()]})
 
 
 @pytest.mark.parametrize("name", ["Literal", "Formula", "Other", "Pair", "Absent", "Bare"])
@@ -188,14 +211,32 @@ def test_quote_cache_is_not_an_announcement(read, name):
         assert _units(idx, "K7") == []
 
 
-@pytest.mark.parametrize("kind", ["Params", "Years"])
+@pytest.mark.parametrize("name", ["Right", "Left", "Quoted", "OtherCode", "NoTitle"])
+def test_report_above_either_side_of_a_merged_quote(read, name):
+    source = "N4" if name == "Left" else "O4"
+    for ranges in [("A1:XFD11",), ("N4:O6", "M7:R11")]:
+        for _, idx in read(name, *ranges):
+            assert idx.at("O7").location.merge == "N7:O7"
+            assert _units(idx, "R10") == (
+                [] if name == "NoTitle" else [(source, "  Units: CHF  ")]
+            )
+    for _, idx in read(name, "N4:O6", "O7:R7", "M8:R11"):
+        assert idx.at("N7").kind == "unread"
+        assert _units(idx, "R10") == []
+
+
+@pytest.mark.parametrize("kind", ["Params", "Years", "SpanParams", "SpanYears"])
 @pytest.mark.parametrize("gap", _GAPS)
 def test_inferred_row_unit_cannot_bypass_a_header_gap(read, kind, gap):
     name = kind + gap
     for ranges in [("A1:XFD10",), ("Z5:AE5", "Z6:AE10")]:
         for sheet, idx in read(name, *ranges):
-            if kind == "Params":
+            if kind.endswith("Params"):
                 assert sheet.blocks[0].kind == "params"
+            elif gap != "Zero":
+                assert sheet.blocks[0].kind == "timeline"
+            if kind.startswith("Span"):
+                assert idx.at("Z6").location.merge == "Z6:AA6"
             expected = [("Z6", "CHF")] if gap in ("Absent", "Empty") else []
             assert _units(idx, "AD6") == expected
             assert idx.at("AD6").cached_value == "21"

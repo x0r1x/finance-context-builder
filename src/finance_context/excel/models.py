@@ -5,6 +5,8 @@ from typing import Literal
 from pydantic import BaseModel, Field, model_serializer
 
 BOOLEAN_CACHES = {"1": "TRUE", "0": "FALSE", "true": "TRUE", "false": "FALSE"}
+# Old parsers included OOXML phonetic runs in shared and inline strings.
+VISIBLE_TEXT_VERSION = "1"
 
 
 class SheetInfo(BaseModel):
@@ -49,6 +51,8 @@ class DefinedName(BaseModel):
 
 class WorkbookMeta(BaseModel):
     sheets: list[SheetInfo]
+    # Only a fresh parse can certify the text in the associated raw cells.
+    visible_text_version: str | None = None
     has_vba: bool = False
     has_xlm: bool = False
     externals: list[str] = Field(default_factory=list)
@@ -63,6 +67,8 @@ class WorkbookMeta(BaseModel):
     @model_serializer(mode="wrap")
     def _slim(self, handler):
         data = handler(self)
+        if data.get("visible_text_version") is None:
+            data.pop("visible_text_version", None)
         if not data.get("cell_order_warnings"):
             data.pop("cell_order_warnings", None)
         return data

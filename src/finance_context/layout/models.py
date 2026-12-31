@@ -1,8 +1,9 @@
 from __future__ import annotations
 
-from typing import Literal
+from collections import Counter
+from typing import Literal, Self
 
-from pydantic import BaseModel, ConfigDict, Field, model_serializer
+from pydantic import BaseModel, ConfigDict, Field, model_serializer, model_validator
 from pydantic.dataclasses import dataclass
 
 # Params-block column roles and non-period cells. Not a period classification.
@@ -228,6 +229,25 @@ class SheetLayout(BaseModel):
     blocks: list[Block]
     # Coverage remarks. Empty on a sheet whose blocks are unchanged.
     notes: list[str] = Field(default_factory=list)
+
+    @model_validator(mode="after")
+    def _check_shared_calendars(self) -> Self:
+        # Old layouts could alias a partial copy to an entire calendar.
+        # A flattened projection cannot restore the separate calendar ids.
+        # Reject it before the index and graph can disagree on ownership.
+        by_id = {axis.id: axis for axis in self.axes}
+        for block in self.blocks:
+            ruler = block.axis
+            if block.kind != "timeline" or not ruler or ruler.id in block.axis_ids:
+                continue
+            shared = [by_id[key] for key in block.axis_ids if key in by_id]
+            if not shared:
+                continue  # Both consumers use the embedded ruler alone.
+            local = Counter((h.row, h.col, h.period_key) for h in ruler.headers)
+            slots = Counter((p.row, p.col, p.period_key) for a in shared for p in a.periods)
+            if local != slots:
+                raise ValueError(f"Incompatible calendar for {block.block_id}, rebuild layout")
+        return self
 
     @model_serializer(mode="wrap")
     def _slim(self, handler):

@@ -1,5 +1,6 @@
 """Phonetic annotations must not change physical cell text."""
 
+import json
 from zipfile import ZipFile
 
 import pytest
@@ -7,7 +8,9 @@ from tests.helpers.parquet import load_cells
 from tests.helpers.xlsx import CellSpec, SheetSpec, build_xlsx, write_zip
 
 from finance_context.excel import parse_workbook
+from finance_context.excel.models import WorkbookMeta
 from finance_context.settings import Settings
+from finance_context.store.fs import raw_needs_reparse
 
 
 @pytest.mark.parametrize("stream", [False, True])
@@ -49,3 +52,23 @@ def test_only_visible_text_reaches_raw_cells(tmp_path, stream, kind):
         "H5": ("EUR", "str", '"EUR"'),
     }
     assert path.read_bytes() == original
+
+
+@pytest.mark.parametrize("stream", [False, True])
+def test_only_a_fresh_parse_certifies_visible_text(tmp_path, stream):
+    path = tmp_path / "book.xlsx"
+    build_xlsx(path, sheets=[SheetSpec("Статьи", [CellSpec("B4", "EUR", type="inlineStr")])])
+    cfg = Settings(parse_streaming=stream, _env_file=None)
+    parse_workbook(path, tmp_path, settings=cfg)
+    raw = tmp_path / "raw"
+    meta = raw / "workbook.json"
+    assert not raw_needs_reparse(raw)
+    legacy = json.loads(meta.read_bytes())
+    legacy.pop("visible_text_version", None)
+    restored = WorkbookMeta.model_validate(legacy).model_dump_json()
+    assert "visible_text_version" not in json.loads(restored)
+    for payload in (restored, json.dumps(dict(legacy, visible_text_version="old")), "[]", "{"):
+        meta.write_text(payload, encoding="utf-8")
+        assert raw_needs_reparse(raw)
+    parse_workbook(path, tmp_path, settings=cfg)
+    assert not raw_needs_reparse(raw)

@@ -175,8 +175,8 @@ class _UnitFields:
     ends: list[int]
     header: int = 0
     notes: frozenset[int] = frozenset()
-    # A source before the label must reach this column (possibly by a merge).
-    min_end: int = 0
+    # The source anchor itself must be on the label's side of a gap.
+    min_col: int = 0
 
     def __contains__(self, col: int) -> bool:
         i = bisect_right(self.starts, col) - 1
@@ -569,11 +569,14 @@ class PhysicalCellIndex:
             while row > floor and self._connected(row, band.header, col):
                 span = self._merge(row, col)
                 if span and (
-                    span.left != col or span.right >= band.first_value
+                    span.right >= band.first_value
                     or row <= _floor(bands, bottoms, i, span.left, span.right)
                 ):
                     break
-                cell = self._cells.get((row, col))
+                # Read a merged quote at its anchor, but keep looking up
+                # the original column. Only the anchor can emit a caption.
+                anchor = span.left if span else col
+                cell = self._cells.get((row, anchor))
                 if not cell:
                     break
                 text = (cell.value or "").strip()
@@ -583,12 +586,13 @@ class PhysicalCellIndex:
                     # declaration over the stub, never just a nearby currency.
                     explicit = (
                         caption and col < band.first_value
-                        and row not in self._hidden_rows and col not in self._hidden_cols
+                        and row not in self._hidden_rows and anchor not in self._hidden_cols
                     )
                     if (caption or text) in reports or explicit:
-                        unit = self._unit(row, col, banner=True)
+                        unit = self._unit(row, anchor, banner=True)
                         if unit and is_declaration(unit):
-                            yield unit
+                            if anchor == col:
+                                yield unit
                             break
                     if caption:
                         break
@@ -702,13 +706,13 @@ class PhysicalCellIndex:
         # All unit paths, including inferred row roles, must stay on the
         # label's side of a barrier. A missing record is only blank in a read.
         if header and first >= block.label_col:
-            fields.min_end = self._last_unread(header, block.label_col - 1)
+            fields.min_col = self._last_unread(header, block.label_col - 1)
         spans = {
             span.left: span for span in self._row_merges(header)
             if not self._blank(span.top, span.left)
         }
         headings = spans.keys() | {
-            c for c in self._columns(fields.min_end, first - 1)
+            c for c in self._columns(fields.min_col, first - 1)
             if (header, c) in self._cells and not self._blank(header, c)
         }
         for col in sorted(headings, reverse=True):
@@ -716,14 +720,14 @@ class PhysicalCellIndex:
             end = span.right if span else col
             if end >= first or col == block.label_col:
                 continue
-            if end < fields.min_end:
+            if end < fields.min_col:
                 break
             cell = self._cells.get((span.top if span else header, col))
             role = _caption_role(cell.value or "") if cell else None
             if col < block.label_col and (
                 role not in {"unit", "note", "index"} or end >= block.label_col
             ):
-                fields.min_end = end
+                fields.min_col = end
                 break
             if not value_fields and role == "unit":
                 fields.starts.append(col)
@@ -731,7 +735,7 @@ class PhysicalCellIndex:
         if value_fields:
             cols = sorted(
                 h.col for h in block.axis.headers
-                if h.role == "unit" and h.col not in fields.notes and h.col >= fields.min_end
+                if h.role == "unit" and h.col not in fields.notes and h.col >= fields.min_col
             )
             fields.starts = fields.ends = cols
             return fields
@@ -751,15 +755,13 @@ class PhysicalCellIndex:
         if fields.starts:
             cols.update(c for c in self._text_cols.get(row.row, ()) if c in fields)
         for col in sorted(cols.difference(row.excluded_cols, fields.notes)):
-            if col < fields.min_end:
-                span = self._merge(row.row, col)
-                if not span or span.right < fields.min_end:
-                    continue
             declared = col in fields
             if declared and (span := self._merge(row.row, col)) and span.bottom > span.top:
                 continue  # Indexed once for the entire merge below.
             source = self._unit(row.row, col, declared=declared)
             if not source or source.location.row < fields.header:
+                continue
+            if source.location.col < fields.min_col:
                 continue
             if declared and source.location.col != col:
                 continue
@@ -779,7 +781,10 @@ class PhysicalCellIndex:
         stop = bisect_right(self._tops, bottom)
         for i in range(start, stop):
             span = self._merges[i]
-            if span.bottom == span.top or span.left not in fields or span.ref in labels:
+            if (
+                span.bottom == span.top or span.left < fields.min_col
+                or span.left not in fields or span.ref in labels
+            ):
                 continue
             if source := self._unit(span.top, span.left, declared=True):
                 groups[span.top, span.bottom].append(source)

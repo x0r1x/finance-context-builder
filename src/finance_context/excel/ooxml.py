@@ -13,6 +13,7 @@ from finance_context.errors import ContextError
 from finance_context.excel.a1 import format_addr, parse_addr, shift_formula
 from finance_context.excel.models import (
     BOOLEAN_CACHES,
+    VISIBLE_TEXT_VERSION,
     CellPresence,
     DefinedName,
     RawCell,
@@ -256,6 +257,7 @@ def parse_ooxml(
 
     meta = WorkbookMeta(
         sheets=[sheet.info for sheet in sheets],
+        visible_text_version=VISIBLE_TEXT_VERSION,
         has_vba=has_vba,
         has_xlm=has_xlm,
         externals=externals,
@@ -933,6 +935,7 @@ def parse_ooxml_columns(
         _parse_sheet_stream(zf, sheet, sst, formats, indents, cells, presence, order)
     return WorkbookMeta(
         sheets=[sheet.info for sheet in sheets],
+        visible_text_version=VISIBLE_TEXT_VERSION,
         has_vba=has_vba,
         has_xlm=has_xlm,
         externals=externals,

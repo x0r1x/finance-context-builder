@@ -380,6 +380,17 @@ def raw_needs_reparse(raw: Path) -> bool:
     if not cells.is_file() or not meta.is_file():
         logger.warning("cache_rebuild reason=incomplete_raw")
         return True
+    from finance_context.excel.models import VISIBLE_TEXT_VERSION
+
+    try:
+        workbook = json.loads(meta.read_bytes())
+    except (OSError, ValueError):
+        logger.warning("cache_rebuild reason=invalid_workbook_meta")
+        return True
+    version = workbook.get("visible_text_version") if isinstance(workbook, dict) else None
+    if version != VISIBLE_TEXT_VERSION:
+        logger.info("cache_rebuild reason=legacy_visible_text")
+        return True
     try:
         if "cache_type" in pq.read_schema(cells).names:
             return False
