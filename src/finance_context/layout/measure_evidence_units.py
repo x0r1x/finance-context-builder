@@ -141,7 +141,15 @@ def caption(text: str) -> tuple[Caption | None, bool]:
         title, _, text = text.partition(",")
         if not title.strip() or _code(_magnitude(title.strip())[0]) or "," in text:
             return None, False
+        # A currency already mentioned in the title makes a different
+        # suffix ambiguous. Do not turn the last of several options into proof.
+        names = (_code(word) for word in re.findall(r"\w+|[€£₽]", title))
+        codes = {c.code for c in names if c and c.family == "currency"}
         text = text.strip()
+        if codes:
+            suffix = _code(_magnitude(_PER.split(text)[0])[0])
+            if not suffix or codes != {suffix.code}:
+                return None, False
     parts = _PER.split(text)
     name, scale = _magnitude(parts[0])
     top = _code(name)

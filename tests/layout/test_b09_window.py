@@ -20,9 +20,71 @@ from finance_context.settings import Settings
 from finance_context.store.fs import read_parquet
 
 
+def _independent_tables(book):
+    for name in ("Remote", "Local", "Alone", "Shift", "Bare", "Broken"):
+        sheet = book.add_worksheet(name)
+        if name != "Alone":
+            sheet.merge_range("B2:E2", "Currency: USD")
+            sheet.write_row("B4", ["Item", 2039, 2040, 2041])
+            sheet.write_row("B5", ["Freight", 18, 21, 22])
+            sheet.write_row("B6", ["Fees", 10, 11, 12])
+        if name == "Shift":
+            sheet.write("N3", "Units: CAD")
+            sheet.write_row("N5", ["Expense", 2047, 2048, 2049, 2050])
+            sheet.write_row("N6", ["Travel", 21, 21, 21, 21])
+            sheet.write_row("N7", ["Tax", 10, 11, 12, 13])
+        else:
+            if name in {"Bare", "Broken"}:
+                sheet.write("H9", "EUR")
+                if name == "Broken":
+                    sheet.write("H10", "Конец отчёта")
+            elif name != "Remote":
+                sheet.write("H9", "Валюта: EUR")
+            sheet.write_row("H11", ["Статья", 2039, 2040, 2041])
+            sheet.write_row("H12", ["Платежи", 18, 21, 22])
+            sheet.write_row("H13", ["Доставка", 10, 11, 12])
+
+
+def _merged_context(book):
+    for name in ("Rate", "Direct", "Obstacle", "Barrier", "Operand"):
+        sheet = book.add_worksheet(name)
+        if name == "Rate":
+            sheet.merge_range("E4:G4", "FX quote")
+        if name in ("Rate", "Operand"):
+            sheet.merge_range("K4:L4", 1.17)
+        sheet.merge_range("H4:J4", "CHF")
+        if name in ("Obstacle", "Barrier"):
+            sheet.merge_range("I6:J6", "Другой расчёт" if name == "Obstacle" else 0)
+        sheet.write_row("G7", ["Item", 2039, 2040, 2041, 2042, 2043])
+        sheet.write_row("G8", ["Freight", 18, 21, 22, 10, 11])
+        sheet.write_row("G9", ["Fees", 10, 11, 12, 15, 16])
+
+    for name in ("Reverse", "Control"):
+        sheet = book.add_worksheet(name)
+        if name == "Reverse":
+            sheet.merge_range("M9:O9", 0.91)
+            sheet.merge_range("T9:U9", "Курс на дату расчёта")
+        sheet.merge_range("P9:S9", "CAD")
+        sheet.write_row("O12", ["Затраты", *range(2046, 2052)])
+        sheet.write_row("O13", ["Объём закупки", 14, 21, 22, 23, 24, 25])
+        sheet.write_row("O14", ["Доставка", 1, 2, 3, 4, 5, 6])
+
+    for name, middle in [
+        ("Between", "Примечание, EUR"), ("Excluded", "Not applicable, EUR"),
+        ("Choice", "USD или GBP, EUR"), ("EnglishChoice", "USD or GBP, EUR"),
+    ]:
+        sheet = book.add_worksheet(name)
+        sheet.write_row("R8", ["USD", middle, "CHF"])
+        sheet.write_row("Q10", ["Item", 2040, 2041, 2042])
+        sheet.write_row("Q11", ["Revenue", 21, 21, 21])
+        sheet.write_row("Q12", ["Tax", 3, 4, 5])
+
+
 def _book(path):
     with Workbook(path) as book:
         book.set_properties({"created": datetime(2026, 4, 1)})
+        _independent_tables(book)
+        _merged_context(book)
         for name in ("Pay", "Hidden", "Swap", "Same", "Missing", "Changed", "Separate",
                      "Zero", "Quote", "Declare", "Blank"):
             sh = book.add_worksheet(name)
@@ -201,6 +263,7 @@ def test_hidden_and_unread_are_different(windows):
             assert any(s.location.addr == "J5" for s in i.sources)
             if i.label is None:
                 assert i.unit.status == "unknown"
+                assert any(g.reason == "missing_owner" for g in i.limits)
     for _, w in windows("Pay", "C2:AC4", "C6:AC20"):
         assert w.limits and w.at("H8")[0].unit.status == "unknown"
     for _, w in windows("Pay", "C8:AC20"):
@@ -265,3 +328,88 @@ def test_shifted_and_transposed(windows):
 def test_disqualified_titles(text, role):
     assert exclusion(text) == role
     assert caption(text)[0] is None
+
+
+def _evidence(item):
+    return (item.location, item.cached_value, item.block_id, item.label,
+            item.axis, item.header, item.header_text, item.unit, item.limits)
+
+
+@pytest.mark.parametrize("name,expected", [
+    ("Remote", []), ("Local", [("H9", "Валюта: EUR")]), ("Alone", [("H9", "Валюта: EUR")]),
+    ("Shift", [("N3", "Units: CAD")]), ("Bare", [("H9", "EUR")]), ("Broken", []),
+])
+def test_widening_is_not_permission_to_share_a_caption(windows, name, expected):
+    if name == "Shift":
+        addr, label, year, local, body, head = "P6", "N6", "2048", "N2:R8", "O6:R7", "N3:R5"
+    else:
+        addr, label, year, local, body, head = "J12", "H12", "2040", "H8:L15", "I12:K13", "H9:K11"
+    for ranges in [(), ("A1:AC1", "A2", "C2:AC2", "A3:AC20"), ()]:
+        for idx, _ in windows(name, *ranges):
+            wide = MeasureWindow(idx, name, "A1:AC20")
+            short = MeasureWindow(idx, name, local)
+            manual = MeasureArea(idx, Scope(name, body, head))
+            actual, = wide.at(addr)
+            assert _evidence(actual) == _evidence(short.at(addr)[0])
+            assert _evidence(actual) == _evidence(manual.at(addr)[0])
+            assert actual.label.addr == label and actual.header_text == year
+            assert actual.cached_value == "21" and _sources(actual) == expected
+            assert actual.unit.status == ("confirmed" if expected else "unknown")
+            assert not any(s.location.addr == "B2" for s in actual.sources)
+            if name != "Alone" and not ranges:
+                supplied = MeasureArea(idx, Scope(name, body, "A1:" + head.split(":")[1]))
+                assert _evidence(actual) == _evidence(supplied.at(addr)[0])
+                assert _sources(wide.at("D5")[0]) == [("B2", "Currency: USD")]
+
+
+@pytest.mark.parametrize("name,addr,anchor,operand,edge,year", [
+    ("Rate", "I8", "H4", "K4", ("C2:AC3", "C4:J4", "L4:AC4", "C5:AC20"), "2040"),
+    ("Reverse", "Q13", "P9", "M9", ("C2:AC8", "C9:L9", "N9:AC9", "C10:AC20"), "2047"),
+])
+def test_both_edges_of_a_merged_quote(windows, name, addr, anchor, operand, edge, year):
+    for ranges in [(), edge, ()]:
+        for idx, window in windows(name, *ranges):
+            item, = window.at(addr)
+            assert item.header_text == year and item.cached_value == "21"
+            assert item.unit.status == "unknown"
+            assert (anchor, "quote") in {(s.location.addr, s.role) for s in item.sources}
+            if ranges:
+                assert idx.at(operand).kind == "unread"
+                limits = {(g.location.addr, g.reason) for g in item.limits}
+                assert (operand, "quote_unread") in limits
+            else:
+                assert not item.limits
+            if name == "Rate":
+                manual = MeasureArea(idx, Scope(name, "H8:L9", "E4:L7"))
+                assert _evidence(item) == _evidence(manual.at(addr)[0])
+    control, code = ("Direct", "CHF") if name == "Rate" else ("Control", "CAD")
+    for _, window in windows(control):
+        item, = window.at(addr)
+        assert _sources(item) == [(anchor, code)] and not item.limits
+
+
+def test_coverage_and_obstacles_are_specific_to_the_path(windows):
+    for name, reason in [("Obstacle", "header_path_text"), ("Barrier", "header_path_zero")]:
+        for _, window in windows(name):
+            assert _sources(window.at("H8")[0]) == [("H4", "CHF")]
+            for addr in ("I8", "J8"):
+                item, = window.at(addr)
+                assert item.unit.status == "unknown"
+                assert ("I6", reason) in {(g.location.addr, g.reason) for g in item.limits}
+    for _, window in windows("Operand", "C2:AC3", "C4:J4", "L4:AC4", "C5:AC20"):
+        item, = window.at("I8")
+        assert item.unit.status == "unknown"
+        assert any(g.location.addr == "K4" for g in item.limits)
+    for _, window in windows("Pay", "C2:AC4", "C5:I5", "K5:AC5", "C6:AC20"):
+        assert _sources(window.at("H8")[0]) == [("E5", "USD")]
+        item, = window.at("K8")
+        assert item.unit.status == "unknown" and item.header_text == "2040"
+        assert any(g.location.addr == "J5" for g in item.limits)
+
+
+@pytest.mark.parametrize("name", ["Between", "Excluded", "Choice", "EnglishChoice"])
+def test_rejected_middle_title_is_not_a_row_wide_qualifier(windows, name):
+    for _, window in windows(name):
+        assert _sources(window.at("R11")[0]) == [("R8", "USD")]
+        assert _sources(window.at("T11")[0]) == [("T8", "CHF")]
+        assert window.at("S11")[0].unit.status == "unknown"

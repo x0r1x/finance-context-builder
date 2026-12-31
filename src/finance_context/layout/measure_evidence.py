@@ -194,6 +194,15 @@ class MeasureArea:
         if not (head.bottom < body.top and head.left <= body.left and body.right <= head.right):
             raise ValueError("Local headings must precede and cover the value columns")
         self._rows = self._read(head)
+        # A supplied rectangle can also be wider than a single stub. An
+        # earlier annual band wholly to the side cannot license local sources.
+        width = body.left - head.left
+        boundary = max((i + 1 for row in self._rows[:-1] for i in range(1, width)
+                        if _year(row[i - 1]) and _year(row[i])
+                        and not _year(row[width])), default=0)
+        if boundary:
+            self._header = _Box(head.left + boundary, head.top, head.right, head.bottom)
+            self._rows = [row[boundary:] for row in self._rows]
         self._fields = [p for p in self._rows[-1] if self._span(p.location).left < body.left
                         and field_name(_text(p))]
         self._columns: dict[tuple[int, int | None], _Column] = {}
@@ -260,7 +269,7 @@ class MeasureArea:
                 # Locate an empty part of an otherwise declared band. A gap
                 # in one series does not erase evidence for another series.
                 for line, cell in zip(self._rows, cells, strict=True):
-                    if _blank(cell) and any(
+                    if not cell.location.merge and _blank(cell) and any(
                         p.location.merge and self._span(p.location).right >= self._body.left
                         and caption(_text(p))[0] for p in line
                     ):
@@ -342,7 +351,6 @@ class MeasureArea:
         body = self._body
         # The anchor of a merged quote is not a second declaration. Its covered
         # cells also cannot obscure a declaration above that row.
-        contextual = next((role for p in row if (role := exclusion(_text(p)))), None)
         has_amount = any(p.kind in {"number", "zero"} and not p.axes for p in row)
         isolated = sum(not _blank(p) for p in row) == 1
         for pos in row:
@@ -376,8 +384,6 @@ class MeasureArea:
             if not ignored and reading:
                 ignored = self._context(out, row, box, span, declared)
             if not ignored and span.top != self._header.bottom and not declared:
-                if before or not loc.merge:
-                    ignored = contextual
                 if has_amount and not loc.merge:
                     ignored = ignored or "quote"
             if ignored:
@@ -393,37 +399,78 @@ class MeasureArea:
             # banner needs either a named field or a span over the value area.
             if shared and not (declared or (loc.merge and over)):
                 role = "mention"
+            path = ()
             if before and not shared and not declared:
-                # A standalone local caption belongs at the label corner or
-                # immediately above it, never at another table's corner.
+                # Only the label corner can support a bare side code. A gap
+                # above it must be physically blank all the way to the ruler.
                 corner = out.label_col is not None and span.left <= out.label_col <= span.right
-                if not corner or not (span.top == box.bottom or
-                                      (isolated and span.bottom == box.bottom - 1)):
+                if not corner or (span.top != box.bottom and not isolated):
                     role = "mention"
+                elif reading and span.top < box.bottom:
+                    path = self._path(out, span, corner=True)
             if not reading:
                 if declared:
                     out.limits.append(Limit(loc, "unsupported_declaration"))
                 role = "mention"
-            path = ()
             if reading and over and role in {"group", "column"}:
                 path = self._path(out, span)
             out.sources.append(Source(loc, text, role, region, path,
                                       reading=reading if role != "mention" else None))
 
+    def _edge(self, row: list[Position], box: _Box, col: int) -> Position | None:
+        """A covered cell has no text of its own. Consult its physical anchor."""
+        if box.left <= col <= box.right:
+            pos = row[col - box.left]
+        else:
+            # A quote can end beyond the last calendar slot. Check only
+            # the immediate physical neighbour, never import its unit.
+            _, n = self._coords(row[0].location)
+            if not (in_grid(n, col) if self.scope.transposed else in_grid(col, n)):
+                return None
+            pos = self._get(col, n)
+        if not pos.location.merge:
+            return pos
+        band = self._span(pos.location)
+        return self._get(band.left, band.top)
+
+    def _separate_series(self, edge: Position, span: _Box) -> bool:
+        # With repeated calendars the next group's unread title cannot be
+        # required to prove this one. Compare the underlying slots, not codes.
+        if not edge.location.merge:
+            return False
+        other = self._span(edge.location)
+        body = self._body
+        a, b = sorted((span, other), key=lambda s: s.left)
+        if not body.left <= a.right < b.left <= body.right:
+            return False
+
+        def years(region: _Box):
+            return [self._rows[-1][c - self._header.left]
+                    for c in range(max(region.left, body.left), min(region.right, body.right) + 1)]
+
+        first, second = years(a), years(b)
+        return (len(first) == len(second) >= 2
+                and all(_year(x) and _year(y) and x.cached_value == y.cached_value
+                        for x, y in zip(first, second, strict=True)))
+
     def _context(self, out: _Column, row: list[Position], box: _Box,
                  span: _Box, declared: bool) -> str | None:
-        """Exclusions at the edge of a merge survive a missing quote operand."""
-        left = row[span.left - box.left - 1] if span.left > box.left else None
-        right = row[span.right - box.left + 1] if span.right < box.right else None
-        # A separate merged title owns only its own columns.
-        context = _text(left) if left and not left.location.merge else ""
-        role = exclusion(context)
-        if role and "," in context and caption(context.rsplit(",", 1)[1])[0]:
-            # This note already has its own currency, not the next title's.
-            role = None
-        if role and (span.top < box.bottom or role != "note" or not left.axes):
-            if role == "quote" and right and right.kind in {"unread", "uncached_formula"}:
-                out.limits.append(Limit(right.location, "quote_" + right.kind))
+        left = self._edge(row, box, span.left - 1)
+        right = self._edge(row, box, span.right + 1)
+        for marker, operand in ((left, right), (right, left)):
+            if not marker:
+                continue
+            text = _text(marker)
+            role = exclusion(text)
+            if not role or (marker is right and role != "quote"):
+                continue
+            if "," in text and caption(text.rsplit(",", 1)[1])[0]:
+                # A self-contained note or rejected title qualifies only itself.
+                continue
+            if role == "note" and span.top == box.bottom and marker.axes:
+                continue
+            if role == "quote" and operand and operand.kind in {"unread", "uncached_formula"}:
+                out.limits.append(Limit(operand.location, "quote_" + operand.kind))
             return role
         if box == self._header and span.top > box.top:
             above = self._rows[span.top - box.top - 1][span.left - box.left]
@@ -431,18 +478,29 @@ class MeasureArea:
                 return "note"
         if declared:
             return None
-        if right and right.kind == "unread" and not right.location.merge:
-            out.limits.append(Limit(right.location, "context_unread"))
-        if left and left.kind == "unread" and not left.location.merge:
-            out.limits.append(Limit(left.location, "context_unread"))
-        if right and right.kind in {"number", "zero"} and not right.axes and not _year(right):
-            return "quote"
+        for edge, opposite in ((left, right), (right, left)):
+            if not edge:
+                continue
+            if edge.kind in {"unread", "uncached_formula", "error"}:
+                if self._separate_series(edge, span):
+                    continue
+                # A proven pair of local groups needs no empty padding
+                # beyond the scope. An in-band gap still needs its own proof.
+                if (edge.kind == "unread" and not edge.location.merge
+                        and not box.contains(self._span(edge.location))
+                        and opposite and self._separate_series(opposite, span)):
+                    continue
+                out.limits.append(Limit(edge.location, "context_" + edge.kind))
+            if edge.kind in {"number", "zero"} and not edge.axes and not _year(edge):
+                return "quote"
         return None
 
-    def _path(self, out: _Column, span: _Box) -> tuple[Location, ...]:
+    def _path(self, out: _Column, span: _Box, *, corner: bool = False) -> tuple[Location, ...]:
         path = []
-        for n in range(span.bottom + 1, self._header.bottom + 1):
-            pos = self._rows[n - self._header.top][out.col - self._header.left]
+        col = out.label_col if corner else out.col
+        stop = self._header.bottom if corner else self._header.bottom + 1
+        for n in range(span.bottom + 1, stop):
+            pos = self._rows[n - self._header.top][col - self._header.left]
             path.append(pos.location)
             if pos.location.merge:
                 band = self._span(pos.location)
@@ -453,10 +511,10 @@ class MeasureArea:
                     path.append(anchor.location)
                 pos = anchor
             # Physical rulers are destinations, not intervening observations.
-            if _blank(pos) or _year(pos) or (pos.axes and pos.kind in {"date", "number"}):
+            ruler = _year(pos) or (pos.axes and pos.kind in {"date", "number"})
+            if _blank(pos) or (not corner and ruler):
                 continue
-            if pos.kind != "text":
-                out.limits.append(Limit(pos.location, "header_path_" + pos.kind))
+            out.limits.append(Limit(pos.location, "header_path_" + pos.kind))
         return tuple(path)
 
     def _field(self, target: Location, owner: Candidate | None, header: Position,
@@ -550,7 +608,19 @@ class MeasureWindow:
                 if end == n + 1:
                     continue
                 left, right = box.left + start, box.left + i - 1
-                head = _Box(box.left + stub, box.top + top, right, box.top + n)
+                # A previous ruler to the side is not the stub of this one.
+                # Stop at a physical gutter even if the other calendar was
+                # cropped. Include the full extent of local merged captions.
+                local = start
+                while local > stub:
+                    c = local - 1
+                    if previous_end.get(c, 0) > top:
+                        break
+                    if all(_blank(rows[k][c]) and not rows[k][c].location.merge
+                           for k in range(top, end)):
+                        break
+                    local = c
+                head = _Box(box.left + local, box.top + top, right, box.top + n)
                 body = _Box(left, box.top + n + 1, right, box.top + end - 1)
                 yield Scope(self.sheet, body.oriented(transposed).ref(),
                             head.oriented(transposed).ref(), transposed=transposed)
