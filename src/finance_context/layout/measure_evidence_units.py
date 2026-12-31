@@ -80,15 +80,25 @@ _DECLARED = re.compile(
     r"units?(?: of measure)?|currency|uom)\s*[:=—-]\s*|"
     r"(?P<storage>stored in|хранение в|масштаб хранения:)\s+)", re.I,
 )
-_NOTE = re.compile(r"\b(?:сноска|примечани\w*|справочно|комментар\w*|notes?|memo|comments?|"
-                   r"for (?:reference|information)|example|например)\b", re.I)
-_NEGATED = re.compile(r"\b(?:не|нет|кроме|исключая|not|no|without|except|excluding|"
-                      r"без(?! масштабирования))\b", re.I)
+_NOTE = re.compile(
+    r"\b(?:сноск\w*|прим|см(?=\.)|пояснени\w*|примечани\w*|справочно|комментар\w*|"
+    r"footnotes?|notes?|memo|comments?|for (?:reference|information)|examples?|"
+    r"пример(?:а|ы|ом)?|например)\b", re.I,
+)
+_NEGATED = re.compile(
+    r"\b(?:не|нет|кроме|исключая|за исключением|вместо|not|no|without|except|excluding|"
+    r"instead of|other than|без(?! масштабирования))\b", re.I,
+)
 _QUOTE = re.compile(
     r"\b(?:курс(?:а|у|е|ом|ы|ов|ам|ами|ах)?|котиров\w*|fx|quotes?|exchange rates?|forex)\b",
     re.I,
 )
 _PER = re.compile(r"\s*/\s*|\s+(?:per|за)\s+", re.I)
+
+
+def note_field(text: str) -> bool:
+    """A column name, as opposed to a complete footnote above a new heading."""
+    return _NOTE.fullmatch(text.strip().rstrip(".:")) is not None
 
 
 def field_name(text: str) -> bool:
@@ -99,9 +109,12 @@ def exclusion(text: str) -> str | None:
     for pattern, role in [(_NOTE, "note"), (_NEGATED, "negation"), (_QUOTE, "quote")]:
         if pattern.search(text):
             return role
-    pair = _PER.split(text.strip())
-    if len(pair) == 2 and all((c := _code(s)) and c.family == "currency" for s in pair):
-        return "quote"
+    # A currency pair can also be the title before a comma or follow a
+    # declaration prefix. Its suffix is not an independent denomination.
+    for part in re.split(r"[:,;=()]", text):
+        pair = _PER.split(part.strip())
+        if len(pair) == 2 and all((c := _code(s)) and c.family == "currency" for s in pair):
+            return "quote"
     return None
 
 
