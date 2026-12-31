@@ -2,7 +2,7 @@
 
 import re
 
-from lxml import html
+from lxml import etree, html
 from markdown_it import MarkdownIt
 
 _BREAKS = {"br", "p", "div", "section", "article", "li", "hr", "pre", "blockquote"}
@@ -26,6 +26,17 @@ def styles(node):
     return {key: value for key, (_, value) in declarations.items()}
 
 
+def suppressed(node):
+    if not isinstance(node.tag, str) or node.tag in {"head", "script", "template", "style"}:
+        return True
+    display = styles(node).get("display")
+    # The browser's [hidden] rule supplies a default display:none. An author
+    # display overrides it, while visibility alone cannot undo display:none.
+    if "hidden" in node.attrib and display in (None, "revert", "revert-layer"):
+        return True
+    return display == "none"
+
+
 def project(node, inherited=True):
     style = styles(node)
     visibility = style.get("visibility", "inherit")
@@ -41,12 +52,7 @@ def project(node, inherited=True):
     for child in list(node):
         if not visible:
             child.tail = " " if child.tail else None
-        if (
-            not isinstance(child.tag, str)
-            or child.tag in {"script", "template", "style"}
-            or "hidden" in child.attrib
-            or styles(child).get("display") == "none"
-        ):
+        if suppressed(child):
             child.drop_tree()
             continue
         # visibility can be reset even below a hidden table or row.
@@ -67,7 +73,11 @@ def visible_document(tokens, parser):
             if part.type in {"html_inline", "html_block"}:
                 assert "data-md-token" not in part.content.lower(), "reserved Markdown marker"
     rendered = parser.renderer.render(tokens, parser.options, {})
-    root = html.fragment_fromstring(rendered, create_parent="main")
+    # Fragment parsing discards attributes on the html and body wrappers.
+    root = html.Element("main")
+    document = etree.HTML(rendered, parser=html.HTMLParser())
+    if document is not None:  # empty and comment-only input have no document element
+        root.append(document)
     project(root)
     return root
 
@@ -77,12 +87,20 @@ def pieces(node, *, outside=False):
     if outside and node.tag in {"table", "pre", "code"}:
         yield "\n"
         return
-    block = node.tag in _BREAKS or styles(node).get("display") in {"block", "list-item", "flex"}
+    display = styles(node).get("display")
+    block = node.tag == "br" or (not display and node.tag in _BREAKS) or display in {
+        "block", "list-item", "flex", "grid", "flow-root", "table", "table-row", "table-cell",
+    }
+    items = display in {"grid", "inline-grid", "flex", "inline-flex"}
     if block:
         yield "\n"
     yield node.text or ""
     for child in node:
+        if items:
+            yield "\n"
         yield from pieces(child, outside=outside)
+        if items:
+            yield "\n"
         yield child.tail or ""
     if block and node.tag != "br":
         yield "\n"
@@ -92,7 +110,8 @@ _ADDRESS = re.compile(
     r"(?:\[[^\[\]\n]+!\$?[A-Za-z]{1,3}\$?[1-9]\d*\]|"
     r"(?<!\w)[\w.]+!\$?[A-Za-z]{1,3}\$?[1-9]\d*\b)"
 )
-_AMOUNT = re.compile(r"(?<!\w)(?:[-+−]?\d+(?:[.,]\d+)?%?|empty)(?!\w)")
+_NUMBER = r"[-+−]?(?:\d+(?:[.,]\d*)?|[.,]\d+)(?:[eE][-+−]?\d+)?%?"
+_AMOUNT = re.compile(rf"(?<!\w)(?:{_NUMBER}(?:\s+\({_NUMBER}\))?|empty)(?!\w)")
 _LITERAL_EXAMPLE = re.compile(r"<([a-z][\w-]*)\b[^>]*>.*?</\1\s*>", re.I)
 
 
@@ -108,8 +127,7 @@ def orphan(line):
     for address in _ADDRESS.finditer(line):
         before = line[:address.start()].rstrip(" :=—|")
         after = line[address.end():].lstrip(" :=—|")
-        if address[0].startswith("[") and ("|" in before or _AMOUNT.search(before)):
-            return True
+        # A year in a caption is not a value attached to the address.
         if _AMOUNT.match(after) or any(m.end() == len(before) for m in _AMOUNT.finditer(before)):
             return True
     return False

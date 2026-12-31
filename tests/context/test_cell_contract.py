@@ -4,6 +4,7 @@ from copy import deepcopy
 
 import pytest
 from tests.context.cell_checks import check_axes, check_complete, check_markdown
+from tests.context.cell_controls import graph_control
 from tests.context.cell_oracle import formula_template
 from tests.context.cell_publication import publication_settings, publish
 
@@ -11,8 +12,7 @@ from tests.context.cell_publication import publication_settings, publish
 @pytest.fixture(scope="module", params=[False, True], ids=["ordinary", "streaming"])
 def sales(request, tmp_path_factory):
     book = publish(tmp_path_factory.mktemp("sales"), request.param, "scientific")
-    check_complete(book)
-    return book
+    return graph_control(book)
 
 
 def test_visible_descendant(sales):
@@ -58,11 +58,16 @@ def test_grouping_and_exponent():
 
 
 @pytest.fixture(scope="module", params=[False, True], ids=["ordinary", "streaming"])
-def meter(request, tmp_path_factory):
+def meter_publication(request, tmp_path_factory):
     root = tmp_path_factory.mktemp("meter")
     book = publish(root, request.param, "meter", "meters")
-    check_complete(book)
     return root, request.param, book
+
+
+@pytest.fixture(scope="module")
+def meter(meter_publication):
+    root, stream, book = meter_publication
+    return root, stream, graph_control(book)
 
 
 def test_transfer_visibility_relations_and_duplicate(meter):
@@ -105,21 +110,34 @@ def test_transfer_visibility_relations_and_duplicate(meter):
 
 
 @pytest.mark.parametrize("stream", [False, True])
-@pytest.mark.parametrize("case", ["line", "table", "row", "caption", "empty"])
+@pytest.mark.parametrize(
+    "case", ["line", "table", "row", "caption", "empty", "override", "power", "grid"]
+)
 def test_corrupt_renderer_and_http_agree(tmp_path, stream, case, monkeypatch):
     from finance_context.render import markdown
 
     original = markdown._row_line
     false = "876 [Fleet!AA6]" if case == "caption" else "999 [Fleet!AA6]"
 
+    if case == "power":
+        false = "7E3 [Fleet!AA6]"
+    split = '<span style="display:grid">7</span>' if case == "grid" else "<br>7"
+
     def changed(*args, **kwargs):
         line = original(*args, **kwargs)
-        if case == "line":
-            return line.replace("17 [Fleet!AA6]", "1<br>7 [Fleet!AA6]")
+        if case in {"line", "grid"}:
+            return line.replace("17 [Fleet!AA6]", f"1{split} [Fleet!AA6]")
         if "[Fleet!AH11]" in line:
-            if case == "caption":
+            if case in {"caption", "power"}:
                 line += f"\n\n<div>Energy <b>{false}</b></div>"
+            elif case == "override":
+                line += (
+                    '\n\n<section style="visibility:hidden">'
+                    '<table hidden style="display:table;visibility:visible">'
+                    f"<tr><td>{false}</td></tr></table></section>"
+                )
             elif case == "empty":
+                line += "\n\nОбзор за 2024 год, ссылка [Fleet!AA6]"
                 line += (
                     '\n\n<div style="visibility:hidden"><table><tr><td>'
                     f'{false}<span style="visibility:visible"></span></td></tr></table></div>'
@@ -136,7 +154,7 @@ def test_corrupt_renderer_and_http_agree(tmp_path, stream, case, monkeypatch):
 
     monkeypatch.setattr(markdown, "_row_line", changed)
     book = publish(tmp_path, stream, "varied")
-    assert ("1<br>7" if case == "line" else false) in book.markdown
+    assert (f"1{split}" if case in {"line", "grid"} else false) in book.markdown
     assert book.source["Fleet", "AA6"].value == "17"
     if case == "empty":
         check_complete(book)
@@ -147,8 +165,7 @@ def test_corrupt_renderer_and_http_agree(tmp_path, stream, case, monkeypatch):
 
 @pytest.mark.parametrize("stream", [False, True])
 def test_exact_expression_and_canonical_vote(tmp_path, stream):
-    book = publish(tmp_path, stream, "grouped")
-    check_complete(book)
+    book = graph_control(publish(tmp_path, stream, "grouped"))
     for key, raw, template in (
         (("Rates", "O14"), "(1E3) - 993", "=1000-993"),
         (("Выручка", "E6"), "(E3)+(2.5e2)-250", "=R[-3]C[0]+250-250"),
@@ -286,7 +303,7 @@ def test_physical_graph_projections(meter, change):
         check_complete(book)
 
 
-def test_replaced_edge_reaches_http(meter, tmp_path):
+def test_replaced_edge_reaches_http(meter, meter_publication, tmp_path):
     """Keep the original raw, IR, graph.json and caches. Change one physical edge."""
     import shutil
 
@@ -317,7 +334,7 @@ def test_replaced_edge_reaches_http(meter, tmp_path):
             res.raise_for_status()
             return res.text if route.endswith(".md") else res.json()
 
-        assert get("graph.json")["links"] == book.links
+        assert get("graph.json")["links"] == meter_publication[2].links
         for target in ("Meter!AC13", "Meter!AD13"):
             doc = get("graph/trace", **{"from": target, "direction": "dependents", "depth": 3})
             assert ("Узел!AC16" in {n["node_id"] for n in doc["nodes"]}) == (target == "Meter!AD13")
@@ -405,4 +422,35 @@ def test_independent_claims(meter, change):
             check_markdown(book, ids, text=book.markdown + "\n\n<div>Расход 876 [Узел!AC16]</div>")
         return
     with pytest.raises(AssertionError):
+        check_complete(book)
+
+
+@pytest.mark.parametrize("root,direction,expected", [
+    ("AC16", "precedents", "input"),
+    ("AC13", "dependents", "complete"),
+])
+def test_shared_leaf_stopping_condition(meter, root, direction, expected):
+    _, _, control = meter
+    request = ("Узел", root), direction, 3
+    assert control.walks[request]["stopped"] == expected
+    book = deepcopy(control)
+    book.walks[request]["stopped"] = "cycle"
+    book.trace_markdown[request] = book.trace_markdown[request].replace(
+        f"Stopped: `{expected}`", "Stopped: `cycle`"
+    )
+    with pytest.raises(AssertionError, match="Trace .* stopped"):
+        check_complete(book)
+
+
+@pytest.mark.parametrize("layer,field,value", [
+    ("ir_edges", "named", 0),
+    ("cell_edges", "abs_col_end", False),
+    ("graph_edges", "dangling", 0),
+    ("graph_edges", "col_offset", False),
+    ("graph_edges", "kind", "range"),
+])
+def test_edge_field_types(meter, layer, field, value):
+    book = deepcopy(meter[2])
+    getattr(book, layer)[0][field] = value
+    with pytest.raises(AssertionError, match="IR edge|IR cell_edges|graph edges"):
         check_complete(book)

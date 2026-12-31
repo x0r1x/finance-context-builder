@@ -6,7 +6,7 @@ from decimal import Decimal, localcontext
 from tests.context.cell_dependencies import check_ast, check_paths, check_precedents
 from tests.context.cell_document import markdown_tables as markdown_tables
 from tests.context.cell_expression import parse, same_tree
-from tests.context.cell_oracle import Axis, Point, column, row_formula
+from tests.context.cell_oracle import Axis, Point, column, row_formula, row_pattern
 from tests.context.cell_physics import check_storage
 from tests.context.cell_publication import Publication
 
@@ -118,30 +118,52 @@ def markdown_row(points, owner, *, missing_unit=False):
 
 
 def check_relations(book, axis, axis_id, tables):
-    """The direct-copy rows in these grids have one physical alias per owner."""
-    aliases = {}
-    for e in book.truth.inputs:
-        if e.source[0] != axis.sheet or book.truth.formulas[e.source]["op"] != "ref":
+    """One owner, one row vote. Only members of the winning pattern supply evidence."""
+    rows = defaultdict(list)
+    for point in book.expected:
+        if point.axis == axis:
+            rows[point.row].append(point)
+    refs = {
+        e.source: e.target
+        for e in book.truth.inputs
+        if book.truth.formulas[e.source]["op"] == "ref"
+    }
+    expected = {}
+    for points in rows.values():
+        _, voters, _ = row_pattern(points)
+        keys = [(axis.sheet, p.addr) for p in voters]
+        if not keys or keys[0] not in refs:
             continue
-        src, dst = book.index[e.source], book.index[e.target]
-        if any(p.axis == axis and p.addr == e.source[1] for p in book.expected):
-            aliases["alias", src["row_key"], dst["row_key"], ""] = e.source
+        identities = set()
+        for key in keys:
+            target = refs[key]
+            src, dst = book.truth.physics.sites[key], book.truth.physics.sites[target]
+            if (src.sheet, src.row) == (dst.sheet, dst.row):
+                continue
+            prior = src.sheet == dst.sheet and src.col == dst.col + 1
+            kind = "roll_forward" if prior else "alias"
+            identities.add((kind, book.index[key]["row_key"], book.index[target]["row_key"], ""))
+        if identities:
+            assert len(identities) == 1, ("ambiguous physical relation", keys, identities)
+            identity, = identities
+            assert identity not in expected, ("duplicate relation owner", identity)
+            expected[identity] = keys
     block, = (b for b in book.context["blocks"] if b["axis_ids"] == [axis_id])
     relations = Counter((
         r["kind"], r["source_row_key"], r.get("target_row_key") or "",
         ", ".join(r.get("member_row_keys", [])),
     ) for r in block["relations"])
-    assert relations == Counter(aliases.keys()), ("Context Relations", axis, aliases, relations)
+    assert relations == Counter(expected.keys()), ("Context Relations", axis, expected, relations)
     for relation in block["relations"]:
+        assert relation.get("member_row_keys", []) == [], ("Context Relations members", relation)
         identity = relation["kind"], relation["source_row_key"], relation["target_row_key"], ""
-        book.check_template(
-            "Context Relations evidence", aliases[identity], relation.get("evidence")
-        )
-    assert len(tables) == 1 + bool(aliases), ("Markdown header or extra table", axis)
-    if aliases:
+        for key in expected[identity]:
+            book.check_template("Context Relations evidence", key, relation.get("evidence"))
+    assert len(tables) == 1 + bool(expected), ("Markdown header or extra table", axis)
+    if expected:
         header, *rows = tables[1]
         assert header == ("Kind", "Source", "Target", "Members"), ("Markdown Relations", axis)
-        assert Counter(rows) == relations, ("Markdown Relations", axis, aliases, rows)
+        assert Counter(rows) == relations, ("Markdown Relations", axis, expected, rows)
 
 
 def check_summary(layer, point, expected, actual):

@@ -69,7 +69,6 @@ def test_visible_label_matches_source(tmp_path, stream):
 def test_numeric_exponent_is_not_a_period_reference(tmp_path, stream):
     """Graph classifier. A numeric operand cannot supply a physical period."""
     book = publish(tmp_path, stream, "scientific")
-    check_complete(book)
     graph = {link["cell"]: link for link in book.links}
     readings = {o["source"]["cell"]: o for o in book.full["observations"]}
     points = {(p.axis.sheet, p.addr): p for p in book.expected}
@@ -87,7 +86,6 @@ def test_numeric_exponent_is_not_a_period_reference(tmp_path, stream):
 def test_shared_input_does_not_establish_a_cycle(tmp_path, stream):
     """Trace. The two paths of this acyclic diamond share a leaf."""
     book = publish(tmp_path, stream, "meter")
-    check_complete(book)
     edges = physical_edges(book.truth)
     errors = []
     for key, direction in ((("Узел", "AC16"), "precedents"), (("Узел", "AC13"), "dependents")):
@@ -107,4 +105,48 @@ def test_percent_preserves_grouping(tmp_path, stream):
     book = publish(tmp_path, stream, "percent")
     key = "Meter", "AE14"
     assert book.source[key].formula == "(300+400)%" and book.source[key].value == "7"
+    check_complete(book)
+
+
+@pytest.mark.parametrize("stream", [False, True])
+@pytest.mark.parametrize("case", ["phonetics", "explicit_empty"])
+def test_inline_and_shared_projection(tmp_path, stream, case):
+    """Compare untouched product storage and Trace with the physical text payload."""
+    from fastapi.testclient import TestClient
+    from tests.context.cell_physics import check_storage
+    from tests.context.test_cell_physics import text_sample
+    from tests.context.test_physical_publication import physical_publication
+
+    from finance_context.api.app import create_app
+
+    data = text_sample(**{case: True})
+    settings, job, stages = physical_publication(tmp_path, stream, data)
+    source, _, _, raw, ir = stages
+    lost = []
+    with TestClient(create_app(settings)) as client:
+        for key, cell in source.cells.items():
+            if cell.type not in ("s", "inlineStr"):
+                continue
+            addr = "!".join(key)
+            res = client.get(
+                f"/v1/context-jobs/{job}/graph/trace", params={"from": addr, "depth": 1}
+            )
+            res.raise_for_status()
+            values = [s.get(key, {}).get("cached_value") for s in (raw, ir)]
+            trace = [node["cached_value"] for node in res.json()["nodes"]]
+            print(addr, cell.type, repr(cell.cached), "raw/IR", values, "Trace", trace)
+            if trace != [cell.cached]:
+                lost.append((addr, cell.cached, trace))
+    check_storage(*stages)
+    assert not lost, ("Trace text", lost)
+
+
+@pytest.mark.parametrize("stream", [False, True])
+def test_consecutive_rows_keep_their_own_evidence(tmp_path, stream):
+    from tests.context.test_cell_rows import published_rows
+
+    book = published_rows(tmp_path, stream, "both")
+    for block in book.context["blocks"]:
+        row = block["rows"][1]
+        print(block["sheet"], row["formula"], row["formula_exceptions"], block["relations"])
     check_complete(book)

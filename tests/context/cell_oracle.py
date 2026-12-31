@@ -546,17 +546,24 @@ def expected_points(cells, rows):
             )
 
 
-def row_formula(points):
+def row_pattern(points):
     """A mode over formula cells in physical order. Missing caches still vote."""
     formulas = [
-        (f"{p.axis.sheet}!{p.addr}", formula_template(p.addr, p.formula))
+        (p, formula_template(p.addr, p.formula))
         for p in points if p.formula is not None
     ]
     if not formulas:
-        return None, []
+        return None, [], []
     counts = Counter(template for _, template in formulas)
     winner = max(counts, key=counts.get)  # first period wins ties
-    return winner, [cell for cell, template in formulas if template != winner][:8]
+    voters = [point for point, template in formulas if template == winner]
+    exceptions = [f"{p.axis.sheet}!{p.addr}" for p, template in formulas if template != winner]
+    return winner, voters, exceptions
+
+
+def row_formula(points):
+    winner, _, exceptions = row_pattern(points)
+    return winner, exceptions[:8]
 
 
 @dataclass(frozen=True)

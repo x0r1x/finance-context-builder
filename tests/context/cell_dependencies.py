@@ -1,7 +1,6 @@
 """Projection contracts for the fully specified, finite A1 graphs in the fixtures."""
 
 import json
-import re
 import zlib
 from collections import Counter, defaultdict, deque
 from decimal import Decimal
@@ -51,7 +50,8 @@ def check_edges(book, points, edges):
     observed = defaultdict(list)
     for e in book.ir_edges:
         observed[e["source"]].append((e["target"], e["kind"]))
-        assert not (e["unresolved"] or e["truncated"] or e["named"]), ("IR edge", e)
+        for flag in ("unresolved", "truncated", "named"):
+            assert e[flag] is False, ("IR edge", flag, e)
     for source in raw.keys() | observed.keys():
         book.compare("IR operands", source.rsplit("!", 1), raw[source], observed[source])
 
@@ -66,21 +66,12 @@ def check_edges(book, points, edges):
             assert all(type(row[k]) is bool for k in ("abs_col", "abs_row")), (layer, row)
             if rows is book.graph_edges:
                 assert type(row["col_offset"]) is int, (layer, row)
-            assert not any(
-                row.get(k)
-                for k in (
-                    "unresolved",
-                    "truncated",
-                    "dangling",
-                    "named",
-                    "status",
-                    "reason",
-                    "dangling_reason",
-                    "evidence",
-                    "abs_col_end",
-                    "abs_row_end",
-                )
-            ), (layer, row)
+            for flag in ("unresolved", "truncated", "dangling", "named"):
+                assert row[flag] is False, (layer, flag, row)
+            for field in (
+                "status", "reason", "dangling_reason", "evidence", "abs_col_end", "abs_row_end",
+            ):
+                assert row[field] is None, (layer, field, row)
             actual[
                 tuple(
                     row[k]
@@ -101,7 +92,7 @@ def check_edges(book, points, edges):
             book.compare(layer, key.rsplit("!", 1), expected - actual, actual - expected)
 
 
-def formula_class(truth, key, points, *, published=False):
+def formula_class(truth, key, points):
     """Classify the arithmetic subset from operators, physical years and references."""
     if key not in truth.formulas:
         return None
@@ -125,10 +116,6 @@ def formula_class(truth, key, points, *, published=False):
         return "aggregation"
     targets = [e.target for e in truth.inputs if e.source == key]
     if not targets:
-        # The B0 classifier mistakes unsigned exponents for cell references.
-        # Diagnose the semantic discrepancy separately on the real publication.
-        if published and re.search(r"(?<=\d)[Ee]\d", truth.cells[key].formula):
-            return "same_period"
         return "hardcoded"
     lags = {int(points[t].year) - int(points[key].year) for t in targets} - {0}
     if not lags:
@@ -197,7 +184,7 @@ def check_links(book, links, edges, points):
     for key, expr in book.truth.formulas.items():
         link = links[node_id(key)]
         book.compare("graph refs", key, refs[key], link["refs"])
-        kind = formula_class(book.truth, key, points, published=True)
+        kind = formula_class(book.truth, key, points)
         book.compare("graph class", key, kind, link["formula_class"])
         copy = expr["op"] == "ref" or (
             expr["op"] == "unary" and expr["kind"] == "+" and expr["expr"]["op"] == "ref"
@@ -251,17 +238,13 @@ def walk(edges, key, direction, limit):
     return levels, reached
 
 
-def stop_reason(truth, request, levels, reached, edges, *, published=False):
+def stop_reason(truth, request, levels, reached, edges):
     """Bounded walks over the acyclic fixture graphs, independent of the Trace result."""
     _, direction, limit = request
     if not reached:
         return "leaf"
     reverse = direction == "dependents"
     ends = [e.source if reverse else e.target for e in reached]
-    if published and len(ends) != len(set(ends)):
-        # B0 reports a cycle for a shared final vertex. The strict diagnostic
-        # compares the unmodified result with the DAG contract below.
-        return "cycle"
     if not reverse and any(t not in truth.formulas for t in ends):
         return "input"
     starts = {e.target if reverse else e.source for e in edges}
@@ -281,9 +264,8 @@ def check_trace(book, request, points, edges):
         (doc["origin"], doc["direction"], doc["depth"]),
     )
     levels, reached = walk(edges, *request)
-    stop = stop_reason(book.truth, request, levels, reached, edges, published=True)
+    stop = stop_reason(book.truth, request, levels, reached, edges)
     assert type(doc["depth"]) is int, (layer, key, doc["depth"])
-    book.compare(layer + " stopped", key, stop, doc["stopped"])
     for edge in doc["edges"]:
         assert type(edge["col_offset"]) is int, (layer, key, edge)
         for field in ("members_total", "members_shown"):
@@ -329,6 +311,7 @@ def check_trace(book, request, points, edges):
         for e in doc["edges"]
     ]
     book.compare(layer + " edges", key, Counter(wanted), Counter(actual))
+    book.compare(layer + " stopped", key, stop, doc["stopped"])
     if depth == 1:
         book.compare(layer + " snapshot", key, doc["nodes"], book.traces[key])
         return
@@ -389,7 +372,7 @@ def check_precedents(book, items, depth, owners):
         key = item["source"]["sheet"], item["source"]["cell"]
         formula = item["formula"]
         layer = f"Observations/{depth}"
-        kind = formula_class(book.truth, key, points, published=True)
+        kind = formula_class(book.truth, key, points)
         book.compare(layer + " class", key, kind, formula["class"])
         levels, _ = walk(edges, key, "precedents", depth)
         expected = Counter()

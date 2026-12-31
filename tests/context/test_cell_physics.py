@@ -35,12 +35,12 @@ def physical_sample(*, merge=True, hidden=True, move=False):
     return replace_xml(out.getvalue(), b'<c r="AE8">', b'<c r="AE8" t="str">')
 
 
-def replace_xml(data, before, after):
+def replace_xml(data, before, after, part="xl/worksheets/sheet"):
     out = BytesIO()
     with ZipFile(BytesIO(data)) as src, ZipFile(out, "w") as dest:
         for name in src.namelist():
             content = src.read(name)
-            if name.startswith("xl/worksheets/sheet"):
+            if name.startswith(part):
                 assert before in content
                 content = content.replace(before, after)
             dest.writestr(src.getinfo(name), content)
@@ -104,3 +104,56 @@ def test_manual_coordinates_and_header_anchors():
 def test_physical_mutations(before, after):
     original = physical_sample()
     assert read_physics(original) != read_physics(replace_xml(original, before, after))
+
+
+def text_sample(*, phonetics=False, formats=(17, 49), explicit_empty=False):
+    """Same display text in shared and inline strings, on two unrelated grids."""
+    out = BytesIO()
+    grids = (("Парк", "U", 18, "kW", "reading"), ("Station", "AB", 6, "МВт", "мегаватт"))
+    with xlsxwriter.Workbook(out, {"in_memory": True}) as wb:
+        wb.set_properties({"created": datetime(2025, 1, 1)})
+        styles = [wb.add_format({"num_format": code}) for code in formats]
+        for name, col, row, unit, _ in grids:
+            ws = wb.add_worksheet(name)
+            ws.write(f"{col}{row}", unit)
+            # Replace numeric placeholders so the shared-string count stays exact.
+            ws.write(f"{col}{row + 1}", 0)
+            for offset, style in enumerate(styles, 2):
+                ws.write(f"{col}{row + offset}", 45137, style)
+            ws.write(f"{col}{row + 5}", 0)
+    data = out.getvalue()
+    for index, (_, col, row, unit, reading) in enumerate(grids):
+        part = f"xl/worksheets/sheet{index + 1}.xml"
+        note = f'<rPh sb="0" eb="{len(unit)}"><t>{reading}</t></rPh>' if phonetics else ""
+        if note:
+            text = f"<t>{unit}</t>"
+            data = replace_xml(data, text.encode(), (text + note).encode(), "xl/sharedStrings.xml")
+        runs = f"<r><t>{unit[0]}</t></r><r><t>{unit[1:]}</t></r>"
+        for offset, content in ((1, runs + note), (5, "<t/>" if explicit_empty else "")):
+            start = f'<c r="{col}{row + offset}"'
+            before = f"{start}><v>0</v></c>"
+            after = f'{start} t="inlineStr"><is>{content}</is></c>'
+            data = replace_xml(data, before.encode(), after.encode(), part)
+    return data
+
+
+@pytest.mark.parametrize("code,expected", [(14, "mm-dd-yy"), (17, "mmm-yy"), (49, "@")])
+def test_builtin_codes(code, expected):
+    cells = read_cells(text_sample(formats=(code,)))
+    for key in (("Парк", "U20"), ("Station", "AB8")):
+        cell = cells[key]
+        assert (cell.type, cell.cached, cell.number_format) == ("n", "45137", expected)
+
+
+@pytest.mark.parametrize("phonetics", [False, True])
+def test_display_runs_and_empty_inline(phonetics):
+    source = read_physics(text_sample(phonetics=phonetics, formats=()))
+    for name, col, row, unit in (("Парк", "U", 18, "kW"), ("Station", "AB", 6, "МВт")):
+        for offset, kind in enumerate(("s", "inlineStr")):
+            cell = source.cells[name, f"{col}{row + offset}"]
+            assert (cell.type, cell.cached) == (kind, unit)
+        blank = name, f"{col}{row + 5}"
+        assert source.sites[blank].content.type == "inlineStr"
+        assert blank not in source.cells and (name, f"{col}{row + 4}") not in source.sites
+    explicit = read_physics(text_sample(formats=(), explicit_empty=True))
+    assert explicit.cells["Парк", "U23"].cached == ""

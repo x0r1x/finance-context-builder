@@ -120,7 +120,17 @@ def _geometry(info, xml):
 
 
 def _text(node):
-    return "".join(t.text or "" for t in node.iterfind(".//{*}t"))
+    """Only base text and rich text runs are displayed. rPh/t is a reading aid."""
+    namespace, sep, _ = node.tag.rpartition("}")
+    prefix = namespace + sep
+    parts = []
+    for child in node:
+        if child.tag == prefix + "t":
+            parts.append(child.text or "")
+        elif child.tag == prefix + "r":
+            parts.extend(t.text or "" for t in child.findall(prefix + "t"))
+    # <is/> has no text payload. <is><t/></is> stores an explicit empty string.
+    return "".join(parts) if parts else None
 
 
 def _content(node, strings, fmt):
@@ -157,7 +167,8 @@ def read_physics(data: bytes) -> Physics:
         for rel in rels:
             kind = rel.attrib["Type"].rsplit("/", 1)[-1]
             if kind == "sharedStrings":
-                strings = [_text(item) for item in xml(parts[rel.attrib["Id"]])]
+                table = xml(parts[rel.attrib["Id"]])
+                strings = [_text(item) for item in table.findall("{*}si")]
             if kind == "styles":
                 styles = xml(parts[rel.attrib["Id"]])
                 codes = {
@@ -170,6 +181,8 @@ def read_physics(data: bytes) -> Physics:
                     10: "0.00%",
                     11: "0.00E+00",
                     14: "mm-dd-yy",
+                    17: "mmm-yy",
+                    49: "@",
                 }
                 for fmt in styles.findall("{*}numFmts/{*}numFmt"):
                     codes[int(fmt.attrib["numFmtId"])] = fmt.attrib["formatCode"]

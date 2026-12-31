@@ -4,6 +4,7 @@ from copy import deepcopy
 
 import pytest
 from tests.context.cell_checks import check_axes, check_complete, check_markdown
+from tests.context.cell_controls import graph_control
 from tests.context.cell_oracle import formula_template
 from tests.context.cell_publication import publish
 
@@ -123,14 +124,17 @@ def test_numeric_operands_and_references(expression, expected):
 
 
 @pytest.fixture(scope="module", params=[False, True], ids=["ordinary", "streaming"])
-def scientific(request, tmp_path_factory):
-    book = publish(tmp_path_factory.mktemp("scientific"), request.param, "scientific")
-    check_complete(book)
-    return book
+def scientific_publication(request, tmp_path_factory):
+    return publish(tmp_path_factory.mktemp("scientific"), request.param, "scientific")
 
 
-def test_exponents_survive_publication_without_creating_a_reference(scientific):
-    book = scientific
+@pytest.fixture(scope="module")
+def scientific(scientific_publication):
+    return graph_control(scientific_publication)
+
+
+def test_exponents_survive_publication_without_creating_a_reference(scientific_publication):
+    book = scientific_publication
     key = "Rates", "O14"
     assert book.source[key].formula == "1E3-993" and book.source[key].value == "7"
     for cell in (book.ir[key], book.traces[key][0]):

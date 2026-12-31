@@ -13,6 +13,7 @@ import xlsxwriter
 from fastapi.testclient import TestClient
 from tests.context import cell_publication
 from tests.context.cell_checks import check_axes, check_complete, check_markdown
+from tests.context.cell_controls import graph_control
 from tests.context.cell_dependencies import (
     check_links,
     check_precedents,
@@ -51,12 +52,17 @@ def yard():
 
 
 @pytest.fixture(scope="module", params=[False, True], ids=["ordinary", "streaming"])
-def transfer(request, tmp_path_factory):
+def yard_publication(request, tmp_path_factory):
     directory = tmp_path_factory.mktemp("yard")
     with patch.object(cell_publication, "sample", return_value=yard()):
         book = cell_publication.publish(directory, request.param, "yard", "yard")
-    check_complete(book)
     return directory, request.param, book
+
+
+@pytest.fixture(scope="module")
+def transfer(yard_publication):
+    directory, stream, book = yard_publication
+    return directory, stream, graph_control(book)
 
 
 def test_typed_ast_and_relation(transfer):
@@ -113,11 +119,11 @@ def test_caption_and_visibility_transfer(transfer):
         check_markdown(book, ids, text=book.markdown.replace("Relations:", "Notes:"))
 
 
-def test_missing_input_with_matching_counts(transfer, tmp_path):
+def test_missing_input_with_matching_counts(yard_publication, tmp_path):
     """Remove one input everywhere downstream. Raw/IR and all equal caches stay intact."""
     import shutil
 
-    directory, stream, positive = transfer
+    directory, stream, positive = yard_publication
     book = deepcopy(positive)
     root = tmp_path / "copy"
     shutil.copytree(directory, root)
