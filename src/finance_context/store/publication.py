@@ -282,11 +282,74 @@ def _original_zip(part: FileSnapshot, job_id: str) -> bool:
 class LegacySources:
     upload: bool
     evidence: tuple[FileSnapshot, ...]
+    placeholder_graph: bool = False
+
+
+@lru_cache(maxsize=128)
+def _early_context(context: FileSnapshot, *, receipt: bool) -> bool:
+    """Early reports carried periods inline. A stripped reference to an
+    absent axis cannot establish the old format, even if all tables are gone.
+    """
+    report = json.loads(context.read_bytes())
+    if receipt and report == {}:
+        return True  # Empty pre-stage completion receipt, POST only.
+    if not isinstance(report, dict) or "graph" in report or "schema_version" in report:
+        return False
+    blocks = report.get("blocks")
+    return (
+        report.get("meta") == {
+            "job_id": context.path.parents[1].name, "stage": "done", "status": "succeeded",
+        }
+        and isinstance(report.get("workbook"), dict) and isinstance(blocks, list)
+        and all(
+            isinstance(block, dict) and (not block.get("axis_ids") or block.get("periods"))
+            for block in blocks
+        )
+    )
+
+
+def _pipeline_files(dest: Path, book: Path) -> tuple[FileSnapshot, ...]:
+    paths = [dest / PUBLICATION, dest / "owner.json"]
+    for root in {book, dest}:
+        paths.extend(root / name for name in (
+            "stages.json", "source.xls", "source/conversion.json", "raw/workbook.json",
+            "raw/inputs.json", "layout/inputs.json", COMPILE, LAYOUT, "ir/edges.parquet",
+        ))
+        for name in (*GRAPH[2:], *SHARED, "raw/cells.parquet"):
+            path = root / name
+            revision = path.with_name(f".{path.name}.revision")
+            paths.extend((path, revision, revision.with_suffix(".revision.head")))
+    return tuple(FileSnapshot.capture(path) for path in paths)
+
+
+def pre_stage_evidence(
+    dest: Path, book: Path, *, receipt: bool = False,
+) -> tuple[FileSnapshot, ...] | None:
+    """The original standalone format predates pipeline tables and stage receipts.
+
+    The renderer may refresh context.md on read. Its stamp alone cannot
+    identify a pipeline, but the original graph Markdown has no job header.
+    """
+    parts = _pipeline_files(dest, book)
+    if any(part.identity for part in parts):
+        return None
+    graph, markdown = (FileSnapshot.capture(dest / name) for name in GRAPH[:2])
+    context = FileSnapshot.capture(dest / CONTEXT[0])
+    try:
+        if not context.identity or not _early_context(context, receipt=receipt):
+            return None
+        if not graph.identity or _legacy_owner(graph) is not None:
+            return None
+        if markdown.identity and _legacy_owner(markdown) is not None:
+            return None
+    except (OSError, ValueError):
+        return None
+    return (*parts, context, graph, markdown)
 
 
 @lru_cache(maxsize=128)
 def _unversioned_report(
-    context: FileSnapshot, graph: FileSnapshot, record: FileSnapshot, job_id: str,
+    context: FileSnapshot, record: FileSnapshot, job_id: str,
 ) -> LegacySources | None:
     """Require a recognizable direct publisher, even after loss of an entire book."""
     meta = read_stamp(record)
@@ -297,16 +360,6 @@ def _unversioned_report(
     if context.identity:
         if not isinstance(embedded, dict) or embedded.get("job_id") != job_id:
             return None
-        # The early standalone format wrote a literal {} alongside the
-        # completed report. A missing graph or stripped upload is not one.
-        if (
-            not record.identity and graph.identity and _legacy_owner(graph) is None
-            and set(embedded) == {"job_id", "stage", "status"}
-            and embedded["stage"] == "done" and embedded["status"] == "succeeded"
-            and isinstance(report.get("blocks"), list) and isinstance(report.get("workbook"), dict)
-            and "graph" not in report and "schema_version" not in report
-        ):
-            return LegacySources(False, (context, graph, record))
     # Direct publishers assigned their own ids. Their mutable ETag record
     # can differ from the document. Neither digest may identify an upload.
     # During invalidation the record alone can still identify a raw trace.
@@ -344,10 +397,14 @@ def legacy_sources(dest: Path, book: Path) -> LegacySources | None:
         pipeline = (dest / "owner.json", book / COMPILE, book / "raw/workbook.json")
         if any(path.exists() for path in pipeline):
             return None
-        context = FileSnapshot.capture(dest / CONTEXT[0])
         record = FileSnapshot.capture(dest / "meta/meta.json")
-        graph = FileSnapshot.capture(dest / GRAPH[0])
-        return _unversioned_report(context, graph, record, dest.name)
+        if record.identity:
+            context = FileSnapshot.capture(dest / CONTEXT[0])
+            return _unversioned_report(context, record, dest.name)
+        evidence = pre_stage_evidence(dest, book)
+        if evidence is None:
+            return None
+        return LegacySources(False, (record,) + evidence + sources, placeholder_graph=True)
     except (OSError, ValueError):
         return None
 
@@ -386,7 +443,7 @@ def _legacy_documents(dest: Path, parts: tuple[FileSnapshot, ...]) -> bool:
                 for root in {book, dest} for name in ("ir/cells.parquet", "ir/cell_edges.parquet")
             ):
                 return False
-        elif "stages" in meta or (dest / "owner.json").exists():
+        elif "stages" in meta or "publisher" in meta or (dest / "owner.json").exists():
             return False
         if not context.identity and not graph.identity:
             # During legacy invalidation a direct trace can still use the
@@ -497,11 +554,25 @@ def job_matches(
             # Old queue records predate session claims. A pipeline record
             # needs an explicit owner even if failure erased its stages.
             return False
+        elif meta.get("status") == "failed":
+            # mark_job_failed also fills job_id on early CLI exceptions.
+            # Without a session, require an upload or a queue failure.
+            if "rebuild_from" in meta or (
+                not meta.get("source_filename")
+                and meta.get("error") not in {
+                    "process_lost", "queue_lost", "oom_killed", "TimeoutError",
+                }
+            ):
+                return False
     if meta.get("status") not in {"succeeded", "degraded", "needs_input"}:
         return True
     if not marker.identity:
         # Old standalone exports also omitted the random release for
         # reproducibility. They are never evidence of a completed session.
+        if session:
+            book = shared_book_dir(dest.parents[3], dest.name)
+            if any(part.identity for part in _pipeline_files(dest, book)):
+                return False
         if session and ("source_filename" in meta or "content_sha256" in meta) and (
             "generation" in meta or "publisher" in meta
         ):

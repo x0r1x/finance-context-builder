@@ -108,6 +108,7 @@ from finance_context.store.publication import (
     matches,
     read_stamp,
 )
+from finance_context.store.read_view import open_inputs, read_path
 
 _LOGGER = logging.getLogger("finance_context.pipeline")
 _TERMINAL_STATUS = {"succeeded", "degraded", "needs_input", "failed"}
@@ -395,7 +396,10 @@ class Pipeline:
                     )
                 ):
                     raise ContextError("zip_rejected", "unverified parse source")
-                parse_workbook(path, book, settings=self.settings)
+                # Resolve the ZIP through the verified descriptor. Renaming
+                # its parent away and back leaves the file identity unchanged.
+                with open_inputs(prepared):
+                    parse_workbook(read_path(path), book, settings=self.settings)
                 if (
                     prepared != FileSnapshot.capture(path)
                     or original != FileSnapshot.capture(book / LEGACY_SOURCE)

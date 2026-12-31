@@ -86,7 +86,9 @@ def _json_slice(
         )
 
     for _ in range(TRACE_READ_ATTEMPTS):
-        publication = PublicationRead(request, job_id, catalog_only=catalog_only)
+        publication = PublicationRead(
+            request, job_id, slice_kind="catalog" if catalog_only else "summary",
+        )
         before = capture()
         digest, parts, marker = before
         publication.require(*parts, marker)

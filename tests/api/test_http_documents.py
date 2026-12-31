@@ -115,6 +115,12 @@ def test_get_context_md_rewrites_a_finished_job(tmp_path: Path) -> None:
         context_json = client.get(f"/v1/context-jobs/{job_id}/context.json")
         graph_json = client.get(f"/v1/context-jobs/{job_id}/graph.json")
         graph_md = client.get(f"/v1/context-jobs/{job_id}/graph.md")
+        assert client.get(f"/v1/context-jobs/{job_id}/catalog").status_code == 200
+        for method in (client.get, client.head):
+            for headers in ({}, {"If-None-Match": "*"}):
+                summary = method(f"/v1/context-jobs/{job_id}/summary", headers=headers)
+                assert summary.status_code == 409
+                assert "etag" not in summary.headers
     assert response.status_code == 200
     assert response.headers["content-length"] == str(len(response.content))
     assert "1.3458683383241299 [PF Model!AA172]" in response.text

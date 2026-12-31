@@ -50,9 +50,9 @@ from finance_context.observability import log_event
 from finance_context.settings import Settings
 from finance_context.store.fs import file_lock, write_json
 from finance_context.store.publication import (
-    GRAPH,
     PUBLICATION,
     next_generation,
+    pre_stage_evidence,
     read_job_record,
     read_stamp,
 )
@@ -611,7 +611,7 @@ def _enqueue_or_reuse(
         ready = None
     if ready is not None and not rebuild:
         owner = {"content_sha256": digest, "source_filename": ready.get("source_filename")}
-        if read_stamp(dest / "owner.json") != owner:
+        if "job_id" in ready and read_stamp(dest / "owner.json") != owner:
             write_json(dest / "owner.json", owner)
         log_event(
             _LOGGER,
@@ -756,7 +756,7 @@ def _ready_meta(dest: Path, book: Path, settings: Settings) -> dict | None:
         if (
             set(receipt) != {"status", "stage", "publisher"}
             or receipt["status"] != "succeeded" or receipt["stage"] != "done"
-            or any((dest / name).exists() for name in (PUBLICATION, *GRAPH[2:]))
+            or pre_stage_evidence(dest, book, receipt=True) is None
         ):
             return None
         meta = receipt

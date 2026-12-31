@@ -9,6 +9,7 @@ from tests.api.test_b02_formulas import _model
 from tests.api.test_b02_publication import _publish, _unavailable
 from tests.api.test_b02_restore import _rewrite
 
+from finance_context.app import pipeline
 from finance_context.graph.trace import TraceInputsChanged, trace_graph
 from finance_context.store.publication import PUBLICATION
 
@@ -91,7 +92,8 @@ def test_pre_marker_catalog_does_not_depend_on_graph(tmp_path, stream):
 
 
 @pytest.mark.parametrize("stream", [False, True])
-def test_early_export_claim_is_not_a_session_operation(tmp_path, stream):
+@pytest.mark.parametrize("failed", [False, True])
+def test_early_export_claim_is_not_a_session_operation(tmp_path, stream, failed):
     source = tmp_path / "export.xlsx"
     data = _model(source, "M18", "44", "44")
     api, dest, _, url = _publish(tmp_path, data, stream=stream)
@@ -104,6 +106,11 @@ def test_early_export_claim_is_not_a_session_operation(tmp_path, stream):
         "rebuild_from": "layout", "status": "queued", "stage": "queued",
         "generation": 5, "cli_generation": 5,
     }).encode()
+    if failed:
+        claim = json.loads(raw)
+        claim.pop("cli_generation")
+        claim.update(job_id=dest.name, status="failed", stage="failed", error="RuntimeError")
+        raw = json.dumps(claim).encode()
     record.write_bytes(raw)
     with api:
         assert api.get("/v1/context-jobs").json() == []
@@ -113,3 +120,84 @@ def test_early_export_claim_is_not_a_session_operation(tmp_path, stream):
         assert _upload(api, source).status_code == 202
         own = json.loads(record.read_bytes())
         assert own["generation"] == 1 and own["source_filename"] == "model.xlsx"
+
+
+@pytest.mark.parametrize("stream", [False, True])
+def test_operand_cannot_take_another_role(tmp_path, stream):
+    data = _model(tmp_path / "pair.xlsx", "MAX(M18:M18)+M19", "44", "88")
+    api, dest, book, url = _publish(tmp_path, data, stream=stream)
+    for path in (dest / PUBLICATION, dest / "meta/meta.json", book / "ir/compile.json"):
+        path.unlink()
+    _drop_tables(dest)
+    edges = book / "ir/cell_edges.parquet"
+    saved = edges.read_bytes()
+    with api:
+        tag = api.get(url + "summary").headers["etag"]
+        for ref in ("Plan!M18:M18", "Plan!M19"):
+            _rewrite(edges, lambda rows, ref=ref: [
+                dict(r, target="Plan!M19", range_ref=ref) if r["kind"] == "range" else r
+                for r in rows
+            ])
+            for route in ("context.json", "graph.json", "graph/trace?from=Plan!M20"):
+                assert api.get(url + route).status_code == 409
+            _unavailable(api, url + "summary", {"If-None-Match": tag})
+            edges.write_bytes(saved)
+            assert api.get(url + "summary").status_code == 200
+
+
+@pytest.mark.parametrize("stream", [False, True])
+def test_overlapping_ranges_share_a_physical_edge(tmp_path, stream):
+    data = _model(tmp_path / "shared.xlsx", "SUM(M18:M19)+SUM(M19:M19)", "44", "132")
+    api, dest, book, url = _publish(tmp_path, data, stream=stream)
+    for path in (dest / PUBLICATION, dest / "meta/meta.json", book / "ir/compile.json"):
+        path.unlink()
+    _drop_tables(dest)
+    with api:
+        assert api.get(url + "summary").status_code == 200
+        assert api.get(url + "graph.json").status_code == 200
+
+
+@pytest.mark.parametrize("stream", [False, True])
+def test_reduced_receipt_cannot_reuse_partial_pipeline(tmp_path, stream):
+    src = tmp_path / "done.xlsx"
+    api, dest, _, url = _publish(tmp_path, _model(src, "M18", "44", "44"), stream=stream)
+    record = dest / "meta/meta.json"
+    saved = json.loads(record.read_bytes())
+    (dest / PUBLICATION).unlink()
+    _drop_tables(dest)
+    record.write_text(json.dumps({k: saved[k] for k in ("status", "stage", "publisher")}))
+    with api:
+        assert api.get(url[:-1]).status_code == 404
+        assert api.get(url + "events").status_code == 404
+        assert api.get("/v1/context-jobs").json() == []
+        _unavailable(api, url + "catalog", {"If-None-Match": "*"})
+        for _ in range(2):
+            assert _upload(api, src).json()["status"] == "queued"
+
+
+@pytest.mark.parametrize("stream", [False, True])
+def test_parse_reads_the_selected_zip_across_parent_swap(tmp_path, stream, monkeypatch):
+    source = _model(tmp_path / "original.xlsx", "M19", "57", "57")
+    other = _model(tmp_path / "other.xlsx", "M19", "83", "83")
+    original = pipeline.parse_workbook
+
+    def swap(selected, book, **kwargs):
+        folder = book / "source"
+        folder.rename(tmp_path / "saved")
+        folder.mkdir()
+        (folder / "source.xlsx").write_bytes(other)
+        try:
+            return original(selected, book, **kwargs)
+        finally:
+            folder.rename(tmp_path / "foreign")
+            (tmp_path / "saved").rename(folder)
+
+    monkeypatch.setattr(pipeline, "parse_workbook", swap)
+    api, _, book, url = _publish(tmp_path, source, stream=stream)
+    with api:
+        assert (book / "source/source.xlsx").read_bytes() == source
+        pin = {"FCB-Publication": api.head(url + "catalog").headers["FCB-Publication"]}
+        response = api.get(url + "observations?q=Result&precedent_depth=1", headers=pin)
+        row = response.json()["observations"][0]
+        assert row["value"] == "57"
+        assert [(p["cell"], p["value"]) for p in row["formula"]["precedents"]] == [("M19", "57")]

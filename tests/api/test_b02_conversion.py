@@ -226,6 +226,7 @@ def test_legacy_conversion_without_original_or_extension(tmp_path, models, strea
         pq.write_table(pq.read_table(edges).replace_schema_metadata(None), edges)
         for receipt in index.parent.glob(".*.revision*"):
             receipt.unlink()
+        legacy_edges = edges.read_bytes()
         for remove in (False, True):
             if remove:
                 index.unlink()
@@ -245,6 +246,31 @@ def test_legacy_conversion_without_original_or_extension(tmp_path, models, strea
             assert api.get(url + "context.json").status_code == 409
             _unavailable(api, url + "catalog", {"If-None-Match": "*"})
             _unavailable(api, url + "observations?q=Долг", {})
+        # Stripping the upload down to the shape of a direct report
+        # cannot disown the original graph tables or its Markdown.
+        graph = dest / "graph/graph.json"
+        saved = graph.read_bytes()
+        minimal = {
+            "meta": {k: doc["meta"][k] for k in ("job_id", "status", "stage")},
+            "blocks": doc["blocks"], "workbook": {},
+        }
+        context.write_text(json.dumps(minimal))
+        graph.write_text("{}")
+        pq.write_table(legacy_index, index)
+        edges.write_bytes(legacy_edges)
+        for lose_tables in (False, True):
+            if lose_tables:
+                index.unlink()
+                edges.unlink()
+            assert api.get(url + "context.json").status_code == 409
+            _unavailable(api, url + "catalog", {"If-None-Match": "*"})
+        leftovers = ("graph/graph.md", "context/context.md.renderer", "context/context.md")
+        for path in leftovers:
+            (dest / path).rename(tmp_path / Path(path).name)
+            assert api.get(url + "context.json").status_code == 409
+        for path in leftovers:
+            (tmp_path / Path(path).name).rename(dest / path)
+        graph.write_bytes(saved)
         context.write_bytes(original)
         (book / SOURCE).parent.mkdir(parents=True)
         shutil.copyfile(renamed, book / SOURCE)

@@ -16,6 +16,7 @@ import pyarrow.parquet as pq
 
 from finance_context.excel.a1 import format_addr, parse_addr
 from finance_context.formulas.csr import parse_range_node
+from finance_context.formulas.edge_file import iter_formula_edges
 from finance_context.formulas.engine import FormulaEngine
 from finance_context.store.publication import FileSnapshot
 from finance_context.store.read_view import open_inputs, read_path
@@ -98,10 +99,24 @@ def _matches_target(target: str, ref: str, kind: str) -> bool:
 
 
 @lru_cache(maxsize=8)
-def legacy_edges_match(edges: FileSnapshot, graph: FileSnapshot) -> bool:
+def legacy_edges_match(
+    edges: FileSnapshot, graph: FileSnapshot, operands: FileSnapshot,
+) -> bool:
     """Check the physical rows behind a pre-marker graph's formula references."""
     doc = json.loads(graph.read_bytes())
     refs = {link["cell"]: set(link["refs"]) for link in doc["links"]}
+    # links.refs loses the role of each operand. The compiler's pre-expansion
+    # table preserves it, even when a range and a direct ref share a source.
+    with open_inputs(operands):
+        expected = {
+            (edge.source, edge.kind, edge.target)
+            for edge in iter_formula_edges(read_path(operands.path)) if edge.target
+        }
+    if {(s, ref) for s, _, ref in expected} != {
+        (source, ref) for source, targets in refs.items() for ref in targets
+    }:
+        return False
+    covered = set()
     kinds = Counter()
     seen = set()
     with open_inputs(edges), pq.ParquetFile(read_path(edges.path)) as table:
@@ -113,12 +128,25 @@ def legacy_edges_match(edges: FileSnapshot, graph: FileSnapshot) -> bool:
             for source, target, kind, ref in zip(*values, strict=True):
                 key = source, target, kind
                 if (
-                    key in seen or ref not in refs[source]
+                    key in seen or (source, kind, ref) not in expected
                     or not _matches_target(target, ref, kind)
                 ):
                     return False
                 seen.add(key)
+                covered.add((source, kind, ref))
                 kinds[kind] += 1
+    # Expansion deduplicates (source, target, kind). A contained range
+    # may own no rows, but each of its members must already be accounted
+    # for by a range from this same source, never by a direct reference.
+    for source, kind, ref in expected - covered:
+        bounds = parse_range_node(ref) if kind == "range" else None
+        if not bounds:
+            return False
+        for col in range(bounds.c1, bounds.c2 + 1):
+            for row in range(bounds.r1, bounds.r2 + 1):
+                target = f"{bounds.sheet}!{format_addr(col, row)}"
+                if (source, target, kind) not in seen:
+                    return False
     return dict(kinds) == doc["kinds"]
 
 
