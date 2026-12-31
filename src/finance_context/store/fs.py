@@ -375,7 +375,10 @@ def raw_needs_reparse(raw: Path) -> bool:
     cells = raw / "cells.parquet"
     meta = raw / "workbook.json"
     if not cells.is_file() and not meta.is_file():
-        return False
+        # Parsing fresh metadata cannot certify the text of surviving IR.
+        # Without a compile manifest the pipeline already recompiles cells.
+        ir = raw.parent / "ir"
+        return (ir / "cells.parquet").is_file() and (ir / "compile.json").is_file()
     logger = logging.getLogger("finance_context.pipeline")
     if not cells.is_file() or not meta.is_file():
         logger.warning("cache_rebuild reason=incomplete_raw")

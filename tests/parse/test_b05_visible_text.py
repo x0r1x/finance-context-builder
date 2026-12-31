@@ -9,6 +9,7 @@ from tests.helpers.xlsx import CellSpec, SheetSpec, build_xlsx, write_zip
 
 from finance_context.excel import parse_workbook
 from finance_context.excel.models import WorkbookMeta
+from finance_context.formulas.stage import compile_workbook
 from finance_context.settings import Settings
 from finance_context.store.fs import raw_needs_reparse
 
@@ -52,6 +53,23 @@ def test_only_visible_text_reaches_raw_cells(tmp_path, stream, kind):
         "H5": ("EUR", "str", '"EUR"'),
     }
     assert path.read_bytes() == original
+
+
+@pytest.mark.parametrize("stream", [False, True])
+def test_ir_without_raw_cannot_certify_visible_text(tmp_path, stream):
+    raw = tmp_path / "raw"
+    assert not raw_needs_reparse(raw)
+    source = tmp_path / "source.xlsx"
+    build_xlsx(source, sheets=[SheetSpec("Report", [CellSpec("H2", "EU", type="inlineStr")])])
+    cfg = Settings(parse_streaming=stream, _env_file=None)
+    parse_workbook(source, tmp_path, settings=cfg)
+    compile_workbook(tmp_path, settings=cfg)
+    assert not raw_needs_reparse(raw)
+    raw.rename(tmp_path / "held")
+    assert (tmp_path / "ir/cells.parquet").is_file()
+    assert raw_needs_reparse(raw)
+    (tmp_path / "ir/compile.json").rename(tmp_path / "held/compile.json")
+    assert not raw_needs_reparse(raw)
 
 
 @pytest.mark.parametrize("stream", [False, True])

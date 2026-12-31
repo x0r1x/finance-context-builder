@@ -19,6 +19,10 @@ from finance_context.layout.resolve import axes_for, time_axis_from_embedded
 from finance_context.layout.rows import _caption_role
 from finance_context.layout.units import is_block_unit_caption, is_measure_value
 
+_RATE_LABEL = re.compile(
+    r"fx(?:\s+(?:rate|quote))?|exchange\s+rate|(?:обменный\s+)?курс(?:\s+валюты?)?", re.I,
+)
+
 
 @dataclass(frozen=True, slots=True)
 class Location:
@@ -130,6 +134,12 @@ class _Cache:
         if self.fmt and re.fullmatch(r"0{2,}", self.fmt.partition(";")[0]):
             return "code"
         return "zero" if number == 0 else "number"
+
+
+@dataclass(slots=True)
+class _CaptionRow:
+    columns: set[int] = field(default_factory=set)
+    rate_col: int | None = None
 
 
 @dataclass(slots=True)
@@ -473,10 +483,10 @@ class PhysicalCellIndex:
             right = min(right, start - 1)
         return right
 
-    def _caption_columns(
+    def _caption_row(
         self, row: int, bands: list[_Band], bottoms: list[int], i: int,
         bounds: Mapping[int, tuple[int, int]],
-    ) -> set[int]:
+    ) -> _CaptionRow:
         """Find possible unprefixed captions in this table's part of a row."""
         from finance_context.context.measure import has_currency_pair
 
@@ -502,9 +512,6 @@ class PhysicalCellIndex:
                 left = max(left, other.right + 1)
             if other.left > band.right or (row < band.header and other.right >= band.right):
                 right = min(right, other.left - 1)
-        singleton = left == right and (row, left) in self._cells
-        if not singleton and self._last_unread(row, right) >= left:
-            return set()
 
         # Both transposed series and non-calendar value fields have
         # their own names. Still check these cells for a quote below.
@@ -520,11 +527,12 @@ class PhysicalCellIndex:
             if not cell or cell.blank():
                 continue
             text = (cell.value or "").strip()
-            if (
-                cell.value is None or cell.type in {"n", "e", "b", "d"}
-                or parse_number(text) is not None or has_currency_pair(text)
-            ):
-                return set()
+            if cell.value is None or cell.type in {"e", "b", "d"}:
+                return _CaptionRow()
+            if parse_number(text) is not None or has_currency_pair(text):
+                return _CaptionRow(rate_col=col)
+            if cell.type == "n":
+                return _CaptionRow()
             if col in series:
                 continue
             role = _caption_role(text)
@@ -538,11 +546,17 @@ class PhysicalCellIndex:
             elif text and role != "label":
                 plain.append(col)
 
+        # A visible rate can rule out a caption in a crop, but confirming
+        # a standalone caption requires both edges of the physical row.
+        singleton = left == right and (row, left) in self._cells
+        if not singleton and self._last_unread(row, right) >= left:
+            return _CaptionRow()
+
         # A merge physically connects a caption to its columns even next
         # to free text. An unmerged caption still needs to stand alone.
         if len(plain) == 1:
             candidates.update(plain)
-        return candidates
+        return _CaptionRow(candidates)
 
     def _columns(self, left: int, right: int) -> Iterator[int]:
         start = bisect_left(self._occupied, left)
@@ -552,6 +566,7 @@ class PhysicalCellIndex:
     def _report_sources(
         self, bands: list[_Band], bottoms: list[int], i: int,
         is_declaration: Callable[[UnitSource], bool],
+        caption_row: Callable[[int], _CaptionRow],
     ) -> Iterator[UnitSource]:
         """Find declarations above the stub, independently of the axis type."""
         from finance_context.context.measure import has_currency_pair, is_iso_unit_caption
@@ -568,10 +583,7 @@ class PhysicalCellIndex:
             row = self._above(band.header, col)
             while row > floor and self._connected(row, band.header, col):
                 span = self._merge(row, col)
-                if span and (
-                    span.right >= band.first_value
-                    or row <= _floor(bands, bottoms, i, span.left, span.right)
-                ):
+                if span and row <= _floor(bands, bottoms, i, span.left, span.right):
                     break
                 # Read a merged quote at its anchor, but keep looking up
                 # the original column. Only the anchor can emit a caption.
@@ -581,6 +593,17 @@ class PhysicalCellIndex:
                     break
                 text = (cell.value or "").strip()
                 caption = _declaration(text)
+                quote = is_iso_unit_caption(text) or has_currency_pair(text)
+                # A heading covering values belongs only to those columns.
+                # Cross it only with evidence of a quote in this table.
+                if span and span.right >= band.first_value:
+                    if caption or not (quote or _RATE_LABEL.fullmatch(text)):
+                        break
+                    rate = caption_row(row).rate_col
+                    if rate is None:
+                        break
+                    if self._last_unread(row, max(span.right, rate)) >= min(anchor, rate):
+                        break
                 if caption or text in reports:
                     # Without Layout confirmation require a visible, named
                     # declaration over the stub, never just a nearby currency.
@@ -602,7 +625,6 @@ class PhysicalCellIndex:
                     break
                 # A quoted currency has the same role whether its text was
                 # typed or cached. Other computations still stop the search.
-                quote = is_iso_unit_caption(text) or has_currency_pair(text)
                 if not quote and (not reports or cell.formula is not None):
                     break
                 row = self._above(row, col)
@@ -612,15 +634,17 @@ class PhysicalCellIndex:
         bounds: Mapping[int, tuple[int, int]],
     ) -> None:
         band = bands[i]
-        captions: dict[int, set[int]] = {}
+        captions: dict[int, _CaptionRow] = {}
+
+        def caption_row(row: int) -> _CaptionRow:
+            if row not in captions:
+                captions[row] = self._caption_row(row, bands, bottoms, i, bounds)
+            return captions[row]
 
         def is_declaration(source: UnitSource) -> bool:
             if _DECLARATION.match(source.text.strip()):
                 return True
-            row = source.location.row
-            if row not in captions:
-                captions[row] = self._caption_columns(row, bands, bottoms, i, bounds)
-            return source.location.col in captions[row]
+            return source.location.col in caption_row(source.location.row).columns
 
         block, slots, header = band.block, band.slots, band.header
         if not slots:
@@ -641,7 +665,7 @@ class PhysicalCellIndex:
         corner = self._unit(header, block.label_col, banner=True)
         if corner and corner.location.row == header and is_declaration(corner):
             common.append(corner)
-        common.extend(self._report_sources(bands, bottoms, i, is_declaration))
+        common.extend(self._report_sources(bands, bottoms, i, is_declaration, caption_row))
 
         # Both common and merged captions apply to value slots only.
         # A merge reaching a value column applies only within its span.

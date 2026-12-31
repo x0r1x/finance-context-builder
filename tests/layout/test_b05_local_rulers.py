@@ -82,6 +82,28 @@ def _book(path):
             sheet.write_row("N9", ["Item", "Note", 2032, 2033, 2034])
             sheet.write_row("N10", ["Rent", "base", 12, 16, 21])
             sheet.write_row("N11", ["Tax", "plan", 15, 18, 21])
+        for end in "OPQ":
+            for side, code in (("N", "CHF"), ("O", "EUR")):
+                sheet = book.add_worksheet("Wide" + end + side)
+                sheet.write(side + "4", "Units: " + code)
+                sheet.write("M7", "FX quote")
+                sheet.merge_range("N7:" + end + "7", "CHF")
+                if side == "O":
+                    sheet.write_formula("N7", '="CHF"', None, "CHF")
+                sheet.write("S7", 0.954)
+                sheet.write_row("N9", ["Item", "Note", 2032, 2033, 2034])
+                sheet.write_row("N10", ["Rent", "base", 21, 21, 21])
+                sheet.write_row("N11", ["Tax", "plan", 21, 21, 21])
+        for name, caption in (("LocalHeading", "EUR"), ("Draft", "Budget"),
+                              ("Rate", "Курс валют"), ("FX", "FX quote")):
+            sheet = book.add_worksheet(name)
+            sheet.write("O4", "Units: CHF")
+            sheet.merge_range("N7:Q7", caption)
+            if name != "LocalHeading":
+                sheet.write("S7", 73)
+            sheet.write_row("N9", ["Статья", "Примечание", 2042, 2043, 2044])
+            sheet.write_row("N10", ["Сбор", "База", 21, 21, 21])
+            sheet.write_row("N11", ["Налог", "План", 21, 21, 21])
         for kind, names in (("Params", ["Actual", "Plan", "Base"]), ("Years", [2037, 2038, 2039])):
             for gap, pair in _GAPS.items():
                 for prefix in ("", "Span"):
@@ -120,7 +142,7 @@ def read(tmp_path_factory, request):
             return _read_layout_sheet(dest, name, meta.model_dump())
         return [c for c in data if c["sheet"] == name]
 
-    def build(name, *ranges, legacy=False):
+    def build(name, *ranges, legacy=False, bounds=True):
         current, stored, info = sheets[name]
         full = records(name)
         subset = []
@@ -142,7 +164,7 @@ def read(tmp_path_factory, request):
                 ]})
             yield sh, PhysicalCellIndex(
                 sh, info, reversed(subset), read_ranges=ranges,
-                row_bounds=PhysicalCellIndex.row_bounds(name, full),
+                row_bounds=PhysicalCellIndex.row_bounds(name, full) if bounds else None,
             )
 
     return build
@@ -223,6 +245,36 @@ def test_report_above_either_side_of_a_merged_quote(read, name):
     for _, idx in read(name, "N4:O6", "O7:R7", "M8:R11"):
         assert idx.at("N7").kind == "unread"
         assert _units(idx, "R10") == []
+
+
+@pytest.mark.parametrize("end", "OPQ")
+@pytest.mark.parametrize("side,code", [("N", "CHF"), ("O", "EUR")])
+def test_quote_over_value_columns_preserves_local_source(read, end, side, code):
+    name = "Wide" + end + side
+    for ranges, bounds in [(("A1:XFD11",), True), (("M7:S11", "N4:O6"), False)]:
+        for _, idx in read(name, *ranges, bounds=bounds):
+            for col in "PQR":
+                addr = col + "10"
+                owner, = idx.at(addr).owners
+                assert owner.axis.header.addr == col + "9"
+                assert _units(idx, addr) == [(side + "4", "Units: " + code)]
+    for _, idx in read(name, "M7:S11"):
+        assert _units(idx, "R10") == []
+    if end in "PQ":
+        for _, idx in read(name, "M4:O7", "Q7:S7", "M8:S11", bounds=False):
+            assert idx.at("P7").kind == "unread"
+            assert _units(idx, "R10") == []
+
+
+def test_local_heading_without_quote_is_not_transparent(read):
+    for _, idx in read("LocalHeading", "M4:S11"):
+        assert _units(idx, "P10") == _units(idx, "Q10") == [("N7", "EUR")]
+        assert _units(idx, "R10") == []
+    for _, idx in read("Draft", "M4:S11"):
+        assert _units(idx, "R10") == []
+    for name in ("Rate", "FX"):
+        for _, idx in read(name, "M4:S11"):
+            assert _units(idx, "R10") == [("O4", "Units: CHF")]
 
 
 @pytest.mark.parametrize("kind", ["Params", "Years", "SpanParams", "SpanYears"])
