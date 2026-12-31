@@ -601,9 +601,9 @@ def compile_schema_id() -> str:
     # RANGE_NODE_MIN_CELLS decides which ranges compile to one node edge, so IR
     # compiled under another threshold is stale.
     node_min = f"range-node-min={active_range_node_min_cells()}"
-    # Older IR dropped ranges ending in grid-like names and their independent
-    # neighbors. Reject it even when both stage maps are missing.
-    payload = "\n".join([*names, "name-edges-8", "range-nodes-5", node_min])
+    # Old IR lost independent precedents beside deleted row or column endpoints.
+    # Reject it even when both stage maps are missing.
+    payload = "\n".join([*names, "name-edges-9", "range-nodes-5", node_min])
     return hashlib.sha256(payload.encode()).hexdigest()
 
 

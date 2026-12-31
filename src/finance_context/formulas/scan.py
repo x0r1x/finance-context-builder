@@ -7,6 +7,7 @@ from typing import Any
 from finance_context.excel.a1 import (
     CELL_TOKEN,
     COL_RANGE,
+    DELETED_AXIS_RANGE,
     MAX_ADDRESS_DIGITS,
     NAME_TOKEN,
     ROW_RANGE,
@@ -46,6 +47,7 @@ class Token:
 
 def _tokenize(text: str, decimal: str, sep: str) -> list[Token]:
     tokens: list[Token] = []
+    has_deleted_ref = "#REF!" in text
     i = 0
     n = len(text)
     while i < n:
@@ -56,6 +58,11 @@ def _tokenize(text: str, decimal: str, sep: str) -> list[Token]:
         if ch == '"' and not text.startswith('""!', i):
             value, i = _scan_string(text, i)
             tokens.append(Token("STRING", value, i))
+            continue
+        if has_deleted_ref and (broken := DELETED_AXIS_RANGE.match(text, i)):
+            # Match the partial AST produced by shifting an axis past the grid.
+            tokens.append(Token("REF", {"op": "invalid_ref"}, i))
+            i = broken.end()
             continue
         if ch == "#":
             err = next((e for e in _ERRORS if text.startswith(e, i)), None)

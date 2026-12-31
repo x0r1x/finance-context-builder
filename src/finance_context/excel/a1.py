@@ -22,6 +22,14 @@ COL_RANGE = re.compile(
 ROW_RANGE = re.compile(
     _START + r"(\$?)([0-9]+):" + _AXIS_QUALIFIER + r"(\$?)([0-9]+)(?![\w.\\!])"
 )
+# A deleted endpoint leaves a bare row or column on the other side.
+# Recognize the pair before the row becomes a number or the column a name.
+_AXIS_POINT = r"\$?(?:[0-9]+|[A-Za-z]{1,3})"
+DELETED_AXIS_RANGE = re.compile(
+    _START + _AXIS_QUALIFIER
+    + rf"(?:{_AXIS_POINT}\s*:\s*{_AXIS_QUALIFIER}#REF!"
+    + rf"|#REF!\s*:\s*{_AXIS_QUALIFIER}{_AXIS_POINT}(?![\w.\\(!\[]))"
+)
 
 CELL_ADDRESS = re.compile(r"\$?([A-Za-z]+)\$?([0-9]+)")
 # A cell in formula text is not part of a longer token: not after a word character or

@@ -36,7 +36,7 @@ def _build(path, stream, cells, definitions):
 
 @pytest.mark.parametrize("stream", [False, True])
 @pytest.mark.parametrize("reverse", [False, True])
-@pytest.mark.parametrize("numbered", [False, True])
+@pytest.mark.parametrize("numbered", [None, "{}", "{}E0", "1.{}"])
 def test_selector_tie_uses_caption_and_keeps_both_calendar_series(
     tmp_path, stream, reverse, numbered
 ):
@@ -44,7 +44,7 @@ def test_selector_tie_uses_caption_and_keeps_both_calendar_series(
     cells = [C("B5", "Indicator", type="str")]
     if numbered:
         cells.append(C("A5", "№", type="str"))
-        cells.extend(C(f"A{i}", str(i - 5)) for i in range(6, 13))
+        cells.extend(C(f"A{i}", numbered.format(i - 5)) for i in range(6, 13))
     else:
         cells.append(C("A6", " \t\u00a0", type="str"))
     cells += [C(col + "5", str(year)) for year, col in enumerate("DEFG", 2030)]
@@ -101,6 +101,10 @@ def test_only_a_referenced_caption_breaks_a_tie():
         rows[i].append(dict(row=i, col=10, addr=f"J{i}", cached_value="Выбор сценария"))
     rows[13][0]["cached_value"] = None
     assert selector_rows(rows, False, sheet="План") == {12}
+    rows[12][2]["cached_value"] = "№ 4.2.3"
+    assert selector_rows(rows, False, sheet="План") == {12}
+    rows[12][2]["cached_value"] = "4.2 Выручка"
+    assert selector_rows(rows, False, sheet="План") == {12, 13}
 
 
 @pytest.mark.parametrize("stream", [False, True])
@@ -172,6 +176,40 @@ def test_shift_past_last_cell_loses_only_its_own_range(pair):
     assert copy == direct
     assert copy.reason == "address" and copy.ast is None and copy.template is None
     assert [edge.target for edge in copy.edges] == ["Names!G7"]
+
+
+@pytest.mark.parametrize(
+    "axis,broken,neighbor",
+    [
+        ("1048575:1048576", "1048576:#REF!", "F7"),
+        ("1048576:1048575", "#REF!:1048576", "F7"),
+        ("$XFC:XFD", "$XFC:#REF!", "G6"),
+        ("XFD:$XFC", "#REF!:$XFC", "G6"),
+        ("'План 2'!$7:1048576", "'План 2'!$7:#REF!", "F7"),
+        ("Names!XFD:Names!$B", "Names!#REF!:Names!$B", "G6"),
+    ],
+)
+def test_deleted_axis_matches_an_explicit_copy(axis, broken, neighbor):
+    engine = FormulaEngine()
+    text = f"SUM({axis})+F6"
+    master = engine.parse(text, sheet="Names", addr="J15")
+    assert [e.kind for e in master.edges] == ["range", "ref"]
+    col, row, addr = (10, 16, "J16") if neighbor == "F7" else (11, 15, "K15")
+    explicit = f"SUM({broken})+{neighbor}"
+    assert shift_formula(text, 10, 15, col, row) == explicit
+    copy = shift_parsed(
+        master,
+        sheet="Names",
+        from_col=10,
+        from_row=15,
+        to_col=col,
+        to_row=row,
+        sep=",",
+        decimal=".",
+    )
+    assert copy == engine.parse(explicit, sheet="Names", addr=addr)
+    assert copy.reason == "address" and copy.ast is None and copy.template is None
+    assert [e.target for e in copy.edges] == ["Names!" + neighbor]
 
 
 @pytest.mark.parametrize(

@@ -428,7 +428,8 @@ def is_scenario_selector_label(text: str | None) -> bool:
 _SWITCH_CALL = re.compile(r"\b(?:INDEX|CHOOSE|OFFSET)\s*\(", re.IGNORECASE)
 # Full scan and Parquet projection both skip blanks and ordinal numbers
 # before the first caption. Match the whole value after removing whitespace.
-SELECTOR_PREFIX = r"(?:[№#]?[0-9]+(?:[.)]|[.,]0+)?)?"
+# Include hierarchical labels (1.2.3) and numeric XML spellings (1E0).
+SELECTOR_PREFIX = r"(?:[№#]?[0-9]+(?:[.,][0-9]+)*(?:[Ee][+-]?[0-9]+)?[.)]?)?"
 SwitchNames = tuple[NameIndex, str]
 
 
