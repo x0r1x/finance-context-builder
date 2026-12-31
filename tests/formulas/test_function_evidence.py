@@ -233,3 +233,142 @@ def test_transfer_transposed_ru_new_origin_and_order():
     assert _inspect(mean, values).control == Control("13", "matches")
     values["Счёт!K8"] = True
     assert _inspect(mean, values).gap == "incomplete_weights"
+
+
+@pytest.mark.parametrize(
+    "prices, weights, denominator",
+    [
+        ("$B$1:$B$2", "C1:C2", "$C$1:$C$2"),
+        ("B$1:$B2", "$C1:C$2", "C$1:$C2"),
+        ("'Sales'!$B1:B$2", "Sales!C1:C2", "C1:C2"),
+        ("B1:B2", "C1:C2", "'Sales'!$C1:$C2"),
+    ],
+)
+def test_fn6_range_identity_across_anchor_and_sheet_spellings(prices, weights, denominator):
+    facts = {
+        "Sales!B1": 7,
+        "Sales!B2": 11,
+        "Sales!C1": 1,
+        "Sales!C2": 3,
+        "Other!C1": 1,
+        "Other!C2": 3,
+    }
+    mean = _inspect(_cell(f"AVERAGE({prices})", cache="9"), facts)
+    assert mean.control == Control("9", "matches")
+    assert mean.static[0].target == "Sales!B1:B2"
+
+    def weighted(divisor):
+        formula = f"SUMPRODUCT({prices},{weights})/SUM({divisor})"
+        return _inspect(_cell(formula, cache="10"), facts)
+
+    good = weighted(denominator)
+    assert good.control == Control("10", "matches") and good.gap is None
+    assert [(o.at, o.target) for o in good.static] == [
+        ((0, 0), "Sales!B1:B2"),
+        ((0, 1), "Sales!C1:C2"),
+        ((1, 0), "Sales!C1:C2"),
+    ]
+    other = weighted("Other!C1:C2")
+    assert other.gap == "unverified_weights" and other.control is None
+    assert other.static[-1].target == "Other!C1:C2"
+    assert weighted(denominator) == good
+
+
+@pytest.mark.parametrize("bad", ["1_0", "１０", "10 ", "1e+_1"])
+def test_fn6_only_numeric_cache_syntax_can_match(bad):
+    facts = {"Sales!B1": 7, "Sales!B2": 11, "Sales!C1": 1, "Sales!C2": 3}
+    cell = _cell(_WEIGHTED, cache="1.0E+1")
+    valid = _inspect(cell, facts)
+    assert valid.control == Control("10", "matches")
+    changed = _inspect(replace(cell, cached_value=bad), facts)
+    assert changed == replace(valid, cached_value=bad, control=Control("10", "non_numeric"))
+    assert _inspect(cell, facts) == valid
+
+
+def test_fn3_local_names_keep_scope_without_resolving_from_equal_values():
+    cell = _cell("IF(A1,'Север'!Тариф,'Юг'!Тариф)")
+    facts = {"Север!Тариф": 7, "Юг!Тариф": 7}
+    unknown = _inspect(cell, facts)
+    assert [(o.at, o.target) for o in unknown.static] == [
+        ((0,), "Sales!A1"),
+        ((1,), "Север!Тариф"),
+        ((2,), "Юг!Тариф"),
+    ]
+    assert unknown.path is None and unknown.gap == "unknown_condition"
+    for flag in (True, False):
+        active = _inspect(cell, {**facts, "Sales!A1": flag})
+        assert active.static == unknown.static and active.gap == "unresolved_name"
+        assert active.path is None and active.control is None
+    local = _cell("IF(A1,B1,'Юг'!Тариф)")
+    assert _inspect(local, {"Sales!A1": True}).path == (0, 1)
+    assert _inspect(local, {"Sales!A1": False}).gap == "unresolved_name"
+
+
+def test_fn5_lost_tree_is_not_a_failed_parse_or_an_independent_operand():
+    cell = _cell("F7+SUM(#REF!)")
+    known = _inspect(cell, {"Sales!F7": 7})
+    assert known.static[0].target == "Sales!F7" and known.gap == "#REF!"
+    released = replace(cell, ast_json=None)
+    missing = _inspect(released, {"Sales!F7": 7})
+    assert missing.gap == "missing_ast"
+    failed = _inspect(replace(released, unparsed=True))
+    assert failed.gap == "unparsed"
+    for result in (missing, failed):
+        assert not result.static and result.path is None and result.control is None
+        assert result.cached_value == "7"
+    assert _inspect(cell, {"Sales!F7": 7}) == known
+
+
+def test_fn6_transfer_from_qualified_horizontal_ranges():
+    cell = _cell(
+        "SUMPRODUCT('План цен'!K$8:M$8;'Веса'!$K9:$M9)/SUM(Веса!K9:M9)",
+        sheet="Итог",
+        addr="Q21",
+        locale="ru",
+        cache="12",
+    )
+    facts = {
+        "План цен!K8": 6,
+        "План цен!L8": 15,
+        "План цен!M8": 12,
+        "Веса!K9": 1,
+        "Веса!L9": 2,
+        "Веса!M9": 1,
+    }
+    got = _inspect(cell, facts)
+    assert got.control == Control("12", "matches")
+    assert [o.target for o in got.static] == ["План цен!K8:M8", "Веса!K9:M9", "Веса!K9:M9"]
+    del facts["Веса!L9"]
+    missing = _inspect(cell, {**facts, "Итог!L9": 2})
+    assert missing.control is None and missing.gap == "incomplete_weights"
+
+
+@pytest.mark.parametrize("divisor", ["C1:C2,0", "SUM(C1:C2)", "C2:C1", "C1:C3"])
+def test_fn6_denominator_requires_one_direct_range_in_order(divisor):
+    facts = {"Sales!B1": 7, "Sales!B2": 11, "Sales!C1": 1, "Sales!C2": 3, "Sales!C3": 0}
+    formula = f"SUMPRODUCT(B1:B2,C1:C2)/SUM({divisor})"
+    got = _inspect(_cell(formula, cache="10"), facts)
+    assert got.control is None and got.gap == "unverified_weights"
+
+
+def test_fn6_anchors_still_matter_when_the_formula_moves():
+    engine = FormulaEngine()
+    formula = "SUMPRODUCT(B1:B2,C1:C2)/SUM($C$1:$C$2)"
+    facts = {"Sales!B1": 7, "Sales!B2": 11, "Sales!C1": 1, "Sales!C2": 3}
+    assert _inspect(_cell(formula, cache="10"), facts).control == Control("10", "matches")
+    shifted = shift_parsed(
+        engine.parse(formula, sheet="Sales", addr="H4"),
+        sheet="Sales",
+        from_col=8,
+        from_row=4,
+        to_col=8,
+        to_row=6,
+        sep=",",
+        decimal=".",
+    )
+    moved = _cell("SUMPRODUCT(B3:B4,C3:C4)/SUM($C$1:$C$2)", addr="H6", cache="10")
+    assert shifted.ast == json.loads(moved.ast_json)
+    facts.update({"Sales!B3": 7, "Sales!B4": 11, "Sales!C3": 1, "Sales!C4": 3})
+    got = _inspect(moved, facts)
+    assert [o.target for o in got.static] == ["Sales!B3:B4", "Sales!C3:C4", "Sales!C1:C2"]
+    assert got.gap == "unverified_weights" and got.control is None

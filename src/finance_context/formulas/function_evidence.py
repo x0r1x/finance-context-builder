@@ -10,6 +10,7 @@ from __future__ import annotations
 
 import json
 import math
+import re
 from collections.abc import Iterator, Mapping
 from dataclasses import dataclass
 from decimal import Decimal, InvalidOperation
@@ -53,6 +54,10 @@ class FunctionEvidence:
     cache_type: str | None
     control: Control | None
 
+
+# Match the numeric cache syntax used by graph.value_sources. Decimal alone
+# also accepts separators and non-ASCII digits that are not Excel numbers.
+_NUMERIC_CACHE = re.compile(r"[+-]?(?:[0-9]+(?:\.[0-9]*)?|\.[0-9]+)(?:[Ee][+-]?[0-9]+)?")
 
 _ARITY = {
     "FIXED": (1, 3),
@@ -101,6 +106,8 @@ def _static(node: dict, cell: IrCell, at: tuple[int, ...] = ()) -> Iterator[Occu
         yield Occurrence(at, op, None, node["value"])
     elif op in ("name", "range"):
         target = node["value"] if op == "name" else f"{node['start_name']}:{node['end_name']}"
+        if sheet := node.get("sheet"):
+            target = f"{sheet}!{target}"
         yield Occurrence(at, op, target, "unresolved_name")
     elif op in ("func", "bin", "percent", "unary"):
         for i, child in enumerate(_children(node)):
@@ -131,7 +138,7 @@ def _vector(node: dict, sheet: str, values: Facts) -> list[Fraction] | None:
 def _control(cell: IrCell, result: Fraction) -> Control:
     if cell.cached_value is None:
         return Control(str(result), "absent")
-    if cell.cache_type == "n":
+    if cell.cache_type == "n" and _NUMERIC_CACHE.fullmatch(cell.cached_value):
         try:
             cached = Decimal(cell.cached_value)
         except InvalidOperation:
@@ -163,7 +170,9 @@ def _mean(cell: IrCell, args: tuple[dict, ...], values: Facts) -> tuple[Control 
 
 
 def function_evidence(cell: IrCell, *, version: str | None, values: Facts) -> FunctionEvidence:
-    """Inspect just the supplied node. Unknown paths keep every static occurrence."""
+    """Inspect the compiled tree only. With no tree, even a known formula
+    text or cached value cannot establish an independent operand.
+    """
     text = ast_json_text(cell.ast_json)
     node = json.loads(text) if text else None
     name = (_name(node) or node.get("kind")) if node else None
@@ -189,8 +198,10 @@ def function_evidence(cell: IrCell, *, version: str | None, values: Facts) -> Fu
             control=control,
         )
 
-    if not node or cell.unparsed:
+    if cell.unparsed:
         return evidence("unparsed")
+    if not node:
+        return evidence("missing_ast")
     if not isinstance(version, str) or not version.strip():
         return evidence("missing_version")
     if arity is False:
@@ -221,7 +232,15 @@ def function_evidence(cell: IrCell, *, version: str | None, values: Facts) -> Fu
         and _name(args[1]) == "SUM"
     ):
         factors = _children(args[0])
-        if len(factors) != 2 or _children(args[1]) != (factors[1],):
+        # Anchors affect shifts, not the identity of the resulting range.
+        # Compare the two direct slots, including sheet and ordered endpoints.
+        ranges = {item.at: item.target for item in static if item.kind == "range"}
+        if (
+            len(factors) != 2
+            or len(_children(args[1])) != 1
+            or (0, 1) not in ranges
+            or ranges[(0, 1)] != ranges.get((1, 0))
+        ):
             return evidence("unverified_weights")
         control, gap = _mean(cell, factors, values)
         return evidence(gap, path, control)
