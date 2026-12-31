@@ -278,36 +278,51 @@ def _original_zip(part: FileSnapshot, job_id: str) -> bool:
         return stream.read(4) == b"PK\x03\x04" and is_zipfile(stream)
 
 
+@dataclass(frozen=True, slots=True)
+class LegacySources:
+    upload: bool
+    evidence: tuple[FileSnapshot, ...]
+
+
 @lru_cache(maxsize=128)
-def _unversioned_report(context: FileSnapshot, record: FileSnapshot, job_id: str) -> bool:
-    """Identify direct reports from before the upload pipeline."""
+def _unversioned_report(
+    context: FileSnapshot, graph: FileSnapshot, record: FileSnapshot, job_id: str,
+) -> LegacySources | None:
+    """Require a recognizable direct publisher, even after loss of an entire book."""
     meta = read_stamp(record)
     if any(k in meta for k in ("generation", "publisher", "stages", "build_commit")):
-        return False
-    if not context.identity:
-        return meta.get("job_id") == job_id
+        return None
     report = read_stamp(context)
     embedded = report.get("meta")
-    if not isinstance(embedded, dict) or embedded.get("job_id") != job_id:
-        return False
-    if "content_sha256" not in embedded and "source_filename" not in embedded:
-        return "schema_version" not in embedded and "schema_version" not in report
+    if context.identity:
+        if not isinstance(embedded, dict) or embedded.get("job_id") != job_id:
+            return None
+        # The early standalone format wrote a literal {} alongside the
+        # completed report. A missing graph or stripped upload is not one.
+        if (
+            not record.identity and graph.identity and _legacy_owner(graph) is None
+            and set(embedded) == {"job_id", "stage", "status"}
+            and embedded["stage"] == "done" and embedded["status"] == "succeeded"
+            and isinstance(report.get("blocks"), list) and isinstance(report.get("workbook"), dict)
+            and "graph" not in report and "schema_version" not in report
+        ):
+            return LegacySources(False, (context, graph, record))
     # Direct publishers assigned their own ids. Their mutable ETag record
-    # can differ from the document. Neither digest may identify an upload:
-    # the original id survives even the loss of the shared directory.
+    # can differ from the document. Neither digest may identify an upload.
+    # During invalidation the record alone can still identify a raw trace.
     if meta.get("job_id") != job_id:
-        return False
-    for fields in (embedded, meta):
+        return None
+    for fields in ((meta, embedded) if context.identity else (meta,)):
         digest = fields.get("content_sha256")
         if not isinstance(digest, str) or not digest or job_id_for(digest) == job_id:
-            return False
+            return None
         if str(fields.get("source_filename")).lower().endswith(".xls"):
-            return False
-    return True
+            return None
+    return LegacySources(False, (record,))
 
 
-def legacy_sources(dest: Path, book: Path) -> tuple[FileSnapshot, ...] | None:
-    """Return the selected upload evidence, () for direct reports, None on uncertainty."""
+def legacy_sources(dest: Path, book: Path) -> LegacySources | None:
+    """Select a verified original ZIP or a positively identified direct report."""
     try:
         roots = {dest, book}
         conversion = tuple(
@@ -317,7 +332,7 @@ def legacy_sources(dest: Path, book: Path) -> tuple[FileSnapshot, ...] | None:
         if any(part.identity for part in conversion):
             return None
         if not job_session(dest):
-            return ()
+            return LegacySources(False, conversion)
         sources = tuple(FileSnapshot.capture(root / "source/source.xlsx") for root in roots)
         present = [part for part in sources if part.identity and part.identity[2]]
         if present:
@@ -325,19 +340,16 @@ def legacy_sources(dest: Path, book: Path) -> tuple[FileSnapshot, ...] | None:
             # Its actual bytes, not the report's filename, must identify the job.
             if not all(_original_zip(part, dest.name) for part in present):
                 return None
-            return conversion + sources
+            return LegacySources(True, conversion + sources)
         pipeline = (dest / "owner.json", book / COMPILE, book / "raw/workbook.json")
         if any(path.exists() for path in pipeline):
             return None
         context = FileSnapshot.capture(dest / CONTEXT[0])
         record = FileSnapshot.capture(dest / "meta/meta.json")
-        return () if _unversioned_report(context, record, dest.name) else None
+        graph = FileSnapshot.capture(dest / GRAPH[0])
+        return _unversioned_report(context, graph, record, dest.name)
     except (OSError, ValueError):
         return None
-
-
-def unverified_conversion(dest: Path, book: Path) -> bool:
-    return legacy_sources(dest, book) is None
 
 
 def _pre_marker_table(part: FileSnapshot) -> bool:
@@ -470,14 +482,16 @@ def job_matches(
     session = None if export else job_session(dest)
     marker = marker or FileSnapshot.capture(dest / PUBLICATION)
     if session:
-        if meta.get("job_id", dest.name) != dest.name or meta.get("mode") == "export":
+        # Neither a directory name nor an interrupted CLI counter claims
+        # an HTTP job. Only the CLI can adopt its own early claim under lock.
+        if meta.get("job_id") != dest.name or meta.get("mode") == "export":
             return False
         if "session" in meta:
             if meta["session"] != session:
                 return False
         elif (
             marker.identity or any((dest / name).exists() for name in ("owner.json", *GRAPH[2:]))
-            or any(k in meta for k in ("operation", "release", "build_commit"))
+            or any(k in meta for k in ("operation", "release", "build_commit", "cli_generation"))
             or ("generation" in meta and ("schema_version" in meta or "questions" in meta))
         ):
             # Old queue records predate session claims. A pipeline record

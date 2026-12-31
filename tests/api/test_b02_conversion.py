@@ -235,6 +235,17 @@ def test_legacy_conversion_without_original_or_extension(tmp_path, models, strea
                 assert api.get(url + name).status_code == 409
             for name in ("catalog", "summary", "observations?q=Долг"):
                 _unavailable(api, url + name, {"If-None-Match": "*"})
+        context = dest / "context/context.json"
+        original = context.read_bytes()
+        doc = json.loads(original)
+        for fields, key in ((doc["meta"], "content_sha256"), (doc["meta"], "source_filename"),
+                            (doc["meta"], "schema_version"), (doc, "schema_version")):
+            del fields[key]
+            context.write_text(json.dumps(doc), encoding="utf-8")
+            assert api.get(url + "context.json").status_code == 409
+            _unavailable(api, url + "catalog", {"If-None-Match": "*"})
+            _unavailable(api, url + "observations?q=Долг", {})
+        context.write_bytes(original)
         (book / SOURCE).parent.mkdir(parents=True)
         shutil.copyfile(renamed, book / SOURCE)
         assert api.get(url + "context.json").status_code == 409

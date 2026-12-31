@@ -73,7 +73,7 @@ def _not_modified_or_none(request: Request, etag: str) -> Response | None:
 
 def _json_slice(
     request: Request, job_id: str, schema: str, paths: tuple[Path, ...],
-    selector: tuple, head: bool, build: Callable[[], dict],
+    selector: tuple, head: bool, build: Callable[[], dict], *, catalog_only: bool = False,
 ) -> Response:
     ctx = _ctx(request)
     dest = ctx.store.dest_dir(job_id)
@@ -86,7 +86,7 @@ def _json_slice(
         )
 
     for _ in range(TRACE_READ_ATTEMPTS):
-        publication = PublicationRead(request, job_id)
+        publication = PublicationRead(request, job_id, catalog_only=catalog_only)
         before = capture()
         digest, parts, marker = before
         publication.require(*parts, marker)
@@ -162,7 +162,7 @@ def _catalog(
 
     return _json_slice(
         request, job_id, _schema_id(CatalogDocument), (path,),
-        (q, sheet, limit, offset), head, build,
+        (q, sheet, limit, offset), head, build, catalog_only=True,
     )
 
 

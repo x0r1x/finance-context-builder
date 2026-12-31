@@ -8,12 +8,14 @@ from __future__ import annotations
 
 import json
 import re
+from collections import Counter
 from dataclasses import dataclass
 from functools import lru_cache
 
 import pyarrow.parquet as pq
 
-from finance_context.excel.a1 import format_addr
+from finance_context.excel.a1 import format_addr, parse_addr
+from finance_context.formulas.csr import parse_range_node
 from finance_context.formulas.engine import FormulaEngine
 from finance_context.store.publication import FileSnapshot
 from finance_context.store.read_view import open_inputs, read_path
@@ -77,6 +79,47 @@ def reconcile_targets(edges: list[dict]) -> None:
             edge["target"] = ref
         else:
             edge["range_ref"] = target
+
+
+def _matches_target(target: str, ref: str, kind: str) -> bool:
+    if target == ref:
+        return True
+    # Expanded range members must agree with the actual bounds, even
+    # when the retained range_ref still agrees with the graph.
+    bounds = parse_range_node(ref) if kind == "range" else None
+    if not bounds:
+        return False
+    sheet, addr = target.rsplit("!", 1)
+    col, row = parse_addr(addr)
+    return (
+        sheet == bounds.sheet and bounds.c1 <= col <= bounds.c2
+        and bounds.r1 <= row <= bounds.r2
+    )
+
+
+@lru_cache(maxsize=8)
+def legacy_edges_match(edges: FileSnapshot, graph: FileSnapshot) -> bool:
+    """Check the physical rows behind a pre-marker graph's formula references."""
+    doc = json.loads(graph.read_bytes())
+    refs = {link["cell"]: set(link["refs"]) for link in doc["links"]}
+    kinds = Counter()
+    seen = set()
+    with open_inputs(edges), pq.ParquetFile(read_path(edges.path)) as table:
+        if table.metadata.num_rows != doc["edges"]:
+            return False
+        columns = ["source", "target", "kind", "range_ref"]
+        for batch in table.iter_batches(columns=columns, use_threads=False):
+            values = [c.to_pylist() for c in batch.columns]
+            for source, target, kind, ref in zip(*values, strict=True):
+                key = source, target, kind
+                if (
+                    key in seen or ref not in refs[source]
+                    or not _matches_target(target, ref, kind)
+                ):
+                    return False
+                seen.add(key)
+                kinds[kind] += 1
+    return dict(kinds) == doc["kinds"]
 
 
 @lru_cache(maxsize=8)

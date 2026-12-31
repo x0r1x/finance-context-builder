@@ -26,11 +26,11 @@ from finance_context.store.publication import (
     PUBLICATION,
     STOPS,
     FileSnapshot,
+    legacy_sources,
     owns_publication,
     published_documents,
     read_stamp,
     stop_nodes,
-    unverified_conversion,
     valid_stops,
 )
 from finance_context.store.read_view import InputChanged, open_inputs, read_path
@@ -117,7 +117,10 @@ class _Publication:
                 )
             ):
                 raise TraceInputsChanged
-            if unverified_conversion(dest, book) or not published_documents(dest, context, graph):
+            # A ZIP proves the upload, never a markerless IR. Only a
+            # direct publisher can serve a raw trace during invalidation.
+            sources = legacy_sources(dest, book)
+            if sources is None or sources.upload or not published_documents(dest, context, graph):
                 raise TraceInputsChanged
             return
         stamp = _marker(self.stamp)

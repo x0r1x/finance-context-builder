@@ -50,6 +50,7 @@ from finance_context.observability import log_event
 from finance_context.settings import Settings
 from finance_context.store.fs import file_lock, write_json
 from finance_context.store.publication import (
+    GRAPH,
     PUBLICATION,
     next_generation,
     read_job_record,
@@ -747,7 +748,19 @@ def _ready_meta(dest: Path, book: Path, settings: Settings) -> dict | None:
     if not all((dest / name).is_file() for name in _READY_ARTIFACTS):
         return None
     meta = _load_meta(dest)
-    if not meta or meta.get("status") in {"queued", "running", "failed", None}:
+    if meta is None:
+        # A pre-stage POST could leave just a completion receipt for
+        # these four files. It can satisfy a repeat upload under lock,
+        # never identify a queue operation or supply a generation.
+        receipt = read_stamp(dest / "meta/meta.json")
+        if (
+            set(receipt) != {"status", "stage", "publisher"}
+            or receipt["status"] != "succeeded" or receipt["stage"] != "done"
+            or any((dest / name).exists() for name in (PUBLICATION, *GRAPH[2:]))
+        ):
+            return None
+        meta = receipt
+    if meta.get("status") in {"queued", "running", "failed", None}:
         return None
     if not publisher_matches(meta):
         return None

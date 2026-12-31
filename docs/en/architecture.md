@@ -99,6 +99,12 @@ The marker records the operation's filename and generation. For a session job th
 
 On revised edge tables, the structural receipt pins `range_ref` for a single physical reference. FCB reconciles the endpoint before indexing both directions, including cross-sheet and repeated references. A supported edit to the formula supplies the new target. If a missing graph prevents checking revised cells, static documents remain unavailable. The independent catalog still supports unpinned reads.
 
+### Reads without a marker
+
+* A legacy upload requires the original ZIP whose digest identifies the job. Losing document fields cannot establish a standalone report. A direct publisher supplies a job record and an assigned ID distinct from the upload ID derived from the digest. The early format without a record has a completed document with a job ID and an explicit empty graph `{}`.
+* Uploaded reports require agreement between the graph, formulas and physical IR edges. If any local graph tables remain, both must be present without evidence of a newer release. These checks also precede conditional responses. With a verified original ZIP and compatible pair of tables, the legacy catalog can still use context alone if `graph.json` is lost. Pinning and tracing an upload require republication.
+* A legacy queue record must identify its job explicitly. An interrupted CLI counter cannot claim session status, SSE or the next generation. The CLI can recover its own initial claim under lock with a matching original.
+
 ### Reader contract
 
 * Start with `HEAD /v1/context-jobs/{job_id}/catalog`. Echo the opaque `FCB-Publication` response header on every GET and supported HEAD in the operation, including all pages, graph, trace, summary, context and observations. Verify the returned header even on 304.
@@ -107,7 +113,7 @@ On revised edge tables, the structural receipt pins `range_ref` for a single phy
 
 ### Migration and rollback
 
-Upgrade API and workers together. Earlier pipeline markers require recovery (409) by POST or CLI build from the original. For a markerless upload, FCB verifies that the original is a ZIP whose digest identifies the job. A filename alone cannot establish this. If any graph tables remain, reading legacy documents requires both tables without evidence of a newer release. Formulas in surviving IR must agree with the graph even for a conditional HEAD. Verified legacy documents support unpinned reads. Rebuild from the original workbook after losing the source or restoring a legacy XLS conversion. Older v3 releases without an operation binding keep their document ID, but status and SSE need a POST or CLI build. Keep originals and the previous store. To roll back, disable pinning on clients, stop writers, restore the previous API and workers with their previous store or rebuild from originals into a fresh directory. Do not carry over converted ZIPs for XLS. Older code trusted mtimes.
+Upgrade API and workers together. Earlier pipeline markers require recovery (409) by POST or CLI build from the original. Rebuild from the original workbook after losing the source or restoring a legacy XLS conversion. Older v3 releases without an operation binding keep their document ID, but status and SSE need a POST or CLI build. Keep originals and the previous store. To roll back, disable pinning on clients, stop writers, restore the previous API and workers with their previous store or rebuild from originals into a fresh directory. Do not carry over converted ZIPs for XLS. Older code trusted mtimes.
 
 ## API
 

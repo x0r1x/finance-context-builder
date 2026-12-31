@@ -6,7 +6,7 @@ from fastapi import Request, Response
 
 from finance_context.api.errors import ApiError
 from finance_context.api.http import _check_job_id, _ctx
-from finance_context.graph.corrections import formula_changes
+from finance_context.graph.corrections import formula_changes, legacy_edges_match
 from finance_context.store.publication import (
     GRAPH,
     PUBLICATION,
@@ -27,7 +27,7 @@ class PublicationRead:
     next request. It cannot stand in for the file used by this request.
     """
 
-    def __init__(self, request: Request, job_id: str):
+    def __init__(self, request: Request, job_id: str, *, catalog_only: bool = False):
         _check_job_id(job_id)
         store = _ctx(request).store
         self.dest = store.dest_dir(job_id)
@@ -36,7 +36,7 @@ class PublicationRead:
         self.book = self.dest if self.stamp.get("colocated") else store.shared_dir(job_id)
         self.used = {self.marker}
         if not self.marker.identity:
-            self._select_legacy()
+            self._select_legacy(catalog_only)
         if self.marker.identity and not owns_publication(self.dest, self.stamp):
             raise ApiError(409, "report_not_ready")
         self.release = self.stamp.get("release")
@@ -54,28 +54,44 @@ class PublicationRead:
         ):
             raise ApiError(409, "report_not_ready")
 
-    def _select_legacy(self) -> None:
+    def _select_legacy(self, catalog_only: bool) -> None:
         if not self.dest.exists():
             raise ApiError(404, "not_found")
         sources = legacy_sources(self.dest, self.book)
         if sources is None:
             raise ApiError(409, "report_not_ready")
-        if not sources:
+        self.used.update(sources.evidence)
+        if not sources.upload:
             return
-        # The last local tables can disappear together. A static document
-        # still cannot contradict the surviving IR, even on a conditional HEAD.
-        self.used.update(sources)
+        # Only the pre-marker catalog is a projection of context alone.
+        # Missing files cannot provide evidence for any dependent response.
         graph = FileSnapshot.capture(self.dest / GRAPH[0])
-        for root in {self.dest, self.book}:
-            cells = FileSnapshot.capture(root / "ir/cells.parquet")
-            self.used.add(cells)
-            if cells.identity:
-                self.used.add(graph)
-                try:
-                    if not graph.identity or formula_changes(cells, graph):
-                        raise ApiError(409, "report_not_ready")
-                except (OSError, ValueError, KeyError, TypeError) as exc:
-                    raise ApiError(409, "report_not_ready") from exc
+        local = FileSnapshot.capture(self.dest / GRAPH[3])
+        self.used.update((graph, local))
+        if not graph.identity:
+            if catalog_only and local.identity:
+                return  # published_documents still requires the old untagged pair.
+            raise ApiError(409, "report_not_ready")
+        try:
+            if local.identity and not legacy_edges_match(local, graph):
+                raise ApiError(409, "report_not_ready")
+            verified = False
+            for root in {self.dest, self.book}:
+                cells = FileSnapshot.capture(root / "ir/cells.parquet")
+                edges = FileSnapshot.capture(root / "ir/cell_edges.parquet")
+                self.used.update((cells, edges))
+                if not cells.identity and not edges.identity:
+                    continue
+                if (
+                    not cells.identity or not edges.identity
+                    or formula_changes(cells, graph) or not legacy_edges_match(edges, graph)
+                ):
+                    raise ApiError(409, "report_not_ready")
+                verified = True
+            if not verified:
+                raise ApiError(409, "report_not_ready")
+        except (OSError, ValueError, KeyError, TypeError, AttributeError) as exc:
+            raise ApiError(409, "report_not_ready") from exc
 
     def require(self, *inputs: FileSnapshot) -> None:
         """Bind even a cache hit to its actual choice of files, before use."""
