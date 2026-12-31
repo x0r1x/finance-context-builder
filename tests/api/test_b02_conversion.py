@@ -268,6 +268,20 @@ def test_legacy_conversion_without_original_or_extension(tmp_path, models, strea
         for path in leftovers:
             (dest / path).rename(tmp_path / Path(path).name)
             assert api.get(url + "context.json").status_code == 409
+        # Removing axis_ids cannot make external axes or unbound values inline.
+        minimal["axes"] = doc["axes"]
+        for field in ("axis_ids", "axes", "series"):
+            if field == "axes":
+                minimal.pop(field)
+            for block in minimal["blocks"]:
+                if field == "axis_ids":
+                    block.pop(field, None)
+                if field == "series":
+                    for row in block["rows"]:
+                        row.pop(field, None)
+            context.write_text(json.dumps(minimal))
+            _unavailable(api, url + "observations?q=Долг", {"If-None-Match": "*"})
+            assert api.get(url + "context.json").status_code == 409
         for path in leftovers:
             (tmp_path / Path(path).name).rename(dest / path)
         graph.write_bytes(saved)

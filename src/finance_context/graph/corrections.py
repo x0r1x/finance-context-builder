@@ -12,11 +12,11 @@ from collections import Counter
 from dataclasses import dataclass
 from functools import lru_cache
 
+import pyarrow as pa
 import pyarrow.parquet as pq
 
-from finance_context.excel.a1 import format_addr, parse_addr
-from finance_context.formulas.csr import parse_range_node
-from finance_context.formulas.edge_file import iter_formula_edges
+from finance_context.excel.a1 import format_addr
+from finance_context.formulas.csr import canonical_sheets, parse_range_node, split_sheet_ref
 from finance_context.formulas.engine import FormulaEngine
 from finance_context.store.publication import FileSnapshot
 from finance_context.store.read_view import open_inputs, read_path
@@ -82,72 +82,109 @@ def reconcile_targets(edges: list[dict]) -> None:
             edge["range_ref"] = target
 
 
-def _matches_target(target: str, ref: str, kind: str) -> bool:
-    if target == ref:
-        return True
-    # Expanded range members must agree with the actual bounds, even
-    # when the retained range_ref still agrees with the graph.
-    bounds = parse_range_node(ref) if kind == "range" else None
-    if not bounds:
-        return False
-    sheet, addr = target.rsplit("!", 1)
-    col, row = parse_addr(addr)
-    return (
-        sheet == bounds.sheet and bounds.c1 <= col <= bounds.c2
-        and bounds.r1 <= row <= bounds.r2
-    )
+def _legacy_rows(part: FileSnapshot, columns: tuple[str, ...]):
+    """Do not let projection silently skip a column or coerce a missing kind to ref."""
+    with open_inputs(part), pq.ParquetFile(read_path(part.path)) as table:
+        schema = table.schema_arrow
+        for name in columns:
+            dtype = pa.bool_() if name in {"unresolved", "truncated", "named"} else pa.string()
+            if schema.get_field_index(name) < 0 or schema.field(name).type != dtype:
+                raise ValueError("invalid legacy edge schema")
+        for batch in table.iter_batches(columns=list(columns), use_threads=False):
+            yield from zip(*(col.to_pylist() for col in batch.columns), strict=True)
+
+
+@lru_cache(maxsize=8)
+def _sheet_names(cells: FileSnapshot) -> dict[str, str]:
+    with open_inputs(cells), pq.ParquetFile(read_path(cells.path)) as table:
+        names = set()
+        for batch in table.iter_batches(columns=["sheet"], use_threads=False):
+            names.update(batch.column(0).unique().to_pylist())
+    return canonical_sheets(names)
+
+
+def _legacy_operands(
+    doc: dict, operands: FileSnapshot, cells: FileSnapshot,
+) -> dict[str, list[tuple[str, str]]]:
+    """Validate every occurrence before graph.refs or physical deduplication."""
+    columns = ("source", "kind", "target", "unresolved", "truncated", "named")
+    rows: dict[str, list] = {}
+    for source, kind, target, unresolved, truncated, named in _legacy_rows(operands, columns):
+        rows.setdefault(source, []).append((kind, target, unresolved, truncated, named))
+
+    engine = FormulaEngine()
+    checked = {}
+    for link in doc["links"]:
+        source = link["cell"]
+        sheet, addr = source.rsplit("!", 1)
+        parsed = engine.parse(link["formula"], sheet=sheet, addr=addr)
+        if source in checked or parsed.unparsed:
+            raise ValueError("unverified legacy formula")
+        # Compilation resolves a sheet alias only when its spelling is
+        # unambiguous. Never infer the sheet from the disputed edge itself.
+        for edge in parsed.edges:
+            if edge.target and not edge.unresolved and edge.kind in {"range", "cross_sheet"}:
+                name, body = split_sheet_ref(edge.target)
+                canonical = _sheet_names(cells).get(name.casefold(), name)
+                edge.target = f"{canonical}!{body}"
+        expected = [
+            (e.kind, e.target, e.unresolved, e.truncated, e.named) for e in parsed.edges
+        ]
+        if rows.pop(source, []) != expected:
+            raise ValueError("inconsistent legacy operands")
+        refs = list(dict.fromkeys(e.target for e in parsed.edges if e.target))
+        if refs != link["refs"]:
+            raise ValueError("inconsistent legacy references")
+        checked[source] = list(dict.fromkeys((e.kind, e.target) for e in parsed.edges if e.target))
+    if rows:
+        raise ValueError("operand without a formula")
+    return checked
+
+
+def _covers_source(refs: list, physical: dict) -> bool:
+    # The writer may store a single range node or expand all its members.
+    # In the latter case the first overlapping range owns the shared rows.
+    covered = set()
+    for kind, ref in refs:
+        key = kind, ref
+        if kind != "range" or key in physical:
+            if physical.get(key) != ref:
+                return False
+            covered.add(key)
+            continue
+        bounds = parse_range_node(ref)
+        if not bounds or (bounds.c2 - bounds.c1 + 1) * (bounds.r2 - bounds.r1 + 1) > len(physical):
+            return False
+        for col in range(bounds.c1, bounds.c2 + 1):
+            for row in range(bounds.r1, bounds.r2 + 1):
+                member = kind, f"{bounds.sheet}!{format_addr(col, row)}"
+                if member not in covered and physical.get(member) != ref:
+                    return False
+                covered.add(member)
+    return len(covered) == len(physical)
 
 
 @lru_cache(maxsize=8)
 def legacy_edges_match(
-    edges: FileSnapshot, graph: FileSnapshot, operands: FileSnapshot,
+    edges: FileSnapshot, graph: FileSnapshot, operands: FileSnapshot, cells: FileSnapshot,
 ) -> bool:
-    """Check the physical rows behind a pre-marker graph's formula references."""
+    """Verify the old upload's physical projection, including direction and coverage."""
     doc = json.loads(graph.read_bytes())
-    refs = {link["cell"]: set(link["refs"]) for link in doc["links"]}
-    # links.refs loses the role of each operand. The compiler's pre-expansion
-    # table preserves it, even when a range and a direct ref share a source.
-    with open_inputs(operands):
-        expected = {
-            (edge.source, edge.kind, edge.target)
-            for edge in iter_formula_edges(read_path(operands.path)) if edge.target
-        }
-    if {(s, ref) for s, _, ref in expected} != {
-        (source, ref) for source, targets in refs.items() for ref in targets
-    }:
-        return False
-    covered = set()
+    expected = _legacy_operands(doc, operands, cells)
     kinds = Counter()
-    seen = set()
-    with open_inputs(edges), pq.ParquetFile(read_path(edges.path)) as table:
-        if table.metadata.num_rows != doc["edges"]:
+    physical: dict[str, dict] = {}
+    for source, target, kind, ref in _legacy_rows(edges, ("source", "target", "kind", "range_ref")):
+        targets = physical.setdefault(source, {})
+        if (kind, target) in targets:
             return False
-        columns = ["source", "target", "kind", "range_ref"]
-        for batch in table.iter_batches(columns=columns, use_threads=False):
-            values = [c.to_pylist() for c in batch.columns]
-            for source, target, kind, ref in zip(*values, strict=True):
-                key = source, target, kind
-                if (
-                    key in seen or (source, kind, ref) not in expected
-                    or not _matches_target(target, ref, kind)
-                ):
-                    return False
-                seen.add(key)
-                covered.add((source, kind, ref))
-                kinds[kind] += 1
-    # Expansion deduplicates (source, target, kind). A contained range
-    # may own no rows, but each of its members must already be accounted
-    # for by a range from this same source, never by a direct reference.
-    for source, kind, ref in expected - covered:
-        bounds = parse_range_node(ref) if kind == "range" else None
-        if not bounds:
+        targets[kind, target] = ref
+        kinds[kind] += 1
+    if kinds.total() != doc["edges"] or dict(kinds) != doc["kinds"]:
+        return False
+    for source, refs in expected.items():
+        if not _covers_source(refs, physical.pop(source, {})):
             return False
-        for col in range(bounds.c1, bounds.c2 + 1):
-            for row in range(bounds.r1, bounds.r2 + 1):
-                target = f"{bounds.sheet}!{format_addr(col, row)}"
-                if (source, target, kind) not in seen:
-                    return False
-    return dict(kinds) == doc["kinds"]
+    return not physical
 
 
 @lru_cache(maxsize=8)

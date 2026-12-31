@@ -362,6 +362,25 @@ def _accept_upload(
         ) from exc
 
 
+def _retry_state(dest: Path, status: str | None) -> dict | None:
+    """An old timeout can fence a started horse, never name or number a job."""
+    stored = _load_meta(dest)
+    if stored is not None or status != "started":
+        return stored
+    timeout = read_stamp(dest / "meta/meta.json")
+    if (
+        timeout.get("job_id") == dest.name and timeout.get("status") == "failed"
+        and timeout.get("stage") == "failed" and timeout.get("error") == "TimeoutError"
+        and set(timeout) <= {"job_id", "stage", "status", "error", "generation"}
+    ):
+        # Only the horse record can bind a generation to this queue.
+        return {
+            "status": "failed", "error": "TimeoutError",
+            "generation": _disk_generation(read_stamp(dest / HORSE_FILE)),
+        }
+    return None
+
+
 def _inflight_response(
     ctx: AppContext,
     job_id: str,
@@ -383,7 +402,7 @@ def _inflight_response(
     settings = ctx.settings
     rq_id = rq_job_id(settings.session_id, job_id)
     status = ctx.queue.status(rq_id)
-    stored = _load_meta(dest)
+    stored = _retry_state(dest, status)
     corpse = _rechecked_queue_lost(ctx, rq_id, dest, stored, status)
     if corpse is True:
         return None
@@ -590,7 +609,7 @@ def _enqueue_or_reuse(
     queue = ctx.queue
     rq_id = rq_job_id(settings.session_id, job_id)
     status = queue.status(rq_id)
-    stored = _load_meta(dest)
+    stored = _retry_state(dest, status)
     # Re-check under the lock. Do not wait here: the pipeline child needs
     # this same lock, and a wait would deadlock a stop.
     # A queue_lost corpse is deleted below and enqueued as the same id.
@@ -637,6 +656,8 @@ def _enqueue_or_reuse(
     # earlier number can replay an old terminal event under the new claim.
     generation = max(
         next_generation(dest, stored), _disk_generation(read_stamp(dest / HORSE_FILE)) + 1,
+        # Even a lost disk record cannot erase the job already observed in RQ.
+        2 if status is not None else 1,
     )
     write_json(dest / "owner.json", {"content_sha256": digest, "source_filename": filename})
     # Session publications only. Keep meta so the stage map and generation

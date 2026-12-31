@@ -90,14 +90,17 @@ class PublicationRead:
                 if (
                     not cells.identity or not edges.identity or not operands.identity
                     or formula_changes(cells, graph)
-                    or not legacy_edges_match(edges, graph, operands)
-                    or (local.identity and not legacy_edges_match(local, graph, operands))
+                    or not legacy_edges_match(edges, graph, operands, cells)
+                    or (local.identity and not legacy_edges_match(local, graph, operands, cells))
                 ):
                     raise ApiError(409, "report_not_ready")
                 verified = True
             if not verified:
                 raise ApiError(409, "report_not_ready")
-        except (OSError, ValueError, KeyError, TypeError, AttributeError) as exc:
+        except (
+            OSError, ValueError, LookupError, TypeError, AttributeError,
+            OverflowError, RecursionError,
+        ) as exc:
             raise ApiError(409, "report_not_ready") from exc
 
     def require(self, *inputs: FileSnapshot) -> None:

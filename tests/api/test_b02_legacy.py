@@ -1,6 +1,7 @@
 """Evidence needed to serve a report or claim an operation before v3."""
 
 import json
+from hashlib import sha256
 
 import pyarrow.parquet as pq
 import pytest
@@ -92,25 +93,34 @@ def test_pre_marker_catalog_does_not_depend_on_graph(tmp_path, stream):
 
 
 @pytest.mark.parametrize("stream", [False, True])
-@pytest.mark.parametrize("failed", [False, True])
-def test_early_export_claim_is_not_a_session_operation(tmp_path, stream, failed):
+@pytest.mark.parametrize("phase", ["queued", "early", "late", "timeout", "interrupted"])
+def test_export_claim_is_not_a_session_operation(tmp_path, stream, phase):
     source = tmp_path / "export.xlsx"
     data = _model(source, "M18", "44", "44")
-    api, dest, _, url = _publish(tmp_path, data, stream=stream)
+    api, dest, book, url = _publish(tmp_path, data, stream=stream)
     (dest / PUBLICATION).unlink()
     assert not (dest / "owner.json").exists()
     _drop_tables(dest)
-    # Old build -o stopped before execute_job for the fifth time.
     record = dest / "meta/meta.json"
-    raw = json.dumps({
+    claim = {
         "rebuild_from": "layout", "status": "queued", "stage": "queued",
         "generation": 5, "cli_generation": 5,
-    }).encode()
-    if failed:
-        claim = json.loads(raw)
+    }
+    if phase != "queued":
         claim.pop("cli_generation")
         claim.update(job_id=dest.name, status="failed", stage="failed", error="RuntimeError")
-        raw = json.dumps(claim).encode()
+    if phase in ("late", "timeout", "interrupted"):
+        # After stage entry the export names the input. Even without the
+        # shared book a matching digest cannot authorize the operation.
+        book.rename(tmp_path / "parked")
+        claim.pop("rebuild_from")
+        claim.update(source_filename=source.name, content_sha256=sha256(data).hexdigest())
+        if phase == "timeout":
+            claim["error"] = "TimeoutError"
+        if phase == "interrupted":
+            stamps = {stage: "stamp" for stage in ("compile", "layout", "graph", "publish")}
+            claim.update(status="running", stage="build", stages=stamps, error=None)
+    raw = json.dumps(claim).encode()
     record.write_bytes(raw)
     with api:
         assert api.get("/v1/context-jobs").json() == []
@@ -146,8 +156,11 @@ def test_operand_cannot_take_another_role(tmp_path, stream):
 
 
 @pytest.mark.parametrize("stream", [False, True])
-def test_overlapping_ranges_share_a_physical_edge(tmp_path, stream):
-    data = _model(tmp_path / "shared.xlsx", "SUM(M18:M19)+SUM(M19:M19)", "44", "132")
+@pytest.mark.parametrize("expr,cached", [
+    ("SUM(M18:M19)+SUM(M19:M19)", "132"), ("'ИТОГ'!M19+M18", "88"),
+])
+def test_legacy_operands_follow_compiler_projection(tmp_path, stream, expr, cached):
+    data = _model(tmp_path / "shared.xlsx", expr, "44", cached)
     api, dest, book, url = _publish(tmp_path, data, stream=stream)
     for path in (dest / PUBLICATION, dest / "meta/meta.json", book / "ir/compile.json"):
         path.unlink()
@@ -201,3 +214,56 @@ def test_parse_reads_the_selected_zip_across_parent_swap(tmp_path, stream, monke
         row = response.json()["observations"][0]
         assert row["value"] == "57"
         assert [(p["cell"], p["value"]) for p in row["formula"]["precedents"]] == [("M19", "57")]
+
+
+@pytest.mark.parametrize("stream", [False, True])
+def test_operand_occurrences_and_schema_before_conditional_read(tmp_path, stream):
+    data = _model(tmp_path / "twice.xlsx", "M18+M18", "44", "88")
+    api, dest, book, url = _publish(tmp_path, data, stream=stream)
+    for path in (dest / PUBLICATION, dest / "meta/meta.json", book / "ir/compile.json"):
+        path.unlink()
+    _drop_tables(dest)
+    operands = book / "ir/edges.parquet"
+    table = pq.read_table(operands)
+    assert table["source"].to_pylist() == ["Plan!M20", "Plan!M20", "Plan!M21"]
+    with api:
+        tag = api.get(url + "summary").headers["etag"]
+        for broken in (table.slice(1), table.drop(["kind"]), table.take([0, 2, 2])):
+            pq.write_table(broken, operands)
+            _unavailable(api, url + "summary", {"If-None-Match": tag})
+            assert api.get(url + "graph.json").status_code == 409
+            assert api.get(url + "context.json").status_code == 409
+            _unavailable(api, url + "observations?q=Result", {"If-None-Match": "*"})
+            pq.write_table(table, operands)
+            assert api.get(url + "summary").status_code == 200
+        graph = dest / "graph/graph.json"
+        saved = graph.read_bytes()
+        graph.write_text("{}")
+        _unavailable(api, url + "summary", {"If-None-Match": "*"})
+        graph.unlink()
+        _unavailable(api, url + "summary", {})
+        graph.write_bytes(saved)
+        assert api.head(url + "summary").status_code == 200
+
+
+@pytest.mark.parametrize("stream", [False, True])
+def test_partial_range_cannot_borrow_another_member(tmp_path, stream):
+    formula = "SUM(M18:M19)+SUM(N18:N19)"
+    data = _model(tmp_path / "range.xlsx", formula, "44", "179")
+    api, dest, book, url = _publish(tmp_path, data, stream=stream)
+    for path in (dest / PUBLICATION, dest / "meta/meta.json", book / "ir/compile.json"):
+        path.unlink()
+    _drop_tables(dest)
+    edges = book / "ir/cell_edges.parquet"
+    saved = edges.read_bytes()
+    with api:
+        tag = api.get(url + "summary").headers["etag"]
+        # Keep both range references and the physical row count. One member
+        # is lost and another is replaced by a node for its entire range.
+        _rewrite(edges, lambda rows: [
+            dict(r, target="Plan!N18:N19", range_ref="Plan!N18:N19")
+            if r["target"] == "Plan!M19" else r for r in rows
+        ])
+        _unavailable(api, url + "summary", {"If-None-Match": tag})
+        edges.write_bytes(saved)
+        assert api.get(url + "summary").status_code == 200

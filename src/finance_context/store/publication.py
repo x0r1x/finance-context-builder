@@ -285,26 +285,39 @@ class LegacySources:
     placeholder_graph: bool = False
 
 
+def _inline_block(block: dict) -> bool:
+    """A row must resolve its values locally, even after all axis IDs are lost."""
+    if not isinstance(block, dict) or block.get("axis_ids"):
+        return False
+    periods, rows = block.get("periods"), block.get("rows")
+    if not isinstance(rows, list) or not isinstance(periods, list):
+        return False
+    if not all(isinstance(p, dict) and p.get("col") and p.get("period_key") for p in periods):
+        return False
+    for row in rows:
+        if not isinstance(row, dict) or row.get("series"):
+            return False
+        values = row.get("values", [])
+        if not isinstance(values, list) or (values and len(values) != len(periods)):
+            return False
+    return True
+
+
 @lru_cache(maxsize=128)
 def _early_context(context: FileSnapshot, *, receipt: bool) -> bool:
-    """Early reports carried periods inline. A stripped reference to an
-    absent axis cannot establish the old format, even if all tables are gone.
-    """
+    """Recognize the self-contained format, independently of missing sidecars."""
     report = json.loads(context.read_bytes())
     if receipt and report == {}:
         return True  # Empty pre-stage completion receipt, POST only.
-    if not isinstance(report, dict) or "graph" in report or "schema_version" in report:
+    if not isinstance(report, dict) or set(report) != {"meta", "workbook", "blocks"}:
         return False
-    blocks = report.get("blocks")
+    blocks = report["blocks"]
     return (
-        report.get("meta") == {
+        report["meta"] == {
             "job_id": context.path.parents[1].name, "stage": "done", "status": "succeeded",
         }
-        and isinstance(report.get("workbook"), dict) and isinstance(blocks, list)
-        and all(
-            isinstance(block, dict) and (not block.get("axis_ids") or block.get("periods"))
-            for block in blocks
-        )
+        and isinstance(report["workbook"], dict) and isinstance(blocks, list)
+        and all(_inline_block(block) for block in blocks)
     )
 
 
@@ -531,6 +544,36 @@ def owns_publication(dest: Path, stamp: dict, *, export: bool = False) -> bool:
     return False
 
 
+def _legacy_operation(dest: Path, meta: dict, marker: FileSnapshot) -> bool:
+    """Recognize pre-session queue records before interpreting status or generation."""
+    if marker.identity or any(k in meta for k in (
+        "operation", "release", "build_commit", "cli_generation", "mode",
+    )):
+        return False
+    if "generation" in meta and ("schema_version" in meta or "questions" in meta):
+        return False
+    book = shared_book_dir(dest.parents[3], dest.name)
+    if any(part.identity for part in _pipeline_files(dest, book)):
+        return False
+    if meta.get("status") == "failed":
+        # The CLI also writes job_id, name and digest, and can raise TimeoutError.
+        # Only queue-specific failure codes independently identify an old worker.
+        return (
+            meta.get("stage") == "failed" and "rebuild_from" not in meta
+            and meta.get("error") in ("process_lost", "queue_lost", "oom_killed")
+        )
+    if meta.get("status") in ("queued", "running"):
+        # An old queue may retain a repair hint, but a full set of pipeline
+        # stamps cannot identify the session of an interrupted stage.
+        stages = meta.get("stages") or {}
+        return (
+            isinstance(stages, dict)
+            and not {"compile", "layout", "graph", "publish"} <= stages.keys()
+            and bool(meta.get("stage")) and meta.get("error") is None
+        )
+    return meta.get("status") in ("succeeded", "degraded", "needs_input")
+
+
 def job_matches(
     dest: Path, meta: dict, *, export: bool = False, for_rebuild: bool = False,
     marker: FileSnapshot | None = None,
@@ -546,33 +589,13 @@ def job_matches(
         if "session" in meta:
             if meta["session"] != session:
                 return False
-        elif (
-            marker.identity or any((dest / name).exists() for name in ("owner.json", *GRAPH[2:]))
-            or any(k in meta for k in ("operation", "release", "build_commit", "cli_generation"))
-            or ("generation" in meta and ("schema_version" in meta or "questions" in meta))
-        ):
-            # Old queue records predate session claims. A pipeline record
-            # needs an explicit owner even if failure erased its stages.
+        elif not _legacy_operation(dest, meta, marker):
             return False
-        elif meta.get("status") == "failed":
-            # mark_job_failed also fills job_id on early CLI exceptions.
-            # Without a session, require an upload or a queue failure.
-            if "rebuild_from" in meta or (
-                not meta.get("source_filename")
-                and meta.get("error") not in {
-                    "process_lost", "queue_lost", "oom_killed", "TimeoutError",
-                }
-            ):
-                return False
     if meta.get("status") not in {"succeeded", "degraded", "needs_input"}:
         return True
     if not marker.identity:
         # Old standalone exports also omitted the random release for
         # reproducibility. They are never evidence of a completed session.
-        if session:
-            book = shared_book_dir(dest.parents[3], dest.name)
-            if any(part.identity for part in _pipeline_files(dest, book)):
-                return False
         if session and ("source_filename" in meta or "content_sha256" in meta) and (
             "generation" in meta or "publisher" in meta
         ):
