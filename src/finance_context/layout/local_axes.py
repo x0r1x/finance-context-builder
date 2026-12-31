@@ -9,8 +9,10 @@ to the caller, including alternatives from other regions. No measure is chosen.
 
 from collections.abc import Iterator
 from dataclasses import dataclass
+from datetime import date
 
 from finance_context.excel.a1 import format_addr, in_grid, parse_addr
+from finance_context.excel.dates import serial_to_date
 from finance_context.layout.cell_index import Location, PhysicalCellIndex, Position
 from finance_context.layout.models import is_series_column
 from finance_context.layout.periods import classify_header, is_calendar_hit
@@ -72,9 +74,24 @@ def _problem(cell: Position, role: str) -> str | None:
     return None
 
 
-def _period(header: Position) -> tuple[str | None, str | None]:
+def _period(header: Position, date1904: bool | None) -> tuple[str | None, str | None]:
     if problem := _problem(header, "period"):
         return None, problem
+    # A serial can look exactly like a four-digit year, even in a saved axis.
+    if header.kind == "date":
+        raw = header.cached_value or ""
+        if header.cache_type == "d":
+            try:
+                day = date.fromisoformat(raw.partition("T")[0])
+            except ValueError:
+                return None, "invalid_date"
+        elif date1904 is None:
+            return None, "unknown_date_system"
+        else:
+            day = serial_to_date(raw, date1904=date1904)
+        if day is None:
+            return None, "invalid_date"
+        return day.isoformat(), None
     # Only a projection attached to this physical header may contribute a key.
     # Keep full Layout keys (including variants and composed dates).
     keys = {
@@ -104,6 +121,16 @@ def _absent(header: Position, group: Position | None, value: Position) -> bool:
     )
 
 
+def _banner(group: Position | None, transposed: bool) -> str | None:
+    """Only a span along the ruler can partition its places."""
+    if group and (ref := group.location.merge):
+        start, end = ref.split(":")
+        dim = int(transposed)
+        if parse_addr(start)[dim] != parse_addr(end)[dim]:
+            return ref
+    return None
+
+
 @dataclass(slots=True)
 class _Run:
     """Track geometry separately from the availability of a period's text."""
@@ -112,18 +139,25 @@ class _Run:
     first: int = 0
     previous_id: str | None = None
     span: str | None = None
+    opening: tuple[str, str] | None = None
+    previous: str | None = None
 
     def advance(
-        self, offset: int, site: Location, header: Position, group: Position | None,
-        problem: str | None,
+        self, offset: int, site: Location, header: Position, span: str | None,
+        problem: str | None, key: str | None, following: str | None,
     ) -> str | None:
         ids = {a.axis_id for a in header.axes if a.period_key}
-        span = group.location.merge if group else None
         # IDs may recur on distant rulers. Only transitions on this line
         # delimit local axes. A new merged banner can also split a ruler.
         changed = ids and self.previous_id is not None and self.previous_id not in ids
-        if offset == 0 or span != self.span or changed:
+        # A hidden edge can remove all Layout IDs. Require two distinct
+        # consecutive keys to restart, not a lone return or paired subcolumns.
+        pair = (key, following) if key and following and key != following else None
+        repeated = pair and pair == self.opening and self.previous != key
+        if offset == 0 or span != self.span or changed or repeated:
             self.start, self.first = site, offset
+            self.opening = pair
+        self.previous = key
         self.span = span
         if len(ids) > 1:
             self.start = self.previous_id = None
@@ -141,7 +175,7 @@ class _Run:
 
 def local_axes(
     index: PhysicalCellIndex, *, periods: str, labels: str, group_line: int | None = None,
-    transposed: bool = False,
+    transposed: bool = False, date1904: bool | None = None,
 ) -> Iterator[LocalPoint]:
     """Walk each series in sheet order without expanding the sheet or its merges.
 
@@ -164,16 +198,28 @@ def local_axes(
         addr = format_addr(line, place) if transposed else format_addr(place, line)
         return index.at(addr)
 
+    # Keep a one-place lookahead. In particular, do not materialize every
+    # intersection of a large region just to recognize a repeated calendar.
+    def headings():
+        for place in places:
+            site = read(place, ruler)
+            header = _anchor(index, site)
+            yield site, header, *_period(header, date1904)
+
     for line in lines:
         label = _anchor(index, read(stub, line))
         run = _Run()
+        heads = headings()
+        current = next(heads)
         for offset, place in enumerate(places):
-            site = read(place, ruler)
-            header = _anchor(index, site)
+            site, header, key, problem = current
+            current = next(heads, None)
             group = _anchor(index, read(place, group_line)) if group_line else None
             position = read(place, line)
-            key, problem = _period(header)
-            problem = run.advance(offset, site.location, header, group, problem)
+            problem = run.advance(
+                offset, site.location, header, _banner(group, transposed), problem, key,
+                current[2] if current else None,
+            )
             if _absent(header, group, position):
                 problem = "absent_slot"
             issues = (

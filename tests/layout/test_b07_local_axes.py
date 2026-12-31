@@ -14,6 +14,7 @@ from finance_context.excel.stage import parse_workbook
 from finance_context.formulas.stage import compile_workbook
 from finance_context.layout.cell_index import PhysicalCellIndex
 from finance_context.layout.local_axes import local_axes
+from finance_context.layout.local_axes_search import discover_local_axes
 from finance_context.layout.models import Layout
 from finance_context.layout.stage import _read_layout_sheet, layout_workbook
 from finance_context.settings import Settings
@@ -362,3 +363,26 @@ def test_region_requires_two_disjoint_straight_lines(read, periods, labels, grou
     index = next(read("Pay"))
     with pytest.raises(ValueError):
         list(local_axes(index, periods=periods, labels=labels, group_line=group_line))
+
+
+@pytest.mark.parametrize(
+    "name", ["Merged", "Repeated", "Moved", "Swap", "Hidden", "Вниз", "Площадка"]
+)
+def test_discovery_preserves_physical_rectangles(read, name):
+    window = "A1:U20"
+    live, saved = [discover_local_axes(i, window=window) for i in read(name, window)]
+    assert live == saved
+    assert not live.issues
+    points = [p for proposal in live.proposals for p in proposal.points]
+    assert len(points) == len({p.position.location.addr for p in points}) == 30
+    if name == "Площадка":
+        assert all(p.label.location.row == 1 for p in points)
+        assert {p.position.location.addr for p in points} == {
+            f"{col}{row}" for col in "BCDEF" for row in range(3, 9)
+        }
+    else:
+        assert sum(p.position.kind == "number" for p in points) == 29
+        for p in points:
+            assert p.slot == p.offset
+            assert p.header.cached_value == p.period_key
+            assert p.group.cached_value in {"USD", "EUR", "CAD", "CHF"}
