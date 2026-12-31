@@ -242,7 +242,9 @@ def check_links(book, links, edges, points):
         )
     totals = check_totals(book, edges)
     bullets = []
-    sections = markdown_tables(book.graph_markdown, bullets=bullets)
+    sections = markdown_tables(
+        book.graph_markdown, bullets=bullets, sheets=book.truth.physics.sheets,
+    )
     counts = Counter(line for line in bullets if not line.startswith(("Schema:", "Job:")))
     expected_counts = Counter(f"{name}: {value}" for name, value in totals.items())
     expected_counts["Iterate: false"] = 1
@@ -355,7 +357,7 @@ def check_trace(book, request, points, edges):
         return
     text = book.trace_markdown[request]
     bullets = []
-    sections = markdown_tables(text, bullets=bullets)
+    sections = markdown_tables(text, bullets=bullets, sheets=book.truth.physics.sheets)
     expected = [
         f"Origin: {node_id(key)}",
         f"Direction: {direction}",

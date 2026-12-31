@@ -200,7 +200,17 @@ def check_markdown(book, ids, *, text=None, missing_units=()):
     relations = {heading for a, heading in headings.items() if any(
         b["relations"] for b in book.context["blocks"] if b["axis_ids"] == [ids[a]]
     )}
-    sections = markdown_tables(text, relations=relations)
+    metadata = {("h2", h.replace("`", "")) for h in headings.values()}
+    # The count in a cache warning describes cells, not a financial value.
+    # These fixtures have no not-applicable formulas. The sample is capped at three.
+    missing = ["!".join(k) for k in book.truth.formulas if book.source[k].value is None]
+    if missing:
+        sample = ", ".join(missing[:3])
+        warning = f"{len(missing)} formula cell(s) missing cached values (e.g. {sample})"
+        metadata.add(("li", warning))
+    sections = markdown_tables(
+        text, relations=relations, sheets=book.truth.physics.sheets, metadata=metadata,
+    )
     if book.context["warnings"]:
         assert sections.pop("Warnings", None) == [], "Markdown warnings"
     assert sections.keys() == {"Axes", *headings.values()}, ("Markdown sections", sections.keys())
@@ -297,7 +307,7 @@ def check_axes(book: Publication, axes: set[Axis]):
                 assert [p["col"] for p in periods] == list(map(column, a.columns)), a
                 assert [p["text"] for p in periods] == years, a
         indices = [p["index"] for p in context[axis_id]["periods"]]
-        assert indices == list(range(1, len(years) + 1)), a
+        assert same_tree(list(range(1, len(years) + 1)), indices), ("Context period index", a)
         assert all(p["kind"] == "period" for p in axis["periods"])
         for col, year in zip(a.columns, years, strict=True):
             check_header(book, a, col, year)
@@ -402,6 +412,9 @@ def check_row(points, axis_id, layout, row, catalog):
     assert catalog["has_formula"] is any(x.formula is not None for x in points), (
         "catalog has_formula", p.axis.sheet, p.row,
     )
+    # Inspect the JSON before model validation can coerce numbers and flags.
+    for field, expected_type in (("hidden", bool), ("check_row", bool), ("indent", int)):
+        assert type(row.get(field)) is expected_type, ("Context row", field, p.axis.sheet, p.row)
     path = records(row.get("label_path"), "Context label_path", str)
     assert catalog["label_path"] == path, ("catalog label_path", p.axis.sheet, p.row)
     assert catalog["axis_ids"] == [axis_id]

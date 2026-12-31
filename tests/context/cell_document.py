@@ -19,7 +19,7 @@ def styles(node):
         if important:
             value = value[: important.start()]
         value = value.strip()
-        if key not in ("display", "visibility") or not value:
+        if key not in ("display", "visibility", "opacity") or not value:
             continue
         if important or not declarations.get(key, (False,))[0]:
             declarations[key] = (bool(important), value)
@@ -39,6 +39,11 @@ def suppressed(node):
 
 def project(node, inherited=True):
     style = styles(node)
+    # A transparent box still occupies space. Unlike visibility, opacity
+    # applies to the composited subtree, including explicitly visible children.
+    if re.fullmatch(r"[+-]?(?:0+\.?0*|\.0+)%?", style.get("opacity", "")):
+        node.text = " " if node.text_content() else None
+        return False
     visibility = style.get("visibility", "inherit")
     if visibility in {"hidden", "collapse"}:
         visible = False
@@ -82,37 +87,50 @@ def visible_document(tokens, parser):
     return root
 
 
-def pieces(node, *, outside=False, boundary="\n"):
+def pieces(node, *, outside=False, boundary="\n", metadata=()):
     """Keep breaks between boxes distinct from literal text and explicit br tags."""
-    if outside and node.tag in {"table", "pre", "code"}:
-        yield boundary
-        return
+    if outside:
+        # Only whole headings and warnings independently derived from OOXML
+        # are metadata. The same words in ordinary prose still count.
+        if node.tag in {"table", "pre"} or (
+            node.tag in {"h2", "li"} and (node.tag, "".join(pieces(node)).strip()) in metadata
+        ):
+            yield "\n"
+            return
+        if node.tag == "code":
+            yield " "
+            return
     if node.tag == "br":
-        yield "\n"
+        yield " " if outside else "\n"
         return
-    # Outer display separates this box from its siblings. Inner display
-    # separates grid/flex items, even for an inline-level container.
     display = set(styles(node).get("display", "").split())
-    if display:
-        block = "inline" not in display and bool(display & {
-            "block", "list-item", "flex", "grid", "flow", "flow-root",
-            "table", "table-row", "table-cell",
-        })
-    else:
+    # Atomic inline boxes have an outer boundary too. Only normal inline
+    # flow and display:contents may join adjacent digits into one token.
+    if not display or display in ({"revert"}, {"revert-layer"}):
         block = node.tag in _BREAKS
+    else:
+        block = display == {"flow"} or bool(
+            display - {"inline", "flow", "contents", "initial", "unset"}
+        )
     items = display & {"grid", "inline-grid", "flex", "inline-flex"}
+    # CSS layout must separate tokens without detaching the unit or citation
+    # from its claim. Distinct paragraphs and list entries remain independent.
+    paragraph = node.tag in {"p", "li"} or (not display and node.tag in _BREAKS)
+    edge = "\n" if outside and paragraph else boundary
     if block:
-        yield boundary
-    yield node.text or ""
+        yield edge
+    text = node.text or ""
+    yield text.replace("\n", " ") if outside else text
     for child in node:
         if items:
             yield boundary
-        yield from pieces(child, outside=outside, boundary=boundary)
+        yield from pieces(child, outside=outside, boundary=boundary, metadata=metadata)
         if items:
             yield boundary
-        yield child.tail or ""
+        tail = child.tail or ""
+        yield tail.replace("\n", " ") if outside else tail
     if block:
-        yield boundary
+        yield edge
 
 
 def field_text(node):
@@ -123,17 +141,25 @@ def field_text(node):
         if part is None:
             separated = True
         elif part:
-            if separated and result and not (result[-1][-1].isspace() or part[0].isspace()):
-                result.append(" ")
+            if separated and result:
+                # Delimiters already separate a boxed citation. Keep a box
+                # boundary *inside* an address, value or identifier observable.
+                left, right = result[-1][-1], part[0]
+                if not (left.isspace() or right.isspace() or left == "[" or right == "]"):
+                    result.append(" ")
             result.append(part)
             separated = False
     return "".join(result)
 
 
-_ADDRESS = re.compile(
-    r"(?:\[[^\[\]\n]+!\$?[A-Za-z]{1,3}\$?[1-9]\d*\]|"
-    r"(?<!\w)[\w.]+!\$?[A-Za-z]{1,3}\$?[1-9]\d*\b)"
-)
+def addresses(sheets):
+    # Bare names with spaces are only known from the physical workbook.
+    names = "|".join([*map(re.escape, sheets), r"[\w.]+"])
+    cell = r"!\$?[A-Za-z]{1,3}\$?[1-9]\d*"
+    return re.compile(rf"\[[^\[\]\n]+{cell}\]|(?<!\w)(?:{names}){cell}\b")
+
+
+_ADDRESS = addresses(())
 _NUMBER = r"[-+−]?(?:\d+(?:[.,]\d*)?|[.,]\d+)(?:[eE][-+−]?\d+)?%?"
 _AMOUNT = re.compile(rf"(?<!\w)(?:{_NUMBER}(?:\s+\({_NUMBER}\))?|empty)(?!\w)")
 # A trailing comma or full stop before a word is prose punctuation.
@@ -146,55 +172,32 @@ _QUANTITY = re.compile(
     r"usd|eur|gbp|rub|chf|[$€₽£])(?!\w)",
     re.I,
 )
-# With a citation, accept arbitrary unit symbols and ratios as evidence of
-# another claim. Do not need to resolve the unit or trust the published unit.
-_SYMBOL = r"(?:[^\W\d_][^\W_]*\.?|[€$£₽%])"
-_CITED_QUANTITY = re.compile(
-    rf"{_UNIT_NUMBER}\s*(?:(?:тыс|млн|млрд|million|billion)\.?\s+)?"
-    # Allow a qualified numerator (kg CO2e/kWh) without treating a pair of
-    # ordinary words after a year as a compound measure.
-    rf"{_SYMBOL}(?:\s+{_SYMBOL}(?=\s*[/·⋅*]))?"
-    rf"(?:(?:\s*[/·⋅*]\s*|\s+(?:per|на)\s+){_SYMBOL})*$",
-    re.I,
+# A preposition alone ("прирост на 2037") cannot identify a calendar.
+# Consume just the dated caption, leaving other numbers on the same line.
+_CALENDAR = re.compile(
+    r"\b(?:[12]\d{3}\s+(?:г|год(?:а|у|ом)?|year)\b(?!\s*[/·⋅*])|"
+    r"(?:(?:план|прогноз|обзор|отч[её]т|данные|сводка|итоги|результаты)(?:\s+(?:на|за|в))?|год|период|"
+    r"(?:report|overview|summary|results|forecast|plan)(?:\s+for)?|in|year|fy)"
+    r"[\s:]+[12]\d{3}(?=\s*(?:$|[.,;:!?](?!\d))))", re.I,
 )
-_YEAR_CAPTION = re.compile(r"\d{4}\s+(?:г\.?|год(?:а|у|ом)?|year)", re.I)
-# A year needs an explicit calendar cue. A four-digit amount with a citation
-# is still evidence, even if it could also denote a year.
-_YEAR_PREFIX = re.compile(
-    r"\b(?:за|на|в|год|период|обзор|отч[её]т|данные|сводка|"
-    r"for|in|year|report|overview|summary|fy)"
-    r"[\s:]+[12]\d{3}$", re.I,
-)
+_CITED_VALUE = re.compile(rf"(?<!\w)(?:{_NUMBER}|empty\b)")
 _LITERAL_EXAMPLE = re.compile(r"<([a-z][\w-]*)\b[^>]*>.*?</\1\s*>", re.I)
 
 
-def orphan(line):
+def orphan(line, address=_ADDRESS):
     # Escaped tags survive as literal text. Actual tags have already become DOM nodes.
     line = _LITERAL_EXAMPLE.sub("", line)
-    if line.lstrip().startswith("|") or _QUANTITY.search(line):
+    # Identifiers can contain both numbers and units. Inspect only the prose
+    # around them, on either side, without guessing the vocabulary of a unit.
+    prose, citations = address.subn(" ", line)
+    if prose.lstrip().startswith("|") or _QUANTITY.search(prose):
         return True
-    if any(_AMOUNT.fullmatch(field.strip()) for field in line.split("|")[1:]):
+    if any(_AMOUNT.fullmatch(field.strip()) for field in prose.split("|")[1:]):
         return True
-    # Allow captions and address mentions. A value with its citation is another fact,
-    # even after a label or inside a raw HTML block without Markdown source positions.
-    for address in _ADDRESS.finditer(line):
-        # Strip separators only at the citation boundary, after DOM projection.
-        # Decimal punctuation and operators inside a unit remain significant.
-        before = line[:address.start()].rstrip().rstrip(" :=—|,.;")
-        after = line[address.end():].lstrip(" :=—|")
-        if _AMOUNT.match(after):
-            return True
-        if _YEAR_PREFIX.search(before):
-            continue
-        if any(m.end() == len(before) for m in _AMOUNT.finditer(before)):
-            return True
-        measured = _CITED_QUANTITY.search(before)
-        if measured and not _YEAR_CAPTION.fullmatch(measured[0]):
-            return True
-    return False
+    return bool(citations and _CITED_VALUE.search(_CALENDAR.sub(" ", prose)))
 
 
-def markdown_tables(text, *, relations=None, bullets=None):
+def markdown_tables(text, *, relations=None, bullets=None, metadata=(), sheets=()):
     parser = MarkdownIt().enable("table")
     tokens = parser.parse(text)
     root = visible_document(tokens, parser)
@@ -204,8 +207,10 @@ def markdown_tables(text, *, relations=None, bullets=None):
     sections = {}
     section = None
     # Raw HTML blocks, tails and generated paragraphs are all visible to the reader.
-    for line in "".join(pieces(root, outside=True)).splitlines():
-        assert not orphan(line), ("Markdown header or orphan row", line)
+    address = addresses(sheets)
+    visible = pieces(root, outside=True, boundary=" ", metadata=metadata)
+    for line in "".join(visible).splitlines():
+        assert not orphan(line, address), ("Markdown header or orphan row", line)
     captions = set()
     for node in root.iter("h2", "p", "table"):
         if node.tag == "p":

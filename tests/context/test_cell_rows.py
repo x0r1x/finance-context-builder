@@ -13,16 +13,16 @@ from tests.context.cell_document import markdown_tables
 from tests.context.cell_oracle import Axis, Measure
 
 
-def copy_rows(kind):
+def copy_rows(kind, names=("Парк", "Port")):
     assert kind in {"alias", "roll_forward", "both"}
     data = BytesIO()
     rows = {}
     with xlsxwriter.Workbook(data, {"in_memory": True}) as wb:
         wb.set_properties({"created": datetime(2025, 2, 1)})
         for axis, first, fixed, labels in (
-            (Axis("Парк", 16, "P", "Q", tuple("RSTU")), 2024, "T",
+            (Axis(names[0], 16, "P", "Q", tuple("RSTU")), 2024, "T",
              ("Показатель", "Ед. изм.", "Выработка", "Отгрузка", "Резерв")),
-            (Axis("Port", 5, "X", "Y", ("Z", "AA", "AB", "AC")), 2041, "Z",
+            (Axis(names[1], 5, "X", "Y", ("Z", "AA", "AB", "AC")), 2041, "Z",
              ("Metric", "Unit of measure", "Output", "Dispatch", "Reserve")),
         ):
             ws = wb.add_worksheet(axis.sheet)
@@ -335,3 +335,96 @@ def test_catalog_and_graph_metadata(copies):
         target[key] = value
         with pytest.raises(AssertionError, match=key):
             check_complete(book)
+
+
+@pytest.mark.parametrize("stream", [False, True])
+def test_measured_sheet_names_are_identifiers(tmp_path, stream):
+    names = "Линия 12 ГДж", "Line 12 GJ"
+    with patch.object(cell_publication, "sample", return_value=copy_rows("alias", names)):
+        book = cell_publication.publish(tmp_path, stream, session="names")
+    check_complete(book)
+    ids = check_axes(book, {p.axis for p in book.expected})
+    for sheet, addr in zip(names, ("R18", "AA7"), strict=True):
+        assert book.source[sheet, addr].value == "21"
+        cite = f"[{sheet}!{addr}]"
+        assert f"21 {cite}" in book.markdown
+        check_markdown(book, ids, text=book.markdown + f"\n\nSee {cite}")
+        with pytest.raises(AssertionError, match="orphan row"):
+            check_markdown(book, ids, text=book.markdown + f"\n\n876 kg CO₂e {cite}")
+        with pytest.raises(AssertionError, match="orphan row"):
+            check_markdown(book, ids, text=book.markdown + f"\n\n{sheet}")
+
+
+@pytest.mark.parametrize("layer", ["context", "graph", "precedents", "dependents"])
+def test_visible_claim_roles(copies, layer):
+    cite = "[Парк!R18]"
+    for fragment, valid in (
+        ("Обзор за 2037 год. План на 2037.", True),
+        ("Обзор за 2037 год. Прирост на 2037", False),
+        ("Report for 2048. Increase by 2048", False),
+        ("876&nbsp;кг CO₂-экв./т", False),
+        ("876 kg of steam per hour,", False),
+        ("876 kg/t,\n", False),
+        ("Прирост на 2037 г/т", False),
+        ('876 <div style="display:grid">kg/t</div>', False),
+        ('<span style="opacity:0"><b style="visibility:visible">876 kg/t</b></span>', True),
+        ('876 <span style="display:block">kg/t</span>', False),
+        ('<span style="display:grid"><b>876</b><i>kg/t</i></span>', False),
+        ('<span style="visibility:hidden">876 kg CO₂e</span>', True),
+        ('<span hidden>Прирост на 2037</span>', True),
+        ('<span hidden style="display:inline-block">876 kg CO₂e</span>', False),
+    ):
+        book = deepcopy(copies)
+        extra = f"\n\n<aside>{fragment} {cite}</aside>"
+        if layer == "context":
+            book.markdown += extra
+        elif layer == "graph":
+            book.graph_markdown += extra
+        else:
+            book.trace_markdown[("Парк", "R18"), layer, 3] += extra
+        with patch("tests.context.cell_checks.render_markdown", return_value=book.markdown):
+            if valid:
+                check_complete(book)
+            else:
+                with pytest.raises(AssertionError, match="orphan row"):
+                    check_complete(book)
+
+
+def test_atomic_inline_boxes(copies):
+    ids = check_axes(copies, {p.axis for p in copies.expected})
+    claim = "21 [Port!AA7]"
+    assert claim in copies.markdown
+    for display in ("inline-block", "inline flow-root", "inline-flex", "inline-grid",
+                    "inline-table", "inline grid", "table-caption"):
+        box = f'<span style="display:{display}">{{}}</span>'
+        check_markdown(copies, ids, text=copies.markdown.replace(claim, box.format(claim)))
+        wrapped = "21 [" + box.format("Port!AA7") + "]"
+        check_markdown(copies, ids, text=copies.markdown.replace(claim, wrapped))
+        broken = "21 [Port!AA" + box.format("7") + "]"
+        with pytest.raises(AssertionError, match="Markdown row"):
+            check_markdown(copies, ids, text=copies.markdown.replace(claim, broken))
+        split = "2" + box.format("1") + " [Port!AA7]"
+        with pytest.raises(AssertionError, match="Markdown row"):
+            check_markdown(copies, ids, text=copies.markdown.replace(claim, split))
+
+
+def test_context_row_and_period_types(copies):
+    for key, wrong in (("hidden", 0), ("check_row", 0), ("indent", False), ("index", True)):
+        book = deepcopy(copies)
+        target = (
+            book.context["axes"][0]["periods"][0] if key == "index"
+            else book.context["blocks"][0]["rows"][0]
+        )
+        assert target[key] == wrong and type(target[key]) is not type(wrong)
+        target[key] = wrong
+        with pytest.raises(AssertionError, match=key):
+            check_complete(book)
+
+
+def test_cache_warning_is_not_a_measurement():
+    warning = "1 formula cell(s) missing cached values (e.g. Линия 12 ГДж!U18)"
+    metadata = {("li", warning)}
+    assert markdown_tables("- " + warning, metadata=metadata) == {}
+    for altered in (warning.replace("1 formula", "2 formula"), warning.replace("U18", "U19")):
+        with pytest.raises(AssertionError, match="orphan row"):
+            markdown_tables("- " + altered, metadata=metadata)
