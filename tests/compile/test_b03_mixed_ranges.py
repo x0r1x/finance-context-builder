@@ -36,7 +36,7 @@ def _build(path, stream, cells, definitions):
 
 @pytest.mark.parametrize("stream", [False, True])
 @pytest.mark.parametrize("reverse", [False, True])
-@pytest.mark.parametrize("numbered", [None, "{}", "{}E0", "1.{}"])
+@pytest.mark.parametrize("numbered", [None, "{}", "{}E0", "+{}E0", "1.{}"])
 def test_selector_tie_uses_caption_and_keeps_both_calendar_series(
     tmp_path, stream, reverse, numbered
 ):
@@ -103,6 +103,9 @@ def test_only_a_referenced_caption_breaks_a_tie():
     assert selector_rows(rows, False, sheet="План") == {12}
     rows[12][2]["cached_value"] = "№ 4.2.3"
     assert selector_rows(rows, False, sheet="План") == {12}
+    for ordinal in ("№ +1.2", "+.1E1", "+1.E+0", "+1,0e-0"):
+        rows[12][2]["cached_value"] = ordinal
+        assert selector_rows(rows, False, sheet="План") == {12}
     rows[12][2]["cached_value"] = "4.2 Выручка"
     assert selector_rows(rows, False, sheet="План") == {12, 13}
 
@@ -163,12 +166,14 @@ def test_grid_boundary_name_is_symmetric_and_local(tmp_path, stream):
         )
 
 
-@pytest.mark.parametrize("pair", ["XFC6:XFD6", "A1048575:A1048576"])
+@pytest.mark.parametrize(
+    "pair", ["XFC6:XFD6", "A1048575:A1048576", "XFD6:B$5", "XFD6:$B$5", "B$5:XFD6"]
+)
 def test_shift_past_last_cell_loses_only_its_own_range(pair):
     engine = FormulaEngine()
     text = f"SUM({pair})+F6"
     master = engine.parse(text, sheet="Names", addr="J15")
-    assert not master.edges[0].named and master.edges[0].target == "Names!" + pair
+    assert not master.edges[0].named and master.edges[0].target == "Names!" + pair.replace("$", "")
     copy = shift_parsed(
         master, sheet="Names", from_col=10, from_row=15, to_col=11, to_row=16, sep=",", decimal="."
     )
@@ -176,6 +181,21 @@ def test_shift_past_last_cell_loses_only_its_own_range(pair):
     assert copy == direct
     assert copy.reason == "address" and copy.ast is None and copy.template is None
     assert [edge.target for edge in copy.edges] == ["Names!G7"]
+
+
+def test_deleted_endpoint_cannot_take_the_column_of_a_mixed_cell():
+    engine = FormulaEngine()
+    text = "SUM(A5:B$5)+G6"
+    master = engine.parse(text, sheet="Names", addr="K8")
+    assert [e.target for e in master.edges] == ["Names!A5:B5", "Names!G6"]
+    explicit = "SUM(#REF!:A$5)+F7"
+    assert shift_formula(text, 11, 8, 10, 9) == explicit
+    direct = engine.parse(explicit, sheet="Names", addr="J9")
+    assert direct == shift_parsed(
+        master, sheet="Names", from_col=11, from_row=8, to_col=10, to_row=9, sep=",", decimal="."
+    )
+    assert direct.reason == "address" and direct.ast is None and direct.template is None
+    assert [e.target for e in direct.edges] == ["Names!F7"]
 
 
 @pytest.mark.parametrize(

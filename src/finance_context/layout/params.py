@@ -428,8 +428,11 @@ def is_scenario_selector_label(text: str | None) -> bool:
 _SWITCH_CALL = re.compile(r"\b(?:INDEX|CHOOSE|OFFSET)\s*\(", re.IGNORECASE)
 # Full scan and Parquet projection both skip blanks and ordinal numbers
 # before the first caption. Match the whole value after removing whitespace.
-# Include hierarchical labels (1.2.3) and numeric XML spellings (1E0).
-SELECTOR_PREFIX = r"(?:[№#]?[0-9]+(?:[.,][0-9]+)*(?:[Ee][+-]?[0-9]+)?[.)]?)?"
+# A leading plus does not change an ordinal. Keep numeric spellings (+1E0)
+# separate from hierarchical numbering (1.2.3). Both patterns also run in SQL.
+_ORDINAL_NUMBER = r"(?:[0-9]+(?:[.,][0-9]*)?|[.,][0-9]+)(?:[Ee][+-]?[0-9]+)?"
+_ORDINAL_PATH = r"[0-9]+(?:[.,][0-9]+)+"
+SELECTOR_PREFIX = rf"(?:[№#]?\+?(?:{_ORDINAL_NUMBER}|{_ORDINAL_PATH})[.)]?)?"
 SwitchNames = tuple[NameIndex, str]
 
 
