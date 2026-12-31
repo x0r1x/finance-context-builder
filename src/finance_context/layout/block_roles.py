@@ -5,7 +5,9 @@ the local heading bands in context when the area only contains values. Context
 never certifies a read. Only Position.kind does. B05 pointers to physical cells
 (labels, axis headers, units and merge anchors) may lie outside the window.
 
-Cells keep all B05 candidates. An amount is a possible numeric observation,
+Position.owners retains all B05 candidates. Role candidates marked physical_header
+are proposals derived from the window, including refinements of non-period
+fields. An amount is a possible numeric observation,
 not a selected owner or a converted value. Evidence describes the syntax and
 extent of a caption. Only a later measure stage can validate its meaning.
 """
@@ -18,6 +20,7 @@ from typing import Literal
 
 from finance_context.excel.a1 import format_addr, in_grid, parse_addr
 from finance_context.layout.block_roles_text import field, named, text_role
+from finance_context.layout.block_roles_window import proposals
 from finance_context.layout.cell_index import (
     AxisSlot,
     Candidate,
@@ -43,7 +46,7 @@ class Evidence:
 
 @dataclass(frozen=True, slots=True)
 class RoleCandidate:
-    """One interpretation per B05 candidate. The label path ends at the row/series label."""
+    """One interpretation per candidate. The label path ends at the row/series label."""
 
     source: Candidate
     role: str
@@ -86,7 +89,7 @@ class CellRole:
 
 @dataclass(frozen=True, slots=True)
 class BlockSpan:
-    """Only slots with a B05 axis. Shared calendars retain their local headers."""
+    """Slots with a physical or B05 axis. Shared calendars retain their local headers."""
 
     axis_id: str
     vertical: bool
@@ -171,7 +174,6 @@ class _Window:
     def __init__(self, index: PhysicalCellIndex, context: _Area):
         self.index = index
         self.context = context
-        self.positions = {}
         self.kinds = {}
         self.headers = defaultdict(dict)
         self.first = {}
@@ -183,19 +185,25 @@ class _Window:
         self.vertical = set()
         self.headings = set()
         body = defaultdict(set)
+        extents = defaultdict(set)
+        self.quotes = set()
+        self.positions = {(r, c): index.at(format_addr(c, r)) for r, c in context.coordinates()}
+        self.proposed, self.local_labels, refined = proposals(self.positions)
         for row, col in context.coordinates():
             pos = self.get(row, col)
-            for owner in pos.owners:
+            for owner in self.owners(pos):
                 if not (axis := owner.axis):
                     continue
                 h = axis.header
                 vertical = _vertical(pos.location, owner)
                 self.headers[_key(axis, vertical)][h.addr] = h
+                self.headings.add(h)
                 if vertical:
                     self.vertical.add((axis.axis_id, h.col))
                 else:
                     self.header_rows[owner.block_id].add(h.row)
                     key = owner.block_id, h.row
+                    extents[key].add(h.col)
                     self.first[key] = min(col, self.first.get(key, col))
                     if row > h.row:
                         self.stops[col].add(row)
@@ -205,19 +213,29 @@ class _Window:
         # Even an empty table has a ruler. Its physical headers form a barrier.
         for pos in tuple(self.positions.values()):
             for axis in pos.axes:
+                # A parameter field superseded by the physical ruler is not
+                # a preceding table. Its original caption remains evidence.
+                if axis in refined:
+                    continue
                 h = axis.header
                 vertical = (axis.axis_id, h.col) in self.vertical
                 self.headers[_key(axis, vertical)][h.addr] = h
                 if not vertical:
                     self.stops[h.col].add(h.row)
+        self.barriers = {
+            key: set().union(*(self.stops[c] for c in columns)) for key, columns in extents.items()
+        }
         self.tiers = self._tiers(body)
         # A recovered label may not itself have a B05 owner. Locate it before
         # emitting any cells so that the output is independent of traversal order.
         for pos in tuple(self.positions.values()):
-            for owner in pos.owners:
+            for owner in self.owners(pos):
                 if owner.axis and self.context.contains(pos.location.row, pos.location.col):
                     labels, _ = self.labels(owner, _vertical(pos.location, owner))
                     self.label_sites.update(p.location for p in labels)
+
+    def owners(self, pos):
+        return self.proposed.get(pos.location, pos.owners)
 
     def _tiers(self, body):
         """Join physical superheaders to their fields, never copy a period or owner.
@@ -295,20 +313,23 @@ class _Window:
         loc = owner.label
         if self.kind(primary) == "unread":
             return (), "unread_label"
-        if loc.col < self.context.left:
-            return ((primary,) if self.kind(primary) in _LABELS else ()), None
         explicit, possible = {}, {}
         gap = False
-        for col in range(self.context.left, first):
+        for col in range(min(loc.col, self.context.left), first):
             cell = self.anchor(loc.row, col)
             hint = self.anchor(header, col)
             if cell.owners and all(x.block_id != owner.block_id for x in cell.owners):
                 if col >= loc.col:
                     break
                 continue
-            if col >= loc.col and ("unread" in {cell.kind, hint.kind}):
-                gap = True
             role = field(hint)
+            if "unread" in {cell.kind, hint.kind} and (
+                col >= loc.col
+                or role == "label"
+                or hint.kind == "unread"
+                or (col == loc.col - 1 and hint.kind == "empty")
+            ):
+                gap = True
             if role:
                 self.headings.add(hint.location)
             if self.kind(cell) not in _LABELS:
@@ -317,8 +338,6 @@ class _Window:
                 explicit[cell.location] = cell
             elif col >= loc.col and role not in {"index", "unit", "note", "quote"}:
                 possible[cell.location] = cell
-        if not explicit and len(possible) == 1 and primary.location in possible:
-            return (primary,), None
         if gap:
             return (), "unread_label_path"
         choices = explicit or possible
@@ -329,10 +348,28 @@ class _Window:
         (label,) = choices.values()
         return (label,), "label_pointer_disagrees" if label != primary else None
 
-    def _above(self, header: Location, stub: int, first: int):
+    def _quote_context(self, pos: Position) -> str | None:
+        # A bare currency next to a rate is part of the quotation. Do not
+        # reinterpret a named declaration or a neighbouring group's title.
+        if self.kind(pos) != "declaration" or named(pos):
+            return None
+        incomplete = False
+        loc = pos.location
+        right = _Area.parse(loc.merge).right if loc.merge else loc.col
+        for c in (loc.col - 1, right + 1):
+            if self.context.contains(loc.row, c):
+                adjacent = self.anchor(loc.row, c)
+                incomplete |= adjacent.kind == "unread" and not loc.merge
+                if (self.kind(adjacent) == "quote" and not adjacent.location.merge) or (
+                    adjacent.kind in {"number", "zero"} and not adjacent.axes
+                ):
+                    return "quote_on_path"
+        return "unread_path" if incomplete else None
+
+    def _above(self, header: Location, stub: int, block_id: str):
         """A wider repeated ruler must stop at the preceding narrower table too."""
         col = header.col
-        stops = self.stops[col] | self.stops[first]
+        stops = self.barriers[block_id, header.row]
         prior = [r for r in stops if r < header.row]
         floor = max(prior, default=0)
         blocked = set()
@@ -353,26 +390,47 @@ class _Window:
                     issue = "unread_path" if kind == "unread" else kind
                     yield Evidence(pos, kind, "block" if c == stub else "column", issue)
                     continue
+                if floor < row < header.row and (issue := self._quote_context(pos)):
+                    if issue == "quote_on_path":
+                        self.quotes.add(loc)
+                        kind = "quote"
+                    yield Evidence(pos, kind, "block" if c == stub else "group", issue)
+                    blocked.add(c)
+                    continue
                 if c == stub and not loc.merge and row < first_header and named(pos):
                     yield Evidence(pos, kind, "report")
                     continue
                 if loc.row <= floor:
                     continue
                 if c == col:
-                    if kind == "quote":
+                    if kind == "empty" and row < header.row:
+                        sibling = self.anchor(row, stub)
+                        if sibling.location.merge and self.kind(sibling) in _DECLARATIONS:
+                            edge = _Area.parse(sibling.location.merge).right
+                            if edge < col and self.get(row, edge + 1).kind == "empty":
+                                yield Evidence(
+                                    self.get(row, edge + 1),
+                                    "empty",
+                                    "group",
+                                    "missing_group_caption",
+                                )
+                    elif kind == "quote":
                         blocked.add(c)
                         yield Evidence(
                             pos, kind, "group" if loc.merge else "column", "quote_on_path"
                         )
-                    elif loc.merge and row < header.row:
-                        role = "header" if kind in {"number", "text", "date"} else kind
-                        yield Evidence(pos, role, "group")
                     elif (
                         row == header.row - 1
                         and kind == "number"
                         and (self.kind(self.get(header.row, col)) in _DECLARATIONS)
                     ):
                         yield Evidence(pos, "header", "column")
+                    elif row < header.row and kind in {"number", "zero"}:
+                        blocked.add(c)
+                        yield Evidence(pos, kind, "column", "occupied_path")
+                    elif loc.merge and row < header.row:
+                        role = "header" if kind in {"number", "text", "date"} else kind
+                        yield Evidence(pos, role, "group")
                     continue
                 if loc.merge or kind not in _DECLARATIONS | _COMMENTARY | {"mention"}:
                     continue
@@ -388,7 +446,7 @@ class _Window:
         role = kind if kind in _DECLARATIONS | _COMMENTARY else "header"
         result = [Evidence(header, role, "column", "unread_header" if kind == "unread" else None)]
         if not vertical:
-            key = h, label.location.col, self.first[owner.block_id, h.row]
+            key = h, label.location.col, owner.block_id
             if key not in self.banners:
                 self.banners[key] = tuple(self._above(*key))
             result.extend(self.banners[key])
@@ -398,13 +456,31 @@ class _Window:
             if tiers and tiers[0] == header:
                 below = tiers[1]
                 result.append(Evidence(below, self.kind(below), "column"))
+        else:
+            for col in range(h.col - 1, self.context.left - 1, -1):
+                pos = self.anchor(h.row, col)
+                if pos.kind == "empty":
+                    continue
+                if pos.kind == "unread":
+                    result.append(Evidence(pos, "unread", "group", "unread_path"))
+                elif pos.location.merge and self.kind(pos) in _DECLARATIONS:
+                    result.append(Evidence(pos, self.kind(pos), "group"))
+                break
         if self.kind(label) == "compound":
             result.append(Evidence(label, "compound", "row"))
         for unit in owner.units:
             loc = unit.location
             if any(e.position.location == loc for e in result):
                 continue
-            if not vertical and loc.row != owner.label.row:
+            if (
+                not vertical
+                and loc.row != owner.label.row
+                and not (
+                    loc.merge
+                    and _Area.parse(loc.merge).contains(owner.label.row, loc.col)
+                    and loc.col < self.first[owner.block_id, h.row]
+                )
+            ):
                 continue
             pos = self.anchor(loc.row, loc.col)
             original = self.anchor(owner.label.row, owner.label.col)
@@ -417,9 +493,13 @@ class _Window:
         primary = self.anchor(owner.label.row, owner.label.col)
         vertical = _vertical(loc, owner)
         labels, label_issue = self.labels(owner, vertical)
+        if axis and (local := self.local_labels.get((loc, axis.header, owner.label))):
+            labels, label_issue = (local,), None
         label = labels[-1] if labels else primary
         evidence = self.evidence(owner, vertical, label)
         reasons = [e.limitation for e in evidence if e.limitation]
+        if owner not in pos.owners:
+            reasons.append("physical_header")
         if label_issue:
             reasons.append(label_issue)
         if labels:
@@ -435,11 +515,15 @@ class _Window:
         row_role = "data" if labels else self.kind(primary)
         if not labels and not label_issue:
             reasons.append("unread_label" if row_role == "unread" else "no_label")
-        if axis and axis.role in _FIELDS:
-            row_role = "code" if axis.role == "index" else axis.role
+        series_field = field(primary) if vertical else None
+        axis_role = series_field if series_field in _FIELDS else axis.role if axis else None
+        if axis_role in _FIELDS:
+            row_role = "code" if axis_role == "index" else axis_role
         expected = (
             axis is not None
-            and axis.role not in _FIELDS
+            and axis_role not in _FIELDS
+            and loc not in self.headings
+            and pos not in labels
             and (vertical or loc.row > axis.header.row)
             and row_role not in _COMMENTARY | {"header", "declaration"}
         )
@@ -447,11 +531,11 @@ class _Window:
         role = kind
         if kind == "unread":
             reasons.append("unread_position")
-        elif pos.axes:
+        elif pos.axes or (loc in self.headings and kind == "number"):
             role = "header"
         elif pos in labels:
             role = "label"
-        elif axis and axis.role in _FIELDS:
+        elif axis_role in _FIELDS:
             role = row_role
         elif row_role in _COMMENTARY:
             role = row_role
@@ -477,7 +561,7 @@ class _Window:
         for row, col in self.context.coordinates():
             pos = self.get(row, col)
             loc = pos.location
-            candidates = tuple(self.candidate(pos, owner) for owner in pos.owners)
+            candidates = tuple(self.candidate(pos, owner) for owner in self.owners(pos))
             for claim in candidates:
                 owner = claim.source
                 if owner.axis and claim.expected:
@@ -494,7 +578,7 @@ class _Window:
                 loc in self.headings and self.kind(pos) in {"text", "number", "date", "empty"}
             ):
                 role = "header"
-            elif loc in self.label_sites and not candidates:
+            elif loc in self.label_sites and not any(c.source.axis for c in candidates):
                 role = "label"
             elif roles:
                 role = next(iter(roles)) if len(roles) == 1 else "ambiguous"
@@ -523,7 +607,18 @@ class _Window:
                 )
             )
         blocks.sort(key=lambda b: (b.headers[0].row, b.headers[0].col, b.axis_id))
-        return BlockRoles(tuple(cells), tuple(blocks), tuple(unread), area)
+        # Caption evidence can be discovered by a later row in the window.
+        return BlockRoles(
+            tuple(
+                CellRole(c.position, "quote", c.candidates, c.headers)
+                if c.position.location in self.quotes
+                else c
+                for c in cells
+            ),
+            tuple(blocks),
+            tuple(unread),
+            area,
+        )
 
 
 def scan_block_roles(

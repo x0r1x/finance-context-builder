@@ -21,6 +21,12 @@ _DENIAL = re.compile(
     r"\b(?:не|нет|без|исключая|not|no|without|excluding|excluded|never)\b|n['’]t\b",
     re.I,
 )
+# An exclusion can qualify the basis of a monetary line, not its existence.
+_TAX = re.compile(
+    r"\b(?:без(?: уч[её]та)?|за вычетом|исключая) (?:ндс|налога на добавленную стоимость)\b"
+    r"|\b(?:excluding|without|excl\.?|net of) (?:vat|sales tax)\b",
+    re.I,
+)
 _QUOTE = re.compile(
     r"\b(?:курс(?:а|ы|у|ом|ов)?|котировк\w*|обменный курс|fx|exchange rates?|"
     r"currency rates?|quotes?|quotation)\b",
@@ -36,8 +42,12 @@ def field(position: Position) -> str | None:
     role = _caption_role(caption)
     if role:
         return role
+    if caption.casefold() in {"номер", "порядковый номер", "number", "id"}:
+        return "index"
     if caption.casefold() == "description":
         return "label"
+    if caption.casefold() in {"footnote", "footnotes", "сноски"}:
+        return "note"
     if _NOTE.match(caption) or caption.casefold() in {"комм", "комм.", "сноска"}:
         return "note"
     if _QUOTE.search(caption):
@@ -64,7 +74,7 @@ def text_role(position: Position) -> str:
         return "empty_text"
     if _CODE.fullmatch(text):
         return "code"
-    if _DENIAL.search(text):
+    if _DENIAL.search(_TAX.sub("", text)):
         return "negation"
     if _NOTE.match(text):
         return "note"
