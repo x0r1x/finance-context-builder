@@ -306,7 +306,17 @@ def _load_sst(zf: zipfile.ZipFile, wb_rels: dict[str, Rel]) -> list[str]:
 
 
 def _shared_text(el: etree._Element) -> str:
-    return "".join(node.text or "" for node in iter_local(el, "t"))
+    """Read visible text in si/is order, excluding phonetic annotations (rPh)."""
+    namespace = etree.QName(el).namespace
+    prefix = f"{{{namespace}}}" if namespace else ""
+    text, run = prefix + "t", prefix + "r"
+    parts = []
+    for child in el:
+        if child.tag == text:
+            parts.append(child.text or "")
+        elif child.tag == run:
+            parts.extend(node.text or "" for node in child if node.tag == text)
+    return "".join(parts)
 
 
 def _load_styles(
@@ -740,8 +750,7 @@ def _cached_value(cell_el: etree._Element, sst: list[str]) -> str | None:
         is_el = find_child(cell_el, "is")
         if is_el is None:
             return None
-        text = "".join(node.text or "" for node in iter_local(is_el, "t"))
-        return text or None
+        return _shared_text(is_el) or None
     v_el = find_child(cell_el, "v")
     if v_el is None:
         return None
