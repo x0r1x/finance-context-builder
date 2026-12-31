@@ -8,7 +8,7 @@ from finance_context.layout.block_roles_text import field, text_role
 from finance_context.layout.cell_index import AxisSlot, Candidate, Position
 
 
-def _year(pos: Position) -> str | None:
+def year(pos: Position) -> str | None:
     value = (pos.cached_value or "").strip()
     if (
         pos.kind in {"number", "text"}
@@ -20,8 +20,22 @@ def _year(pos: Position) -> str | None:
     return None
 
 
+def _missing_last(ruler: list[Position]) -> bool:
+    years = [year(p) for p in ruler]
+    if None in years or years[0] not in years[1:]:
+        return False
+    width = years.index(years[0], 1)
+    return width > 1 and (len(years) + 1) % width == 0 and years[width:] == years[:-width]
+
+
+def _series(pos: Position, vertical: bool) -> bool:
+    return text_role(pos) in {"text", "compound", "mention"} or (
+        vertical and field(pos) in {"index", "note", "unit"}
+    )
+
+
 def proposals(positions: dict[tuple[int, int], Position]):
-    """Walk from explicit corners in either direction, never from the requested slots.
+    """Walk from physical rulers in either direction, never from the requested slots.
 
     Only propose under actual headers. A blank, unread or date-formatted cell
     cannot supply a year. Keep every B05 pointer unchanged, even if the layout
@@ -34,34 +48,56 @@ def proposals(positions: dict[tuple[int, int], Position]):
             return positions.get((slot, line) if vertical else (line, slot))
 
         for (row, col), corner in positions.items():
-            if corner.kind != "text":
+            if corner.kind not in {"text", "empty"} or year(corner):
                 continue
             line, stub = (col, row) if vertical else (row, col)
-            if field(corner) != "label" and (corner.cached_value or "").strip().casefold() not in {
+            first_header = point(line, stub + 1)
+            if not first_header or not year(first_header):
+                continue
+            ruler = []
+            while header := point(line, stub + 1 + len(ruler)):
+                if not year(header):
+                    if header.kind != "unread":
+                        break
+                    after = point(line, stub + 2 + len(ruler))
+                    if not after or not year(after):
+                        # A hidden last slot of a repeated ruler can be
+                        # proposed without assigning the unread year.
+                        hidden = (
+                            header.location.row_hidden if vertical else header.location.col_hidden
+                        )
+                        if hidden and _missing_last(ruler):
+                            ruler.append(header)
+                        break
+                ruler.append(header)
+            years = [year(h) for h in ruler]
+            if len(set(years) - {None}) < 2:
+                continue
+            # A repeated run is structural evidence even when the corner
+            # is blank or has an unfamiliar caption. Stop at a blank header.
+            explicit = field(corner) == "label" or (
+                corner.cached_value or ""
+            ).strip().casefold() in {
                 "year",
                 "years",
                 "period",
                 "год",
                 "годы",
                 "период",
-            }:
-                continue
-            ruler = []
-            while header := point(line, stub + 1 + len(ruler)):
-                if not _year(header):
-                    # A hole inside a confirmed band is still a physical
-                    # position. No extrapolation beyond an unread edge.
-                    after = point(line, stub + 2 + len(ruler))
-                    if not (ruler and header.kind == "unread" and after and _year(after)):
-                        break
-                ruler.append(header)
-            if len({_year(h) for h in ruler} - {None}) < 2:
+            }
+            if not explicit and not any(
+                years[i : i + 2] == years[:2] for i in range(2, len(years) - 1)
+            ):
                 continue
             first = ruler[0].location
             group = f"{first.sheet}!physical:{first.addr}:{'v' if vertical else 'h'}"
             data = line + 1
             while label := point(data, stub):
-                if text_role(label) not in {"text", "compound", "mention"}:
+                if not _series(label, vertical) and text_role(label) not in {
+                    "note",
+                    "negation",
+                    "quote",
+                }:
                     break
                 band = [point(data, stub + i + 1) for i in range(len(ruler))]
                 if any(p.axes for p in band):
@@ -79,15 +115,17 @@ def proposals(positions: dict[tuple[int, int], Position]):
                 start = first
                 for header, cell in zip(ruler, band, strict=True):
                     loc = header.location
-                    if loc != first and _year(header) == _year(ruler[0]):
+                    if loc != first and year(header) == year(ruler[0]):
                         start = loc
-                        local = cell if text_role(cell) in {"text", "compound", "mention"} else None
+                        # The first position may introduce a local series.
+                        # An unread position cannot prove a shared stub.
+                        local = cell if cell.kind == "unread" or _series(cell, vertical) else None
                     if local is not None:
                         labels[cell.location, loc, label.location] = local
                     axis = AxisSlot(
                         f"{group}:{start.addr}",
                         loc,
-                        _year(header),
+                        year(header),
                         loc.col_hidden or loc.row_hidden,
                         "period",
                     )

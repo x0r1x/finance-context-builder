@@ -15,12 +15,12 @@ extent of a caption. Only a later measure stage can validate its meaning.
 from __future__ import annotations
 
 from collections import defaultdict
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from typing import Literal
 
 from finance_context.excel.a1 import format_addr, in_grid, parse_addr
 from finance_context.layout.block_roles_text import field, named, text_role
-from finance_context.layout.block_roles_window import proposals
+from finance_context.layout.block_roles_window import proposals, year
 from finance_context.layout.cell_index import (
     AxisSlot,
     Candidate,
@@ -186,11 +186,17 @@ class _Window:
         self.headings = set()
         body = defaultdict(set)
         extents = defaultdict(set)
-        self.quotes = set()
+        self.caption_roles = {}
+        self.caption_checks = {}
+        self.caption_sources = defaultdict(set)
+        self.corners = defaultdict(set)
         self.positions = {(r, c): index.at(format_addr(c, r)) for r, c in context.coordinates()}
         self.proposed, self.local_labels, refined = proposals(self.positions)
         for row, col in context.coordinates():
             pos = self.get(row, col)
+            for owner in pos.owners:
+                for unit in owner.units:
+                    self.caption_sources[owner.block_id].add(unit.location)
             for owner in self.owners(pos):
                 if not (axis := owner.axis):
                     continue
@@ -203,7 +209,7 @@ class _Window:
                 else:
                     self.header_rows[owner.block_id].add(h.row)
                     key = owner.block_id, h.row
-                    extents[key].add(h.col)
+                    extents[key].update((h.col, owner.label.col))
                     self.first[key] = min(col, self.first.get(key, col))
                     if row > h.row:
                         self.stops[col].add(row)
@@ -212,6 +218,15 @@ class _Window:
                         self.headings.add(self.get(h.row, owner.label.col).location)
         # Even an empty table has a ruler. Its physical headers form a barrier.
         for pos in tuple(self.positions.values()):
+            # A one-period table may lack a Layout axis. Its corner and
+            # first year still separate a following table from its title.
+            loc = pos.location
+            if pos.kind == "text" and field(pos) == "label" and loc.col < context.right:
+                right = self.get(loc.row, loc.col + 1)
+                if year(right):
+                    self.corners[loc.row].add(loc.col)
+                    self.stops[loc.col].add(loc.row)
+                    self.stops[loc.col + 1].add(loc.row)
             for axis in pos.axes:
                 # A parameter field superseded by the physical ruler is not
                 # a preceding table. Its original caption remains evidence.
@@ -315,7 +330,14 @@ class _Window:
             return (), "unread_label"
         explicit, possible = {}, {}
         gap = False
-        for col in range(min(loc.col, self.context.left), first):
+        left = min(loc.col, self.context.left)
+        # Missing records beyond a verified separator cannot compete
+        # with a local, explicitly named label field.
+        if loc.col > left and field(self.anchor(header, loc.col)) == "label":
+            margin = (self.get(r, loc.col - 1) for r in (header, loc.row))
+            if all(p.kind == "empty" and not p.location.merge for p in margin):
+                left = loc.col
+        for col in range(left, first):
             cell = self.anchor(loc.row, col)
             hint = self.anchor(header, col)
             if cell.owners and all(x.block_id != owner.block_id for x in cell.owners):
@@ -348,22 +370,53 @@ class _Window:
         (label,) = choices.values()
         return (label,), "label_pointer_disagrees" if label != primary else None
 
-    def _quote_context(self, pos: Position) -> str | None:
+    def _quote_context(self, pos: Position, block_id: str) -> str | None:
         # A bare currency next to a rate is part of the quotation. Do not
         # reinterpret a named declaration or a neighbouring group's title.
         if self.kind(pos) != "declaration" or named(pos):
             return None
-        incomplete = False
-        loc = pos.location
+        key = pos.location, block_id
+        if key not in self.caption_checks:
+            self.caption_checks[key] = self._inspect_caption(*key)
+        return self.caption_checks[key]
+
+    def _inspect_caption(self, loc: Location, block_id: str) -> str | None:
         right = _Area.parse(loc.merge).right if loc.merge else loc.col
-        for c in (loc.col - 1, right + 1):
-            if self.context.contains(loc.row, c):
-                adjacent = self.anchor(loc.row, c)
-                incomplete |= adjacent.kind == "unread" and not loc.merge
-                if (self.kind(adjacent) == "quote" and not adjacent.location.merge) or (
-                    adjacent.kind in {"number", "zero"} and not adjacent.axes
+        incomplete = False
+        open_edge = False
+        group = False
+        for side in (
+            range(loc.col - 1, self.context.left - 1, -1),
+            range(right + 1, self.context.right + 1),
+        ):
+            for col in side:
+                near = self.anchor(loc.row, col)
+                if near.location.merge or near.axes:
+                    group = True
+                    break
+                if near.kind == "empty":
+                    continue
+                kind = self.kind(near)
+                if kind == "declaration" and not named(near):
+                    continue
+                if kind == "unread":
+                    incomplete = True
+                elif kind == "note":
+                    return "note_on_path"
+                elif kind == "quote" or (
+                    kind in {"number", "zero"} and not any(c.axis for c in near.owners)
                 ):
                     return "quote_on_path"
+                break
+            else:
+                if in_grid(side.stop, loc.row) and self.get(loc.row, side.stop).kind == "unread":
+                    open_edge = True
+        # A crop may hide the only marker or rate. A verified source, a
+        # structural stub or an independent heading can close the scope.
+        if open_edge and not group and loc not in self.caption_sources[block_id]:
+            stub = any(c.label == loc and not c.axis for c in self.get(loc.row, loc.col).owners)
+            if not stub and not self.corners.get(loc.row):
+                incomplete = True
         return "unread_path" if incomplete else None
 
     def _above(self, header: Location, stub: int, block_id: str):
@@ -390,17 +443,29 @@ class _Window:
                     issue = "unread_path" if kind == "unread" else kind
                     yield Evidence(pos, kind, "block" if c == stub else "column", issue)
                     continue
-                if floor < row < header.row and (issue := self._quote_context(pos)):
-                    if issue == "quote_on_path":
-                        self.quotes.add(loc)
-                        kind = "quote"
+                # A separate ruler can start on the same line to the
+                # right of the caption. It cuts off earlier rows only.
+                beside = (
+                    row == floor
+                    and c == stub
+                    and not loc.merge
+                    and row not in self.stops[stub]
+                    and kind == "declaration"
+                    and any(x > stub for x in self.corners.get(row, ()))
+                )
+                if (floor < row < header.row or beside) and (
+                    issue := self._quote_context(pos, block_id)
+                ):
+                    if issue != "unread_path":
+                        kind = "note" if issue == "note_on_path" else "quote"
+                        self.caption_roles[loc] = kind
                     yield Evidence(pos, kind, "block" if c == stub else "group", issue)
                     blocked.add(c)
                     continue
                 if c == stub and not loc.merge and row < first_header and named(pos):
                     yield Evidence(pos, kind, "report")
                     continue
-                if loc.row <= floor:
+                if loc.row <= floor and not beside:
                     continue
                 if c == col:
                     if kind == "empty" and row < header.row:
@@ -494,7 +559,12 @@ class _Window:
         vertical = _vertical(loc, owner)
         labels, label_issue = self.labels(owner, vertical)
         if axis and (local := self.local_labels.get((loc, axis.header, owner.label))):
-            labels, label_issue = (local,), None
+            owner = replace(owner, label=local.location, units=())
+            primary = local
+            if local.kind == "unread":
+                labels, label_issue = (), "unread_label_path"
+            else:
+                labels, label_issue = (local,), None
         label = labels[-1] if labels else primary
         evidence = self.evidence(owner, vertical, label)
         reasons = [e.limitation for e in evidence if e.limitation]
@@ -610,8 +680,8 @@ class _Window:
         # Caption evidence can be discovered by a later row in the window.
         return BlockRoles(
             tuple(
-                CellRole(c.position, "quote", c.candidates, c.headers)
-                if c.position.location in self.quotes
+                replace(c, role=self.caption_roles[c.position.location])
+                if c.position.location in self.caption_roles
                 else c
                 for c in cells
             ),

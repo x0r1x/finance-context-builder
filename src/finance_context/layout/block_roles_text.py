@@ -17,6 +17,7 @@ _NOTE = re.compile(
     r"notes?|memo|comments?|for (?:reference|information)|reference only|fyi)\b",
     re.I,
 )
+_FOOTNOTE = re.compile(r"^(?:примечани[ея]|сноск[аи]|footnotes?)\b", re.I)
 _DENIAL = re.compile(
     r"\b(?:не|нет|без|исключая|not|no|without|excluding|excluded|never)\b|n['’]t\b",
     re.I,
@@ -24,7 +25,8 @@ _DENIAL = re.compile(
 # An exclusion can qualify the basis of a monetary line, not its existence.
 _TAX = re.compile(
     r"\b(?:без(?: уч[её]та)?|за вычетом|исключая) (?:ндс|налога на добавленную стоимость)\b"
-    r"|\b(?:excluding|without|excl\.?|net of) (?:vat|sales tax)\b",
+    r"|\bне облагаем(?:ая|ые|ый|ое|ых|ой|ую|ого|ым) (?:ндс|налогом на добавленную стоимость)\b"
+    r"|\b(?:excluding|without|excl\.?|net of|not subject to) (?:vat|sales tax)\b",
     re.I,
 )
 _QUOTE = re.compile(
@@ -42,11 +44,19 @@ def field(position: Position) -> str | None:
     role = _caption_role(caption)
     if role:
         return role
-    if caption.casefold() in {"номер", "порядковый номер", "number", "id"}:
+    if caption.casefold() in {
+        "номер",
+        "порядковый номер",
+        "номер строки",
+        "№ строки",
+        "number",
+        "line number",
+        "id",
+    }:
         return "index"
     if caption.casefold() == "description":
         return "label"
-    if caption.casefold() in {"footnote", "footnotes", "сноски"}:
+    if _FOOTNOTE.match(caption):
         return "note"
     if _NOTE.match(caption) or caption.casefold() in {"комм", "комм.", "сноска"}:
         return "note"
@@ -74,6 +84,8 @@ def text_role(position: Position) -> str:
         return "empty_text"
     if _CODE.fullmatch(text):
         return "code"
+    if _FOOTNOTE.match(text):
+        return "note"
     if _DENIAL.search(_TAX.sub("", text)):
         return "negation"
     if _NOTE.match(text):
