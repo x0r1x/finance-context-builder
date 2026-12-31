@@ -142,19 +142,29 @@ _UNIT_NUMBER = rf"(?<!\w){_NUMBER}(?<![.,])"
 # citation in another box. A caption year or an isolated number isn't one.
 _QUANTITY = re.compile(
     rf"{_UNIT_NUMBER}\s*(?:(?:тыс|млн|млрд)\.?\s*)?"
-    r"(?:[kmgt]?w(?:[·⋅* ]?h)?|[кмгт]?вт(?:[·⋅* ]?ч)?|руб\.?|шт\.?|т|м|pieces|"
+    r"(?:[kmgt]?j|[кмгт]?дж|[kmgt]?w(?:[·⋅* ]?h)?|[кмгт]?вт(?:[·⋅* ]?ч)?|руб\.?|шт\.?|т|м|pieces|"
     r"usd|eur|gbp|rub|chf|[$€₽£])(?!\w)",
     re.I,
 )
 # With a citation, accept arbitrary unit symbols and ratios as evidence of
 # another claim. Do not need to resolve the unit or trust the published unit.
-_SYMBOL = r"(?:[^\W\d_]+[²³23]?\.?|[€$£₽%])"
+_SYMBOL = r"(?:[^\W\d_][^\W_]*\.?|[€$£₽%])"
 _CITED_QUANTITY = re.compile(
     rf"{_UNIT_NUMBER}\s*(?:(?:тыс|млн|млрд|million|billion)\.?\s+)?"
-    rf"{_SYMBOL}(?:(?:\s*[/·⋅*]\s*|\s+per\s+){_SYMBOL})*$",
+    # Allow a qualified numerator (kg CO2e/kWh) without treating a pair of
+    # ordinary words after a year as a compound measure.
+    rf"{_SYMBOL}(?:\s+{_SYMBOL}(?=\s*[/·⋅*]))?"
+    rf"(?:(?:\s*[/·⋅*]\s*|\s+(?:per|на)\s+){_SYMBOL})*$",
     re.I,
 )
 _YEAR_CAPTION = re.compile(r"\d{4}\s+(?:г\.?|год(?:а|у|ом)?|year)", re.I)
+# A year needs an explicit calendar cue. A four-digit amount with a citation
+# is still evidence, even if it could also denote a year.
+_YEAR_PREFIX = re.compile(
+    r"\b(?:за|на|в|год|период|обзор|отч[её]т|данные|сводка|"
+    r"for|in|year|report|overview|summary|fy)"
+    r"[\s:]+[12]\d{3}$", re.I,
+)
 _LITERAL_EXAMPLE = re.compile(r"<([a-z][\w-]*)\b[^>]*>.*?</\1\s*>", re.I)
 
 
@@ -168,9 +178,15 @@ def orphan(line):
     # Allow captions and address mentions. A value with its citation is another fact,
     # even after a label or inside a raw HTML block without Markdown source positions.
     for address in _ADDRESS.finditer(line):
-        before = line[:address.start()].rstrip(" :=—|")
+        # Strip separators only at the citation boundary, after DOM projection.
+        # Decimal punctuation and operators inside a unit remain significant.
+        before = line[:address.start()].rstrip().rstrip(" :=—|,.;")
         after = line[address.end():].lstrip(" :=—|")
-        if _AMOUNT.match(after) or any(m.end() == len(before) for m in _AMOUNT.finditer(before)):
+        if _AMOUNT.match(after):
+            return True
+        if _YEAR_PREFIX.search(before):
+            continue
+        if any(m.end() == len(before) for m in _AMOUNT.finditer(before)):
             return True
         measured = _CITED_QUANTITY.search(before)
         if measured and not _YEAR_CAPTION.fullmatch(measured[0]):

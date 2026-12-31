@@ -154,6 +154,19 @@ def test_cited_quantity_outside_the_table(copies, layer):
         (f'<span hidden style="display:block grid">876 MWh {cite}</span>', False),
         (f"876 MWh {cite}", False),
         (f"94 кг {cite}", False),
+        (f"876 GJ, {cite}", False),
+        (f"<b>876</b> <i>GJ</i>, {cite}", False),
+        (f"37,5 ГДж / м³, {cite}", False),
+        (f"37 GJ per tonne, {cite}", False),
+        (f"37,5 кг CO₂/т, {cite}", False),
+        (f"37.5 kg CO2e/kWh, {cite}", False),
+        (f"37 ящ. на смену, {cite}", False),
+        (f"<b>Summary 2048.</b> {cite}", True),
+        (f"Report for <b>2048</b>. {cite}", True),
+        (f"<i>Обзор за</i> 2037. {cite}", True),
+        (f"Обзор за 2037 год. {cite}", True),
+        (f"2037 GJ, {cite}", False),
+        (f"2048 {cite}", False),
         (f"3.25 GJ {cite}", False),
         (f"76 ящ./смену {cite}", False),
         (f"План на 2026 год {cite}", True),
@@ -292,4 +305,33 @@ def test_projection_collections_fail_at_their_boundary(copies):
         book = deepcopy(copies)
         book.limited[field] = wrong
         with pytest.raises(AssertionError, match="Observations"):
+            check_complete(book)
+
+
+@pytest.mark.parametrize("flag", [False, True])
+def test_catalog_formula_flag_is_boolean(copies, flag):
+    book = deepcopy(copies)
+    row = next(r for r in book.catalog["rows"] if r["has_formula"] is flag)
+    row["has_formula"] = int(flag)
+    with pytest.raises(AssertionError, match="has_formula"):
+        check_complete(book)
+
+
+def test_catalog_and_graph_metadata(copies):
+    check_complete(copies)
+    for key, value in (
+        ("label_path", {}), ("label_path", [False]), ("label_path", ["foreign"]),
+        ("offset", False), ("contract", []), ("artifacts", []),
+        ("edges", "ir/edges.parquet"), ("cell_edges", 0),
+    ):
+        book = deepcopy(copies)
+        target = {
+            "label_path": book.catalog["rows"][0],
+            "offset": book.catalog,
+            "edges": book.graph["contract"],
+            "cell_edges": book.graph["artifacts"],
+        }.get(key, book.graph)
+        assert key in target
+        target[key] = value
+        with pytest.raises(AssertionError, match=key):
             check_complete(book)

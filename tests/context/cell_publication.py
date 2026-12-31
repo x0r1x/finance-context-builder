@@ -9,7 +9,7 @@ from pathlib import Path
 
 import pyarrow.parquet as pq
 from fastapi.testclient import TestClient
-from tests.context.cell_dependencies import trace_nodes
+from tests.context.cell_dependencies import records, trace_nodes
 from tests.context.cell_expression import parse, same_tree
 from tests.context.cell_oracle import Expectations, sample
 
@@ -89,6 +89,25 @@ class Publication:
             )
 
 
+def catalog_rows(doc):
+    """The fixture requests the whole catalog without filters or pagination."""
+    assert type(doc) is dict, "catalog object"
+    assert doc.get("schema_version") == "catalog-2", "catalog schema_version"
+    assert same_tree(0, doc.get("offset")), "catalog offset"
+    assert "limit" in doc and doc["limit"] is None, "catalog limit"
+    rows = records(doc.get("rows"), "catalog rows")
+    assert same_tree(len(rows), doc.get("total")), "catalog total"
+    for row in rows:
+        assert type(row.get("row_key")) is str and row["row_key"], "catalog row_key"
+        assert type(row.get("has_formula")) is bool, ("catalog has_formula", row["row_key"])
+        records(row.get("label_path"), "catalog label_path", str)
+        records(row.get("axis_ids"), "catalog axis_ids", str)
+    for axis in records(doc.get("axes"), "catalog axes"):
+        assert type(axis.get("id")) is str and axis["id"], "catalog axis id"
+        records(axis.get("periods"), "catalog periods")
+    return rows
+
+
 def observation_batches(get, keys, expected):
     # No offset. Bound each query even for different widths or a single very long row.
     width = max(len(p.axis.columns) for p in expected)
@@ -160,7 +179,7 @@ def publish(
         assert markdown.content == (dest / "context/context.md").read_bytes()
         catalog = get("catalog")
         # Use opaque keys only as selectors. Expectations predate the pipeline run.
-        keys = [r["row_key"] for r in catalog["rows"]]
+        keys = [r["row_key"] for r in catalog_rows(catalog)]
 
         def observations(**params):
             response = client.get(f"/v1/context-jobs/{job}/observations", params=params)

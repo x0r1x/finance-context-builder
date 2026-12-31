@@ -14,7 +14,7 @@ from tests.context.cell_document import markdown_tables as markdown_tables
 from tests.context.cell_expression import parse, same_tree
 from tests.context.cell_oracle import Axis, Point, column, row_formula, row_pattern
 from tests.context.cell_physics import check_storage
-from tests.context.cell_publication import Publication
+from tests.context.cell_publication import Publication, catalog_rows
 
 from finance_context.models.context import ContextDocument
 from finance_context.render.markdown import render_markdown
@@ -399,7 +399,11 @@ def check_row(points, axis_id, layout, row, catalog):
     p = points[0]
     m = p.measure
     assert row["sheet"] == catalog["sheet"] == p.axis.sheet
-    assert catalog["has_formula"] == any(x.formula is not None for x in points)
+    assert catalog["has_formula"] is any(x.formula is not None for x in points), (
+        "catalog has_formula", p.axis.sheet, p.row,
+    )
+    path = records(row.get("label_path"), "Context label_path", str)
+    assert catalog["label_path"] == path, ("catalog label_path", p.axis.sheet, p.row)
     assert catalog["axis_ids"] == [axis_id]
     for item in (layout, row, catalog):
         assert (item["label"], item["kind"]) == (p.label, "fact"), (p.axis, p.row)
@@ -407,7 +411,7 @@ def check_row(points, axis_id, layout, row, catalog):
     assert catalog["hints"] == hints, p
     assert row["unit"] == m.kind, p
     assert row["hints"] == dict(hints, unit_per=m.per), p
-    assert row["scale_factor"] == m.factor, p
+    assert same_tree(m.factor, row["scale_factor"]), ("Context scale_factor", p)
     assert len(row["series"]) == 1
     series = row["series"][0]
     assert series["axis_id"] == axis_id
@@ -459,13 +463,12 @@ def check_projections(book: Publication):
     grouped: dict[tuple[Axis, int], list[Point]] = defaultdict(list)
     for point in book.expected:
         grouped[point.axis, point.row].append(point)
+    catalog = unique(catalog_rows(book.catalog), lambda r: r["row_key"])
     ids = check_axes(book, {axis for axis, _ in grouped})
     layout, rows = check_blocks(book, ids)
     assert rows.keys() == layout.keys() == grouped.keys()
     owners = {key: row["row_key"] for key, row in rows.items()}
     assert all(owners.values()) and len(set(owners.values())) == len(owners)
-    catalog = unique(book.catalog["rows"], lambda r: r["row_key"])
-    assert book.catalog["total"] == len(owners)
     assert catalog.keys() == set(owners.values())
     issues = []
     missing_units = set()

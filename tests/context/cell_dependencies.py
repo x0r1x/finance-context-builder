@@ -156,6 +156,23 @@ def check_totals(book, edges):
                 expected,
                 data[field],
             )
+    # The physical edge table and the operand table differ for repeated references.
+    # Check the published pointers independently of the files read by the oracle.
+    contract = {
+        "source_of_truth": "parquet",
+        "edges": "ir/cell_edges.parquet",
+        "formulas": "ir/cells.parquet",
+    }
+    artifacts = {
+        "cells": "ir/cells.parquet",
+        "edges": "ir/edges.parquet",
+        "cell_edges": "ir/cell_edges.parquet",
+        "graph_edges": "graph/edges.parquet",
+        "index": "graph/index.parquet",
+    }
+    for name, expected in (("contract", contract), ("artifacts", artifacts)):
+        actual = graph.get(name)
+        assert same_tree(expected, actual), ("graph", name, expected, actual)
     assert same_tree(dict(kinds), graph["kinds"]), ("graph kinds", kinds, graph["kinds"])
     for name, empty in (("cycles", []), ("dangling_classes", {}), ("circularity_hints", [])):
         assert same_tree(empty, graph[name]), ("graph", name, graph[name])
