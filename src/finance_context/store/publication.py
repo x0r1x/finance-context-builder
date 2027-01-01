@@ -269,6 +269,8 @@ def _legacy_owner(part: FileSnapshot, *, summary: bool = False) -> str | None:
             if type(count) is not int or count < 0:
                 return ""
     if part.path.name == "context.json":
+        if not _direct_values(data):
+            return ""
         data = data.get("meta")
         if not isinstance(data, dict):
             return ""
@@ -428,9 +430,9 @@ def _unversioned_report(
             return None
         if str(fields.get("source_filename")).lower().endswith(".xls"):
             return None
-    if context.identity and not _direct_values(report):
-        return None
-    return LegacySources(False, (record, context))
+    # A raw trace can reselect IR after the context disappears. Validate the
+    # document at the point of use instead of pinning it to the whole request.
+    return LegacySources(False, (record,))
 
 
 def legacy_sources(dest: Path, book: Path) -> LegacySources | None:
@@ -510,6 +512,8 @@ def _legacy_documents(
             # During legacy invalidation a direct trace can still use the
             # raw edges. There is no document or label to resolve in this case.
             return meta.get("job_id") == dest.name and not any(p.identity for p in parts)
+        if any(p.path == context.path and p != context for p in parts):
+            return False
         if not context.identity or _legacy_owner(context) != dest.name:
             return False
         owner = _legacy_owner(graph, summary=summary) if graph.identity else None
