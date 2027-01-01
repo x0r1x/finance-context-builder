@@ -5,6 +5,7 @@ from __future__ import annotations
 import logging
 import re
 from collections.abc import Callable
+from pathlib import Path
 from typing import Protocol, TypeVar
 from urllib.parse import urlsplit
 
@@ -63,6 +64,8 @@ class JobQueue(Protocol):
     def enqueue(self, payload: dict[str, object]) -> str: ...
 
     def status(self, rq_id: str) -> str | None: ...
+
+    def previous_generation(self, session: str, job_id: str) -> int: ...
 
     def session_inflight(self, session_id: str) -> int: ...
 
@@ -194,6 +197,31 @@ class RQJobQueue:
             return str(current.value)
 
         return self._guard(_status)
+
+    def previous_generation(self, session: str, job_id: str) -> int:
+        """Read the actual RQ payload before deleting or replacing a finished job."""
+        rq_id = rq_job_id(session, job_id)
+
+        def previous() -> int:
+            try:
+                job = Job.fetch(rq_id, connection=self._redis, serializer=self._serializer)
+            except NoSuchJobError:
+                return 0
+            args = job.args
+            payload = args[0] if len(args) == 1 and isinstance(args[0], dict) else {}
+            generation = payload.get("generation")
+            root = payload.get("data_dir")
+            if (
+                job.origin != self._queue.name or job.func_name != _EXECUTE
+                or payload.get("session_id") != session or payload.get("job_id") != job_id
+                or not isinstance(root, str) or not root
+                or Path(root).resolve() != self._settings.data_dir.resolve()
+                or type(generation) is not int or generation < 1
+            ):
+                raise QueueUnavailable("cannot confirm previous session job")
+            return generation
+
+        return self._guard(previous)
 
     def session_inflight(self, session_id: str) -> int:
         def _count() -> int:

@@ -16,6 +16,7 @@ from finance_context.adapters.disk_store import DiskStore
 from finance_context.api.errors import ApiError
 from finance_context.api.routes.jobs import _accept_upload, _queue_lost, _read_job
 from finance_context.api.state import AppContext
+from finance_context.app.operation import reserve
 from finance_context.app.pipeline import Pipeline
 from finance_context.app.publisher import publisher_fingerprint
 from finance_context.jobqueue.spawn import HORSE_FILE, HORSE_LOCK, horse_owner_alive
@@ -47,6 +48,9 @@ class _Queue:
     def enqueue(self, _payload: dict) -> None:
         self.enqueued += 1
 
+    def previous_generation(self, _session: str, _job_id: str) -> int:
+        return 0
+
     def session_inflight(self, _session: str) -> int:
         return 0
 
@@ -74,6 +78,7 @@ def _meta(ctx: AppContext, **fields: object) -> Path:
     dest.mkdir(parents=True, exist_ok=True)
     body = {"job_id": _JOB, "status": "running", "stage": "parse", "generation": 1}
     body.update(fields)
+    body["operation"] = reserve(dest, body["generation"])
     (dest / "meta" / "meta.json").parent.mkdir(parents=True, exist_ok=True)
     (dest / "meta" / "meta.json").write_text(json.dumps(body), encoding="utf-8")
     return dest

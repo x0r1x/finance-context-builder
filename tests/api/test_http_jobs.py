@@ -24,6 +24,7 @@ from tests.helpers.xlsx import CellSpec, SheetSpec, build_xlsx
 
 from finance_context.api.app import create_app
 from finance_context.app.ids import job_id_for, sha256_bytes
+from finance_context.app.operation import reserve
 from finance_context.app.publisher import publisher_fingerprint
 from finance_context.jobqueue.queue import INFLIGHT_STATUSES
 from finance_context.jobqueue.spawn import run_lock_busy
@@ -413,6 +414,7 @@ def test_dead_queued_job_relaunches(client: TestClient, tmp_path: Path) -> None:
                 "job_id": job_id,
                 "status": "failed",
                 "stage": "failed",
+                "operation": reserve(dest, 1),
                 "error": "process_lost",
                 "generation": 1,
             }

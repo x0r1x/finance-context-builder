@@ -11,6 +11,7 @@ from pathlib import Path
 
 from finance_context.adapters.soffice import SofficeConverter
 from finance_context.app.job_clock import process_mono_start
+from finance_context.app.operation import operation_for
 from finance_context.app.publisher import build_commit, publisher_stamp, stamped_stages
 from finance_context.app.shared_cache import (
     SharedCacheBusy,
@@ -741,6 +742,7 @@ def mark_job_failed(
         failed["status"] = "failed"
         failed["stage"] = "failed"
         failed["error"] = error
+        failed.update(operation_for(dest, generation))
         failed["generation"] = generation
         if detail:
             failed["detail"] = detail
@@ -1008,6 +1010,7 @@ def _write_meta(dest_dir: Path, **fields: object) -> None:
         questions=list(fields.get("questions") or []),  # type: ignore[arg-type]
         error=fields.get("error"),  # type: ignore[arg-type]
     ).model_dump(mode="json")
+    meta.update(operation_for(dest_dir, generation))
     meta["generation"] = generation
     meta["publisher"] = publisher_stamp()
     meta["stages"] = stamped_stages()

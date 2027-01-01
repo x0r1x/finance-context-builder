@@ -11,6 +11,7 @@ from redis.exceptions import RedisError
 from rq import Retry, get_current_job
 from rq.job import Job
 
+from finance_context.app.operation import binding
 from finance_context.app.pipeline import mark_job_failed
 from finance_context.jobqueue.parents import HORSE_ENV, arm_horse_death
 from finance_context.jobqueue.progress import emit_progress
@@ -63,6 +64,14 @@ def execute_job(payload: dict[str, object]) -> Retry | None:
     job_id = str(payload["job_id"])
     data_dir = str(payload["data_dir"])
     generation = int(payload["generation"])  # type: ignore[arg-type]
+    dest = session_job_dir(Path(data_dir), job_id, session_id)
+    if "operation" in payload or (dest / "operation.json").exists():
+        record = binding(dest)
+        if (record is None or record["generation"] != generation
+                or record["operation"] != payload.get("operation")):
+            # A delayed retry belongs to a different run. It must not emit
+            # progress or touch the files of its successor.
+            return None
     current = get_current_job()
     oom_before = cgroup_oom_kill_count()
     if current is not None:
@@ -94,7 +103,6 @@ def execute_job(payload: dict[str, object]) -> Retry | None:
         stage="running",
         generation=generation,
     )
-    dest = session_job_dir(Path(data_dir), job_id, session_id)
     # The API lives in another container, so a PID check cannot see this horse.
     # The lock is on the shared volume and is held through every return,
     # including an admission retry. A kill drops it; the kernel releases flocks.

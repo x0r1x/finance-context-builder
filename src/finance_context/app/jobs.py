@@ -1,9 +1,10 @@
-"""Session job list. Reads meta.json only."""
+"""Session job list. Use the same operation ownership checks as status and SSE."""
 
 from __future__ import annotations
 
-import json
 from pathlib import Path
+
+from finance_context.app.operation import session_meta
 
 
 def list_session_jobs(
@@ -27,7 +28,7 @@ def list_session_jobs(
             continue
         if resolved != root.joinpath(path.name):
             continue
-        meta = _read_meta(path / "meta" / "meta.json")
+        meta = session_meta(path)
         if meta is None:
             continue
         if status is not None and meta.get("status") != status:
@@ -48,18 +49,6 @@ def list_session_jobs(
         )
     items.sort(key=lambda item: item["job_id"] or "")
     return items
-
-
-def _read_meta(path: Path) -> dict | None:
-    if not path.is_file():
-        return None
-    try:
-        loaded = json.loads(path.read_text(encoding="utf-8"))
-    except (OSError, json.JSONDecodeError):
-        return None
-    if not isinstance(loaded, dict):
-        return None
-    return loaded
 
 
 def _text(value: object) -> str | None:

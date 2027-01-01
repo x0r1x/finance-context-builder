@@ -27,9 +27,10 @@ from finance_context.api.threads import run_blocking
 from finance_context.app.artifacts import clear_downstream_artifacts
 from finance_context.app.ids import job_id_for, sha256_bytes
 from finance_context.app.jobs import list_session_jobs
+from finance_context.app.operation import binding, reserve, session_meta
 from finance_context.app.pipeline import mark_job_failed
 from finance_context.app.publisher import publisher_changed, publisher_matches, stale_from_meta
-from finance_context.app.shared_cache import record_rebuild_stage
+from finance_context.app.shared_cache import REBUILD_FROM
 from finance_context.errors import ContextError
 from finance_context.excel.legacy import XlsConverter, check_legacy_workbook, source_name
 from finance_context.excel.ole2 import is_ole2
@@ -301,17 +302,7 @@ def _digest_job(data: bytes) -> tuple[str, str]:
 
 
 def _load_meta(dest: Path) -> dict | None:
-    # meta.json is published with os.replace, so a reader does not take a flock.
-    meta_path = dest / "meta" / "meta.json"
-    if not meta_path.is_file():
-        return None
-    try:
-        meta = json.loads(meta_path.read_text(encoding="utf-8"))
-    except (OSError, json.JSONDecodeError):
-        return None
-    if not isinstance(meta, dict):
-        return None
-    return meta
+    return session_meta(dest)
 
 
 def _retry_after(ctx: AppContext) -> dict[str, str]:
@@ -343,9 +334,6 @@ def _accept_upload(
     source = shared / source_name(data)
     if not source.exists():
         atomic_write_bytes(source, data)
-    owner_path = dest / "owner.json"
-    if not owner_path.exists():
-        write_json(owner_path, {"content_sha256": digest, "source_filename": filename})
     try:
         early = _inflight_response(ctx, job_id, dest, rebuild=rebuild)
         if early is not None:
@@ -605,8 +593,14 @@ def _enqueue_or_reuse(
         if rebuild or publisher_changed(stored):
             raise _JobStillRunning
         return _dedup(ctx, job_id, dest)
+    record = binding(dest)
+    local = record["generation"] if record else 0
+    queued = queue.previous_generation(settings.session_id, job_id) if status else 0
     ready = _ready_meta(dest)
-    if ready is not None and not rebuild and readable(dest, shared, summary=True):
+    if (
+        ready is not None and not rebuild and queued <= local
+        and readable(dest, shared, summary=True)
+    ):
         log_event(
             _LOGGER,
             logging.INFO,
@@ -622,11 +616,18 @@ def _enqueue_or_reuse(
             "status": ready.get("status"),
             "stage": ready.get("stage"),
         }
+    # A restored report is not an operation ledger. Confirm ownership before
+    # deleting a terminal RQ record, even when the session directory vanished.
+    previous = max(local, queued)
     if status is not None:
+        if queued > local:
+            reserve(dest, previous)
         queue.delete(rq_id)
     if queue.session_inflight(settings.session_id) >= settings.job_queue_max_per_session:
         raise ApiError(429, "too_many_jobs", headers=_retry_after(ctx))
-    generation = max(1, _disk_generation(stored) + 1)
+    generation = previous + 1
+    operation = reserve(dest, generation)
+    write_json(dest / "owner.json", {"content_sha256": digest, "source_filename": filename})
     # Session publications only. Keep meta so the stage map and generation
     # survive. Shared files stay until the child holds shared/books/{job_id}/.lock.
     # A matching publisher leaves that cache alone (stale is None). The session
@@ -636,7 +637,6 @@ def _enqueue_or_reuse(
     stale = "compile" if rebuild else stale_from_meta(stored)
     session_clear = stale if stale is not None else "layout"
     clear_downstream_artifacts(dest, stale_from=session_clear, drop_meta=False)
-    record_rebuild_stage(dest, stale, generation=generation)
     if stale is not None:
         log_event(
             _LOGGER,
@@ -647,8 +647,13 @@ def _enqueue_or_reuse(
             stale_from=stale,
         )
 
-    def stamp(current: dict) -> dict:
-        updated = dict(current)
+    def stamp(_current: dict) -> dict:
+        updated = dict(stored or {})
+        if stale is not None:
+            updated[REBUILD_FROM] = stale
+        else:
+            updated.pop(REBUILD_FROM, None)
+        updated["operation"] = operation
         updated["job_id"] = job_id
         updated["source_filename"] = filename
         updated["content_sha256"] = digest
@@ -664,6 +669,7 @@ def _enqueue_or_reuse(
         "session_id": settings.session_id,
         "job_id": job_id,
         "data_dir": str(settings.data_dir),
+        "operation": operation,
         "generation": generation,
         "source_filename": filename,
     }
@@ -729,13 +735,7 @@ def _queue_lost(ctx: AppContext, job_id: str, dest: Path, meta: dict) -> bool:
 def _ready_meta(dest: Path) -> dict | None:
     if not all((dest / name).is_file() for name in _READY_ARTIFACTS):
         return None
-    meta_path = dest / "meta" / "meta.json"
-    if not meta_path.is_file():
-        return None
-    try:
-        meta = json.loads(meta_path.read_text(encoding="utf-8"))
-    except (OSError, json.JSONDecodeError):
-        return None
+    meta = session_meta(dest)
     if not isinstance(meta, dict) or meta.get("status") in {"queued", "running", None}:
         return None
     if not publisher_matches(meta):

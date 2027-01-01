@@ -8,7 +8,6 @@ import re
 import threading
 from collections.abc import AsyncIterator
 from datetime import UTC, datetime
-from pathlib import Path
 
 from fastapi import APIRouter, Request
 from fastapi.responses import StreamingResponse
@@ -16,6 +15,7 @@ from fastapi.responses import StreamingResponse
 from finance_context.api.errors import ApiError
 from finance_context.api.http import _check_job_id, _ctx, _errors
 from finance_context.api.threads import run_blocking
+from finance_context.app.operation import session_meta
 from finance_context.jobqueue.progress import (
     TERMINAL_EVENTS,
     TERMINAL_STATUSES,
@@ -67,7 +67,7 @@ async def job_events(request: Request, job_id: str) -> StreamingResponse:
     _check_job_id(job_id)
     ctx = _ctx(request)
     dest = ctx.store.dest_dir(job_id)
-    meta = await run_blocking(ctx, _read_meta, dest)
+    meta = await run_blocking(ctx, session_meta, dest)
     if meta is None:
         raise ApiError(404, "not_found")
     try:
@@ -101,21 +101,6 @@ async def job_events(request: Request, job_id: str) -> StreamingResponse:
     )
 
 
-def _read_meta(dest: Path) -> dict | None:
-    if not dest.exists():
-        return None
-    path = dest / "meta" / "meta.json"
-    if not path.is_file():
-        return None
-    try:
-        loaded = json.loads(path.read_text(encoding="utf-8"))
-    except (OSError, json.JSONDecodeError):
-        return None
-    if not isinstance(loaded, dict):
-        return None
-    return loaded
-
-
 async def _stream(
     request: Request,
     job_id: str,
@@ -146,6 +131,8 @@ async def _stream(
                 continue
             for entry_id, fields in rows:
                 last_id = entry_id
+                if _generation(fields.get("generation")) != _generation(meta.get("generation")):
+                    continue
                 event = fields.get("event") or "message"
                 yield _frame(event, _payload(fields), entry_id)
                 if event in TERMINAL_EVENTS or fields.get("status") in TERMINAL_STATUSES:
