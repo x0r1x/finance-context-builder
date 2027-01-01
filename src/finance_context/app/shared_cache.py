@@ -60,6 +60,7 @@ from finance_context.app.publisher import (
 from finance_context.excel.legacy import has_source
 from finance_context.observability import log_event
 from finance_context.store.fs import file_lock, raw_needs_reparse, update_json, write_json
+from finance_context.store.receipt import cache_current, xls_ready
 
 _LOGGER = logging.getLogger("finance_context.pipeline")
 STAGES_NAME = "stages.json"
@@ -151,6 +152,11 @@ def invalidate_for_run(dest: Path, book: Path, *, shared: bool, job_id: str) -> 
     trusted = _stage_map(meta)
     # Старые каталоги без карты стадий могут пережить смену схемы IR.
     legacy = has_source(book) and raw_needs_reparse(book / "raw")
+    if (book / "source.xls").is_file():
+        if not cache_current(book):
+            legacy = True
+        elif not xls_ready(dest, book) and session_stale in (None, "publish"):
+            session_stale = "graph"
     if legacy:
         session_stale = "compile"
     if shared:

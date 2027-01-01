@@ -78,6 +78,7 @@ from finance_context.store.duckdb_io import (
 )
 from finance_context.store.fs import JsonItems, file_lock, read_parquet, update_json
 from finance_context.store.paths import session_job_dir, shared_book_dir
+from finance_context.store.receipt import commit_xls, digest
 
 _LOGGER = logging.getLogger("finance_context.pipeline")
 _TERMINAL_STATUS = {"succeeded", "degraded", "needs_input", "failed"}
@@ -289,6 +290,9 @@ class Pipeline:
                 open_stage=open_stage,
             )
 
+        if shared_dir and (book / "source.xls").is_file():
+            if content_sha256 and digest(book / "source.xls") != content_sha256:
+                raise ContextError("conversion_failed", "wrong source workbook")
         set_stage("parse")
         usage_box: list[object | None] = [None]
 
@@ -469,6 +473,8 @@ class Pipeline:
         with _stage("render", root=dest_dir, saved=_RENDER_SAVED, settings=self.settings):
             write_context_markdown(dest_dir / "context", doc)
         _raise_if_cancelled(progress)
+        if (book / "source.xls").is_file():
+            commit_xls(dest_dir, book)
         _write_meta(
             dest_dir,
             job_id=job_id,

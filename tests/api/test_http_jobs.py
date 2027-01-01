@@ -19,6 +19,7 @@ from tests.api.conftest import (
     _wait_for_terminal,
     _xlsx,
 )
+from tests.helpers.slice_book import write_slice_job
 from tests.helpers.xlsx import CellSpec, SheetSpec, build_xlsx
 
 from finance_context.api.app import create_app
@@ -194,17 +195,9 @@ def test_ready_post_logs_job_reuse_and_does_not_launch(tmp_path: Path, caplog) -
     source = _xlsx(tmp_path / "model.xlsx")
     data = source.read_bytes()
     job_id = job_id_for(sha256_bytes(data))
-    dest = _job_dir(tmp_path, job_id)
-    dest.mkdir(parents=True)
-    for name in (
-        "context/context.json",
-        "context/context.md",
-        "graph/graph.json",
-        "graph/graph.md",
-    ):
-        path = dest / name
-        path.parent.mkdir(parents=True, exist_ok=True)
-        path.write_text("{}\n", encoding="utf-8")
+    dest = write_slice_job(tmp_path / "data", job_id)
+    for name in ("context/context.md", "graph/graph.md"):
+        (dest / name).write_text("ready", encoding="utf-8")
     (dest / "meta" / "meta.json").parent.mkdir(parents=True, exist_ok=True)
     (dest / "meta" / "meta.json").write_text(
         json.dumps(

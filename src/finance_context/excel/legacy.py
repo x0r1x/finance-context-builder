@@ -14,7 +14,9 @@ from finance_context.errors import ContextError
 from finance_context.excel.ole2 import is_ole2, is_ole2_file, ole2_kind
 from finance_context.excel.xls_cache import overlay_xls_cache
 from finance_context.excel.zip_guard import open_xlsx_zip
-from finance_context.store.fs import atomic_replace
+from finance_context.store.fs import atomic_replace, write_json
+from finance_context.store.receipt import CONVERSION, digest, revision
+from finance_context.store.receipt import converted as conversion_current
 
 SOURCE = "source/source.xlsx"
 LEGACY_SOURCE = "source.xls"
@@ -57,17 +59,18 @@ def check_legacy_workbook(path: Path, converter: XlsConverter) -> None:
 def ensure_xlsx(book: Path, converter: XlsConverter) -> Path:
     target = book / SOURCE
     legacy = book / LEGACY_SOURCE
-    if target.is_file() and not is_ole2_file(target):
-        # A converted book keeps both names, with source/source.xlsx written last.
-        # A newer source.xls beside an older zip is a different workbook
-        # (`build -o` used to leave the previous xlsx in place).
-        if not legacy.is_file() or legacy.stat().st_mtime_ns <= target.stat().st_mtime_ns:
+    if legacy.is_file():
+        if conversion_current(book):
             return target
     elif target.is_file():
+        if not is_ole2_file(target):
+            return target
         # Older builds stored `.xls` bytes under the `.xlsx` name.
         atomic_replace(target, legacy)
     if not legacy.is_file():
         raise ContextError("empty_file", f"{SOURCE} missing")
+    version = revision(legacy)
+    original = digest(legacy)
     check_legacy_workbook(legacy, converter)
     with tempfile.TemporaryDirectory(dir=book, prefix=".convert-") as tmp:
         converted = converter.convert(legacy, Path(tmp))
@@ -75,5 +78,11 @@ def ensure_xlsx(book: Path, converter: XlsConverter) -> Path:
         # LibreOffice recalculates. Put Excel's cached values back before parse.
         overlay_xls_cache(legacy, converted)
         target.parent.mkdir(parents=True, exist_ok=True)
+        result = digest(converted)
+        if revision(legacy) != version:
+            raise ContextError("conversion_failed", "source changed during conversion")
         atomic_replace(converted, target)
+        write_json(book / CONVERSION, {
+            "version": 1, "xls": original, "xlsx": result,
+        }, stream=False)
     return target

@@ -10,6 +10,7 @@ from fastapi import Request
 from finance_context.api.errors import ApiError
 from finance_context.api.schemas import ErrorBody
 from finance_context.api.state import AppContext
+from finance_context.store.receipt import readable
 
 _LOGGER = logging.getLogger("finance_context.api")
 _ALLOWED = {".xlsx", ".xlsm", ".xls"}
@@ -70,5 +71,7 @@ def _require_artifact(request: Request, job_id: str, name: str) -> Path:
     if not dest.exists():
         raise ApiError(404, "not_found")
     if not path.exists():
+        raise ApiError(409, "report_not_ready")
+    if not readable(dest, _ctx(request).store.shared_dir(job_id)):
         raise ApiError(409, "report_not_ready")
     return path

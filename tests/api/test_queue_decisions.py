@@ -179,6 +179,18 @@ def _ready(dest: Path) -> None:
         path.write_text("{}\n", encoding="utf-8")
 
 
+def test_post_rebuilds_empty_documents_despite_terminal_stamp(tmp_path: Path) -> None:
+    queue = _Queue(None)
+    ctx = _ctx(tmp_path, queue)
+    dest = _meta(
+        ctx, status="succeeded", stage="done", publisher=publisher_fingerprint(), generation=1,
+    )
+    _ready(dest)
+    body = _accept_upload(ctx, "model.xlsx", b"PK", _DIGEST, _JOB)
+    assert body["status"] == "queued"
+    assert queue.enqueued == 1
+
+
 def test_rebuild_requeues_a_ready_book_from_compile(tmp_path: Path) -> None:
     queue = _Queue(None)
     ctx = _ctx(tmp_path, queue)

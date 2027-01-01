@@ -34,6 +34,7 @@ from finance_context.models.catalog import CatalogDocument
 from finance_context.models.context import ContextDocument
 from finance_context.models.observation import ObservationDocument
 from finance_context.models.summary import SummaryDocument
+from finance_context.store.receipt import readable
 
 router = APIRouter()
 
@@ -138,6 +139,8 @@ def _summary(request: Request, job_id: str, head: bool) -> Response:
     context_path = _require_artifact(request, job_id, "context/context.json")
     graph_path = _require_artifact(request, job_id, "graph/graph.json")
     dest = _ctx(request).store.dest_dir(job_id)
+    if not readable(dest, _ctx(request).store.shared_dir(job_id), summary=True):
+        raise ApiError(409, "report_not_ready")
     etag = strong_etag(
         _schema_id(SummaryDocument),
         _content_sha256(dest),

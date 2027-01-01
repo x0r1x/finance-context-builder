@@ -47,6 +47,7 @@ from finance_context.jobqueue.spawn import horse_owner_alive, run_lock_busy
 from finance_context.models.context import JobStatus
 from finance_context.observability import log_event
 from finance_context.store.fs import atomic_write_bytes, file_lock, update_json, write_json
+from finance_context.store.receipt import readable
 
 router = APIRouter()
 
@@ -605,7 +606,7 @@ def _enqueue_or_reuse(
             raise _JobStillRunning
         return _dedup(ctx, job_id, dest)
     ready = _ready_meta(dest)
-    if ready is not None and not rebuild:
+    if ready is not None and not rebuild and readable(dest, shared, summary=True):
         log_event(
             _LOGGER,
             logging.INFO,
