@@ -110,12 +110,45 @@ def _value_inputs(row: dict, width: int | None = None) -> bool:
     for i, value in enumerate(values):
         if value is not None and not isinstance(value, str):
             return False
+        if statuses and statuses[i] in ("empty", "not_applicable"):
+            if normalized and normalized[i] is not None:
+                return False
         if not value:
             if normalized and normalized[i] is not None:
                 return False
             if statuses and statuses[i] in ("cached", "zero_explicit"):
                 return False
     return row.get("numeric_summary") is None or any(v not in (None, "") for v in values)
+
+
+def _parameter_inputs(block: dict, row: dict, periods: list, series: list) -> bool:
+    """With no matching series the observations reader uses the cell cache."""
+    if block.get("kind") not in ("params", "key_value", "matrix"):
+        return True
+    allowed = block.get("axis_ids", [])
+    if not isinstance(allowed, list):
+        return False
+    for item in series:
+        if item["axis_id"] == block.get("block_id") or item["axis_id"] in allowed:
+            return _value_inputs(item, len(periods))
+    normalized = row.get("normalized_values", [])
+    if not normalized:
+        return True
+    cells = row.get("cells", [])
+    if not isinstance(cells, list):
+        return False
+    for cell in cells:
+        if not isinstance(cell, dict):
+            return False
+        if cell.get("role") not in ("value", "unknown"):
+            continue
+        for index, period in enumerate(periods):
+            if isinstance(period, dict) and period.get("col") == cell.get("col"):
+                if index < len(normalized) and normalized[index] is not None:
+                    if cell.get("cached_value") in (None, ""):
+                        return False
+                break
+    return True
 
 
 @lru_cache(maxsize=128)
@@ -164,6 +197,8 @@ def _valid_json(
                 axis = by_id.get(part["axis_id"], periods)
                 if not _value_inputs(part, len(axis)):
                     return False
+            if not _parameter_inputs(block, row, periods, series):
+                return False
     return True
 
 

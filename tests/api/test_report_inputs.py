@@ -159,3 +159,34 @@ def test_direct_report_checks_each_copy_of_a_series(tmp_path, stream):
             assert client.get(f"/v1/context-jobs/{peer}/summary").status_code == 200
         path.write_bytes(saved)
         assert client.get(url).content == good.content
+
+
+@pytest.mark.parametrize("stream", [False, True])
+def test_normalization_needs_the_input_selected_by_observations(tmp_path, stream):
+    key = "f" * 64
+    path = write_slice_job(tmp_path, key) / "context/context.json"
+    doc = json.loads(path.read_bytes())
+    params = doc["blocks"][1]
+    row = params["rows"][0]
+    series = row.pop("series")[0]
+    row.update(values=["0.05"], normalized_values=["0.05"], value_statuses=["cached"])
+    url = f"/v1/context-jobs/{key}/observations?q=Discount"
+    with _client(tmp_path, stream) as client:
+        path.write_text(json.dumps(doc))
+        good = client.get(url)
+        assert good.json()["observations"][0]["value"] == "0.05"
+        cell = row["cells"][0]
+        cached = cell.pop("cached_value")
+        path.write_text(json.dumps(doc))
+        _refused(client, url, good.headers["etag"])
+        row["series"] = [series]
+        path.write_text(json.dumps(doc))
+        assert client.get(url).json()["observations"][0]["value"] == "0.05"
+        for status in ("empty", "not_applicable"):
+            series["value_statuses"] = [status]
+            path.write_text(json.dumps(doc))
+            _refused(client, url, good.headers["etag"])
+        series["value_statuses"] = ["cached"]
+        cell["cached_value"] = cached
+        path.write_text(json.dumps(doc))
+        assert client.get(url).json()["observations"][0]["value"] == "0.05"
