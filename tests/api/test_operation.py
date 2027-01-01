@@ -104,3 +104,18 @@ def test_status_and_stream_cannot_confirm_an_unreadable_upload(tmp_path):
         assert client.get(f"{root}/{job}/events").status_code == 404
         assert job not in client.get(root).text
         assert client.head(f"{root}/{job}/catalog").status_code == 409
+
+
+def test_active_record_from_another_data_root_is_not_our_repeat(tmp_path):
+    cfg = _settings(tmp_path, embedded_worker=False)
+    other = _settings(tmp_path / "second", embedded_worker=False)
+    data = _xlsx(tmp_path / "model.xlsx").read_bytes()
+    files = {"file": ("Plan.xlsx", data)}
+    root = "/v1/context-jobs"
+    with TestClient(create_app(cfg)) as owner, TestClient(create_app(other)) as peer:
+        job = owner.post(root, files=files).json()["job_id"]
+        previous = binding(session_job_dir(cfg.data_dir, job))
+        assert peer.post(root, files=files).status_code == 503
+        assert peer.get(f"{root}/{job}").status_code == 404
+        assert owner.post(root, files=files).status_code == 202
+        assert binding(session_job_dir(cfg.data_dir, job)) == previous

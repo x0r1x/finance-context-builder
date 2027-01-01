@@ -381,6 +381,9 @@ def _inflight_response(
     settings = ctx.settings
     rq_id = rq_job_id(settings.session_id, job_id)
     status = ctx.queue.status(rq_id)
+    if status in INFLIGHT_STATUSES:
+        # Ownership also precedes dedup and stop, outside the pipeline lock.
+        ctx.queue.previous_generation(settings.session_id, job_id)
     stored = _load_meta(dest)
     corpse = _rechecked_queue_lost(ctx, rq_id, dest, stored, status)
     if corpse is True:
@@ -579,6 +582,7 @@ def _enqueue_or_reuse(
     queue = ctx.queue
     rq_id = rq_job_id(settings.session_id, job_id)
     status = queue.status(rq_id)
+    queued = queue.previous_generation(settings.session_id, job_id) if status else 0
     stored = _load_meta(dest)
     # Re-check under the lock. Do not wait here: the pipeline child needs
     # this same lock, and a wait would deadlock a stop.
@@ -595,7 +599,6 @@ def _enqueue_or_reuse(
         return _dedup(ctx, job_id, dest)
     record = binding(dest)
     local = record["generation"] if record else 0
-    queued = queue.previous_generation(settings.session_id, job_id) if status else 0
     ready = _ready_meta(dest)
     if (
         ready is not None and not rebuild and queued <= local
@@ -810,6 +813,8 @@ def _inflight_without_meta(ctx: AppContext, job_id: str, dest: Path) -> dict | N
     running = run_lock_busy(dest)
     try:
         status = ctx.queue.status(rq_job_id(ctx.settings.session_id, job_id))
+        if status in INFLIGHT_STATUSES:
+            ctx.queue.previous_generation(ctx.settings.session_id, job_id)
     except QueueUnavailable:
         status = "started" if running else None
     if not running and status not in INFLIGHT_STATUSES:
