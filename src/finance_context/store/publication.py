@@ -282,7 +282,27 @@ def _original_zip(part: FileSnapshot, job_id: str) -> bool:
 class LegacySources:
     upload: bool
     evidence: tuple[FileSnapshot, ...]
-    placeholder_graph: bool = False
+
+
+def _inline_values(row: dict, width: int) -> bool:
+    """A derived value needs a raw slot on this row's own period axis."""
+    values = row.get("values", [])
+    if not isinstance(values, list) or (values and len(values) != width):
+        return False
+    statuses = row.get("value_statuses", [])
+    normalized = row.get("normalized_values", [])
+    for vector in (statuses, normalized):
+        if not isinstance(vector, list) or (vector and len(vector) != len(values)):
+            return False
+    for i, value in enumerate(values):
+        if value is not None and not isinstance(value, str):
+            return False
+        if not value:
+            if normalized and normalized[i] is not None:
+                return False
+            if statuses and statuses[i] in ("cached", "zero_explicit"):
+                return False
+    return row.get("numeric_summary") is None or any(v not in (None, "") for v in values)
 
 
 def _inline_block(block: dict) -> bool:
@@ -297,8 +317,7 @@ def _inline_block(block: dict) -> bool:
     for row in rows:
         if not isinstance(row, dict) or row.get("series"):
             return False
-        values = row.get("values", [])
-        if not isinstance(values, list) or (values and len(values) != len(periods)):
+        if not _inline_values(row, len(periods)):
             return False
     return True
 
@@ -417,7 +436,7 @@ def legacy_sources(dest: Path, book: Path) -> LegacySources | None:
         evidence = pre_stage_evidence(dest, book)
         if evidence is None:
             return None
-        return LegacySources(False, (record,) + evidence + sources, placeholder_graph=True)
+        return LegacySources(False, (record,) + evidence + sources)
     except (OSError, ValueError):
         return None
 
@@ -430,7 +449,9 @@ def _pre_marker_table(part: FileSnapshot) -> bool:
     )
 
 
-def _legacy_documents(dest: Path, parts: tuple[FileSnapshot, ...]) -> bool:
+def _legacy_documents(
+    dest: Path, parts: tuple[FileSnapshot, ...], *, summary: bool,
+) -> bool:
     meta = read_stamp(dest / "meta/meta.json")
     if job_session(dest) is None:
         # Direct trace_graph callers may have just an IR in an arbitrary path.
@@ -465,6 +486,10 @@ def _legacy_documents(dest: Path, parts: tuple[FileSnapshot, ...]) -> bool:
         if not context.identity or _legacy_owner(context) != dest.name:
             return False
         placeholder = graph.identity and _legacy_owner(graph) is None
+        # A placeholder can be downloaded, but cannot establish summary counts.
+        # Check the actual graph supplied by the reader, including HEAD and 304.
+        if summary and (not graph.identity or graph not in parts or placeholder):
+            return False
         if graph.identity and not placeholder and _legacy_owner(graph) != dest.name:
             return False
         for part in parts:
@@ -698,10 +723,10 @@ def next_generation(dest: Path, meta: dict | None, *, export: bool = False) -> i
     return max(previous, published or 0) + 1
 
 
-def published_documents(dest: Path, *parts: FileSnapshot) -> bool:
+def published_documents(dest: Path, *parts: FileSnapshot, summary: bool = False) -> bool:
     marker = dest / PUBLICATION
     if not marker.is_file():
-        return _legacy_documents(dest, parts)
+        return _legacy_documents(dest, parts, summary=summary)
     stamp = read_stamp(FileSnapshot.capture(marker))
     return owns_publication(dest, stamp) and all(part.published(stamp, dest) for part in parts)
 

@@ -92,7 +92,9 @@ def _json_slice(
         before = capture()
         digest, parts, marker = before
         publication.require(*parts, marker)
-        if not all(p.identity for p in parts) or not published_documents(dest, *parts):
+        if not all(p.identity for p in parts) or not published_documents(
+            dest, *parts, summary=not catalog_only,
+        ):
             continue
         key = (
             publication.release, ctx.settings.session_id, job_id, selector,

@@ -63,8 +63,7 @@ class PublicationRead:
         if not self.dest.exists():
             raise ApiError(404, "not_found")
         sources = legacy_sources(self.dest, self.book)
-        # A pre-stage {} is readable as a document but has no summary statistics.
-        if sources is None or (sources.placeholder_graph and slice_kind == "summary"):
+        if sources is None:
             raise ApiError(409, "report_not_ready")
         self.used.update(sources.evidence)
         if not sources.upload:
