@@ -8,7 +8,6 @@ import json
 from functools import lru_cache
 from pathlib import Path
 
-from finance_context.app.ids import job_id_for
 from finance_context.store.fs import write_json
 
 CONVERSION = "source/conversion.json"
@@ -20,6 +19,13 @@ _SHARED = (
     "ir/compile.json", "layout/layout.json",
 )
 _LOCAL = ("context/context.json", "graph/graph.json", "graph/edges.parquet", "graph/index.parquet")
+
+
+def _job_id(digest: str) -> str:
+    # app also exposes Pipeline, which imports the converter during startup.
+    from finance_context.app.ids import job_id_for
+
+    return job_id_for(digest)
 
 
 def revision(path: Path) -> tuple[int, ...]:
@@ -85,7 +91,7 @@ def commit_xls(dest: Path, book: Path) -> None:
 def xls_ready(dest: Path, book: Path) -> bool:
     try:
         return (cache_current(book)
-                and job_id_for(digest(book / "source.xls")) == dest.name
+                and _job_id(digest(book / "source.xls")) == dest.name
                 and _record(dest / _RELEASE) == _release(dest, book))
     except (OSError, ValueError):
         return False
@@ -128,7 +134,7 @@ def _valid_json(
         return False
     # An upload cannot become a standalone report by losing its book.
     claimed = meta.get("content_sha256")
-    if isinstance(claimed, str) and job_id_for(claimed) == job and source != claimed:
+    if isinstance(claimed, str) and _job_id(claimed) == job and source != claimed:
         return False
     axes = doc.get("axes", [])
     if not isinstance(axes, list):
