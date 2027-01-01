@@ -248,7 +248,7 @@ def read_stamp(path: Path | FileSnapshot) -> dict:
 
 
 @lru_cache(maxsize=128)
-def _legacy_owner(part: FileSnapshot) -> str | None:
+def _legacy_owner(part: FileSnapshot, *, summary: bool = False) -> str | None:
     """Read the embedded identity once per revision of a standalone export."""
     if part.path.suffix == ".md":
         with part.path.open("rb") as stream:
@@ -262,6 +262,12 @@ def _legacy_owner(part: FileSnapshot) -> str | None:
         return ""
     if not data and part.path.name == "graph.json":
         return None  # A legacy report may include an empty graph placeholder.
+    if summary:
+        # Model defaults are not measurements. Preserve explicit zero counts.
+        for field in ("nodes", "edges"):
+            count = data.get(field)
+            if type(count) is not int or count < 0:
+                return ""
     if part.path.name == "context.json":
         data = data.get("meta")
         if not isinstance(data, dict):
@@ -284,10 +290,10 @@ class LegacySources:
     evidence: tuple[FileSnapshot, ...]
 
 
-def _inline_values(row: dict, width: int) -> bool:
+def _value_inputs(row: dict, width: int | None = None) -> bool:
     """A derived value needs a raw slot on this row's own period axis."""
     values = row.get("values", [])
-    if not isinstance(values, list) or (values and len(values) != width):
+    if not isinstance(values, list) or (width is not None and values and len(values) != width):
         return False
     statuses = row.get("value_statuses", [])
     normalized = row.get("normalized_values", [])
@@ -317,7 +323,7 @@ def _inline_block(block: dict) -> bool:
     for row in rows:
         if not isinstance(row, dict) or row.get("series"):
             return False
-        if not _inline_values(row, len(periods)):
+        if not _value_inputs(row, len(periods)):
             return False
     return True
 
@@ -379,6 +385,25 @@ def pre_stage_evidence(
     return (*parts, context, graph, markdown)
 
 
+def _direct_values(report: dict) -> bool:
+    """A direct publisher can retain the row and each series separately."""
+    blocks = report.get("blocks", [])
+    if not isinstance(blocks, list):
+        return False
+    for block in blocks:
+        if not isinstance(block, dict) or not isinstance(block.get("rows", []), list):
+            return False
+        for row in block.get("rows", []):
+            if not isinstance(row, dict) or not _value_inputs(row):
+                return False
+            series = row.get("series", [])
+            if not isinstance(series, list) or not all(
+                isinstance(item, dict) and _value_inputs(item) for item in series
+            ):
+                return False
+    return True
+
+
 @lru_cache(maxsize=128)
 def _unversioned_report(
     context: FileSnapshot, record: FileSnapshot, job_id: str,
@@ -403,7 +428,9 @@ def _unversioned_report(
             return None
         if str(fields.get("source_filename")).lower().endswith(".xls"):
             return None
-    return LegacySources(False, (record,))
+    if context.identity and not _direct_values(report):
+        return None
+    return LegacySources(False, (record, context))
 
 
 def legacy_sources(dest: Path, book: Path) -> LegacySources | None:
@@ -485,12 +512,13 @@ def _legacy_documents(
             return meta.get("job_id") == dest.name and not any(p.identity for p in parts)
         if not context.identity or _legacy_owner(context) != dest.name:
             return False
-        placeholder = graph.identity and _legacy_owner(graph) is None
+        owner = _legacy_owner(graph, summary=summary) if graph.identity else None
+        placeholder = graph.identity and owner is None
         # A placeholder can be downloaded, but cannot establish summary counts.
         # Check the actual graph supplied by the reader, including HEAD and 304.
         if summary and (not graph.identity or graph not in parts or placeholder):
             return False
-        if graph.identity and not placeholder and _legacy_owner(graph) != dest.name:
+        if graph.identity and not placeholder and owner != dest.name:
             return False
         for part in parts:
             if part.path.suffix == ".md" and _legacy_owner(part) != dest.name:

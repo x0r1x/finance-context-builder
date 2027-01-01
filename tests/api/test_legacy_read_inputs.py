@@ -4,7 +4,7 @@ import json
 
 import pytest
 from fastapi.testclient import TestClient
-from tests.helpers.slice_book import write_slice_job
+from tests.helpers.slice_book import REVENUE, write_slice_job
 
 from finance_context.api.app import create_app
 from finance_context.settings import Settings
@@ -105,16 +105,57 @@ def test_direct_report_placeholder_is_not_a_summary(tmp_path, stream):
     with _client(tmp_path, stream) as client:
         good = client.get(url + "summary")
         assert good.status_code == 200
-        for change in (b"{}", None):
+        doc = json.loads(saved)
+        no_edges = {k: v for k, v in doc.items() if k != "edges"}
+        no_nodes = {k: v for k, v in doc.items() if k != "nodes"}
+        for change in (
+            b"{}", json.dumps({"job_id": key}).encode(), json.dumps(no_edges).encode(),
+            json.dumps(no_nodes).encode(), json.dumps(dict(doc, nodes=False)).encode(), None,
+        ):
             if change is None:
                 path.unlink()
             else:
                 path.write_bytes(change)
             _refused(client, url + "summary", good.headers["etag"])
             assert client.get(url + "catalog").status_code == 200
+        path.write_text(json.dumps({"job_id": key, "nodes": 0, "edges": 0}))
+        empty = client.get(url + "summary")
+        assert empty.status_code == 200
+        assert empty.json()["nodes"] == empty.json()["edges"] == 0
         path.write_bytes(saved)
         fresh = client.get(url + "summary")
         assert fresh.content == good.content
         for request in (client.get, client.head):
             response = request(url + "summary", headers={"If-None-Match": fresh.headers["etag"]})
             assert response.status_code == 304
+
+
+@pytest.mark.parametrize("stream", [False, True])
+def test_direct_report_checks_each_copy_of_a_series(tmp_path, stream):
+    key, peer = "b" * 64, "d" * 64
+    write_slice_job(tmp_path, peer)
+    path = write_slice_job(tmp_path, key) / "context/context.json"
+    saved = path.read_bytes()
+    prefix = f"/v1/context-jobs/{key}/"
+    with _client(tmp_path, stream) as client:
+        url = prefix + "observations?q=Revenue"
+        good = client.get(url)
+        assert good.status_code == 200
+        entry = good.json()["observations"][0]
+        assert (entry["value"], entry["normalized_value"]) == ("1234.56", "1234560")
+        for lost in ("row", "series", "both"):
+            doc = json.loads(saved)
+            row = next(
+                r for b in doc["blocks"] for r in b["rows"] if r["row_key"] == REVENUE
+            )
+            if lost != "series":
+                row.pop("values")
+            if lost != "row":
+                row["series"][0].pop("values")
+            path.write_text(json.dumps(doc))
+            _refused(client, url, good.headers["etag"])
+            assert client.get(prefix + "context.json").status_code == 409
+            assert client.head(prefix + "catalog").status_code == 409
+            assert client.get(f"/v1/context-jobs/{peer}/summary").status_code == 200
+        path.write_bytes(saved)
+        assert client.get(url).content == good.content
