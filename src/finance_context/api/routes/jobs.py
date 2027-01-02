@@ -20,6 +20,7 @@ from finance_context.api.http import (
     _check_job_id,
     _ctx,
     _errors,
+    _queue_conflict,
 )
 from finance_context.api.schemas import HealthBody, JobBody, JobListItem, ReadyBody
 from finance_context.api.state import AppContext
@@ -134,7 +135,8 @@ def _list_jobs(
     q: str | None,
 ) -> list[dict[str, str | None]]:
     jobs_root = ctx.store.dest_dir("_").parent
-    return list_session_jobs(jobs_root, status=status, q=q)
+    items = list_session_jobs(jobs_root, status=status, q=q)
+    return [item for item in items if not _queue_conflict(ctx, item["job_id"] or "")]
 
 
 def _probe_ready(ctx: AppContext) -> tuple[bool, int]:
@@ -269,22 +271,6 @@ _READY_ARTIFACTS = (
     "graph/graph.json",
     "graph/graph.md",
 )
-
-
-def _running_body(job_id: str, dest: Path) -> dict[str, object]:
-    meta_path = dest / "meta" / "meta.json"
-    if meta_path.is_file():
-        try:
-            meta = json.loads(meta_path.read_text(encoding="utf-8"))
-        except (OSError, json.JSONDecodeError):
-            meta = None
-        if isinstance(meta, dict) and meta.get("stage"):
-            return {
-                "job_id": job_id,
-                "status": meta.get("status") or "running",
-                "stage": meta.get("stage"),
-            }
-    return {"job_id": job_id, "status": "running", "stage": "running"}
 
 
 def _disk_generation(meta: dict | None) -> int:
@@ -552,6 +538,8 @@ def _book_filename(dest: Path, *candidates: object) -> str | None:
 
 
 def _dedup(ctx: AppContext, job_id: str, dest: Path) -> dict[str, object]:
+    if _queue_conflict(ctx, job_id):
+        raise QueueUnavailable("cannot confirm active operation")
     stored = _load_meta(dest)
     log_event(
         _LOGGER,
@@ -565,7 +553,13 @@ def _dedup(ctx: AppContext, job_id: str, dest: Path) -> dict[str, object]:
         status=None if stored is None else stored.get("status"),
         source_filename=_book_filename(dest, stored),
     )
-    return _running_body(job_id, dest)
+    if stored and stored.get("stage"):
+        return {
+            "job_id": job_id,
+            "status": stored.get("status") or "running",
+            "stage": stored["stage"],
+        }
+    return {"job_id": job_id, "status": "running", "stage": "running"}
 
 
 def _enqueue_or_reuse(
@@ -681,18 +675,12 @@ def _enqueue_or_reuse(
     try:
         queue.enqueue(payload)
     except DuplicateEnqueue:
-        log_event(
-            _LOGGER,
-            logging.INFO,
-            "job_dedup",
-            "duplicate post dropped",
-            job_id=job_id,
-            session_id=settings.session_id,
-            queue=settings.queue_name,
-            rq_job_id=rq_id,
-            source_filename=filename or None,
-        )
-        return _running_body(job_id, dest)
+        # Another producer can win after the pre-enqueue check. A duplicate
+        # identifier alone does not prove that our operation was accepted.
+        if (queue.status(rq_id) not in INFLIGHT_STATUSES
+                or queue.previous_generation(settings.session_id, job_id) != generation):
+            raise QueueUnavailable("unconfirmed concurrent enqueue") from None
+        return _dedup(ctx, job_id, dest)
     emit_progress(
         settings,
         session_id=settings.session_id,
@@ -769,7 +757,7 @@ async def get_job(request: Request, job_id: str) -> JSONResponse:
 
 def _read_job(ctx: AppContext, job_id: str) -> dict | None:
     dest = ctx.store.dest_dir(job_id)
-    if not dest.exists():
+    if not dest.exists() or _queue_conflict(ctx, job_id):
         return None
     meta = _load_meta(dest)
     if meta is None:

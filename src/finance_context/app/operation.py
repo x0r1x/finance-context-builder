@@ -65,6 +65,7 @@ def legacy_generation(dest: Path) -> int:
 
 def _legacy_upload(dest: Path, meta: dict) -> bool:
     if ("cli_generation" in meta or meta.get("job_id") != dest.name
+            or type(meta.get("generation")) is not int or meta["generation"] < 1
             or (dest / "source.xls").exists() or (dest / "source/source.xlsx").exists()):
         return False
     owner = _read(dest / "owner.json")
@@ -80,6 +81,12 @@ def session_meta(dest: Path) -> dict | None:
     meta = _read(dest / "meta/meta.json")
     if not meta or "cli_generation" in meta or meta.get("job_id", dest.name) != dest.name:
         return None
+    # These witnesses survive deletion of optional fields in the report.
+    managed = (
+        "stages" in meta or (dest / "owner.json").exists()
+        or (dest / "source.xls").exists() or (dest / "source/source.xlsx").exists()
+        or ("generation" in meta and "content_sha256" in meta)
+    )
     if "operation" in meta or (dest / "operation.json").exists():
         record = binding(dest)
         if (not record or record["operation"] != meta.get("operation")
@@ -88,11 +95,14 @@ def session_meta(dest: Path) -> dict | None:
             return None
     # Pre-upgrade uploads kept their owner outside the replaceable meta directory.
     # Bare job snapshots (no workbook or stage map) are still readable.
-    elif "stages" in meta or ("generation" in meta and "content_sha256" in meta):
-        if not _legacy_upload(dest, meta):
+    elif managed and not _legacy_upload(dest, meta):
+        return None
+    if meta.get("status") in ("succeeded", "degraded", "needs_input") and (
+        managed or ("operation" in meta and meta.get("stage") == "done")
+    ):
+        digest = meta.get("content_sha256")
+        if not isinstance(digest, str) or job_id_for(digest) != dest.name:
             return None
-    if (meta.get("status") in ("succeeded", "degraded", "needs_input")
-            and ("operation" in meta or "stages" in meta) and meta.get("content_sha256")):
         # Reopening a damaged upload must not announce a successful report
         # on the status, listing or SSE path while the same read is refused.
         book = shared_book_dir(dest.parents[3], dest.name)

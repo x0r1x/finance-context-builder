@@ -10,6 +10,7 @@ from fastapi import Request
 from finance_context.api.errors import ApiError
 from finance_context.api.schemas import ErrorBody
 from finance_context.api.state import AppContext
+from finance_context.jobqueue.queue import OperationMismatch, QueueUnavailable
 from finance_context.store.receipt import readable
 
 _LOGGER = logging.getLogger("finance_context.api")
@@ -36,6 +37,19 @@ _STAGE_RANK = {
 
 def _ctx(request: Request) -> AppContext:
     return request.app.state.ctx
+
+def _queue_conflict(ctx: AppContext, job_id: str) -> bool:
+    """Reject a proven owner conflict without treating an outage as queue loss."""
+    if not _JOB_ID.fullmatch(job_id):
+        return False
+    try:
+        ctx.queue.previous_generation(ctx.settings.session_id, job_id)
+    except OperationMismatch:
+        return True
+    except QueueUnavailable:
+        pass
+    return False
+
 
 def _schema_id(model: type) -> str:
     return str(model.model_fields["schema_version"].default)

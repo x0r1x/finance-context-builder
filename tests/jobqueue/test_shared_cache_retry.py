@@ -204,6 +204,10 @@ class _Queue:
     def status(self, _rq_id: str) -> str:
         return self.status_value
 
+    def previous_generation(self, session: str, job_id: str) -> int:
+        assert (session, job_id) == ("local", _BOOK)
+        return 1
+
 
 @pytest.mark.parametrize("status", ["scheduled", "deferred", "started"])
 def test_get_during_busy_wait_does_not_report_lost(tmp_path: Path, status: str) -> None:

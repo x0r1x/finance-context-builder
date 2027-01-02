@@ -13,7 +13,7 @@ from fastapi import APIRouter, Request
 from fastapi.responses import StreamingResponse
 
 from finance_context.api.errors import ApiError
-from finance_context.api.http import _check_job_id, _ctx, _errors
+from finance_context.api.http import _check_job_id, _ctx, _errors, _queue_conflict
 from finance_context.api.threads import run_blocking
 from finance_context.app.operation import session_meta
 from finance_context.jobqueue.progress import (
@@ -68,7 +68,7 @@ async def job_events(request: Request, job_id: str) -> StreamingResponse:
     ctx = _ctx(request)
     dest = ctx.store.dest_dir(job_id)
     meta = await run_blocking(ctx, session_meta, dest)
-    if meta is None:
+    if meta is None or await run_blocking(ctx, _queue_conflict, ctx, job_id):
         raise ApiError(404, "not_found")
     try:
         up = await run_blocking(ctx, ctx.queue.health)

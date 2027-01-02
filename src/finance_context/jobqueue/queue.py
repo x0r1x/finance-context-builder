@@ -52,6 +52,10 @@ class QueueUnavailable(Exception):
     """Redis cannot be reached. The API maps this to 503."""
 
 
+class OperationMismatch(QueueUnavailable):
+    """A live RQ job cannot be attributed to the operation on disk."""
+
+
 class DuplicateEnqueue(Exception):
     """A job with this id is already in Redis. The caller decides dedup or replace."""
 
@@ -218,7 +222,24 @@ class RQJobQueue:
                 or Path(root).resolve() != self._settings.data_dir.resolve()
                 or type(generation) is not int or generation < 1
             ):
-                raise QueueUnavailable("cannot confirm previous session job")
+                raise OperationMismatch("cannot confirm previous session job")
+            if job.get_status(refresh=False) in INFLIGHT_STATUSES:
+                from finance_context.app.operation import binding, session_meta
+                from finance_context.store.paths import session_job_dir
+
+                dest = session_job_dir(self._settings.data_dir, job_id, session)
+                record = binding(dest)
+                if "operation" in payload or (dest / "operation.json").exists():
+                    if (not record or record["generation"] != generation
+                            or record["operation"] != payload.get("operation")):
+                        raise OperationMismatch("different active operation")
+                else:
+                    # Pre-token RQ jobs carry session, root, job and generation.
+                    # During a rebuild meta can temporarily disappear. The live
+                    # queue still proves activity, never a completed publication.
+                    meta = session_meta(dest)
+                    if meta is not None and meta.get("generation") != generation:
+                        raise OperationMismatch("different legacy generation")
             return generation
 
         return self._guard(previous)
