@@ -27,7 +27,7 @@ from finance_context.api.threads import run_blocking
 from finance_context.app.artifacts import clear_downstream_artifacts
 from finance_context.app.ids import job_id_for, sha256_bytes
 from finance_context.app.jobs import list_session_jobs
-from finance_context.app.operation import binding, reserve, session_meta
+from finance_context.app.operation import binding, legacy_generation, reserve, session_meta
 from finance_context.app.pipeline import mark_job_failed
 from finance_context.app.publisher import publisher_changed, publisher_matches, stale_from_meta
 from finance_context.app.shared_cache import REBUILD_FROM
@@ -598,7 +598,7 @@ def _enqueue_or_reuse(
             raise _JobStillRunning
         return _dedup(ctx, job_id, dest)
     record = binding(dest)
-    local = record["generation"] if record else 0
+    local = record["generation"] if record else legacy_generation(dest)
     ready = _ready_meta(dest)
     if (
         ready is not None and not rebuild and queued <= local
@@ -630,7 +630,9 @@ def _enqueue_or_reuse(
         raise ApiError(429, "too_many_jobs", headers=_retry_after(ctx))
     generation = previous + 1
     operation = reserve(dest, generation)
-    write_json(dest / "owner.json", {"content_sha256": digest, "source_filename": filename})
+    write_json(dest / "owner.json", {
+        "content_sha256": digest, "source_filename": filename, "operation": operation,
+    })
     # Session publications only. Keep meta so the stage map and generation
     # survive. Shared files stay until the child holds shared/books/{job_id}/.lock.
     # A matching publisher leaves that cache alone (stale is None). The session

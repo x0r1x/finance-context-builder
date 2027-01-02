@@ -33,6 +33,15 @@ def _write_meta(dest: Path, **fields: object) -> dict:
     return payload
 
 
+def _legacy_upload(dest: Path, **fields: object) -> None:
+    # Match the pre-operation API writer. A bare meta file is also produced
+    # by interrupted exports, so it must never identify an upload on its own.
+    assert fields["job_id"] == job_id_for(str(fields["content_sha256"]))
+    _write_meta(dest, **fields)
+    owner = {k: fields[k] for k in ("content_sha256", "source_filename")}
+    (dest / "owner.json").write_text(json.dumps(owner), encoding="utf-8")
+
+
 def _read_meta(dest: Path) -> dict:
     return json.loads((dest / "meta" / "meta.json").read_text(encoding="utf-8"))
 
@@ -77,7 +86,7 @@ def test_mark_job_failed_preserves_existing_meta_fields(tmp_path: Path) -> None:
 
 def test_get_marks_only_this_session_and_keeps_filename(tmp_path: Path) -> None:
     root = tmp_path / "data"
-    job_id = "ab" * 32
+    job_id = job_id_for("c" * 64)
     alpha = _job(root, "alpha", job_id)
     beta = _job(root, "beta", job_id)
     alpha_meta = _write_meta(
@@ -90,7 +99,7 @@ def test_get_marks_only_this_session_and_keeps_filename(tmp_path: Path) -> None:
         warnings=["alpha"],
         generation=3,
     )
-    _write_meta(
+    _legacy_upload(
         beta,
         job_id=job_id,
         status="running",
@@ -191,9 +200,9 @@ def test_other_session_startup_does_not_fail_a_foreign_job(tmp_path: Path) -> No
 
 
 def test_get_marks_orphan_and_keeps_filename(tmp_path: Path) -> None:
-    job_id = "ef" * 32
+    job_id = job_id_for("e" * 64)
     dest = tmp_path / "data" / "sessions" / "local" / "jobs" / job_id
-    _write_meta(
+    _legacy_upload(
         dest,
         job_id=job_id,
         status="queued",
@@ -298,7 +307,7 @@ def test_repost_after_restart_seeds_generation_above_disk(tmp_path: Path, monkey
     data = source.read_bytes()
     job_id = job_id_for(sha256_bytes(data))
     dest = _job_dir(tmp_path, job_id)
-    _write_meta(
+    _legacy_upload(
         dest,
         job_id=job_id,
         status="running",
@@ -348,7 +357,7 @@ def test_generation_two_failure_with_artifacts_relaunches(
         path = dest / name
         path.parent.mkdir(parents=True, exist_ok=True)
         path.write_text("stale-artifact\n", encoding="utf-8")
-    _write_meta(
+    _legacy_upload(
         dest,
         job_id=job_id,
         status="running",
