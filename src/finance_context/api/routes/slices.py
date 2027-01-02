@@ -23,6 +23,7 @@ from finance_context.api.http import (
     _require_artifact,
     _schema_id,
 )
+from finance_context.api.publication import PublicationRoute, validator
 from finance_context.api.routes.trace import _precedents
 from finance_context.api.threads import run_blocking
 from finance_context.context.catalog import build_catalog
@@ -36,7 +37,7 @@ from finance_context.models.observation import ObservationDocument
 from finance_context.models.summary import SummaryDocument
 from finance_context.store.receipt import readable
 
-router = APIRouter()
+router = APIRouter(route_class=PublicationRoute)
 
 _NOT_MODIFIED = {304: {"description": "Not modified"}}
 _OWN_LABEL = "Case-insensitive substring of the row's own label."
@@ -98,6 +99,7 @@ def _catalog(
 ) -> Response:
     path = _require_artifact(request, job_id, "context/context.json")
     etag = strong_etag(_schema_id(CatalogDocument), _content_sha256(path.parent), path)
+    etag = validator(request, etag)
     cached = _not_modified_or_none(request, etag)
     if cached is not None:
         return cached
@@ -147,6 +149,7 @@ def _summary(request: Request, job_id: str, head: bool) -> Response:
         context_path,
         graph_path,
     )
+    etag = validator(request, etag)
     cached = _not_modified_or_none(request, etag)
     if cached is not None:
         return cached
@@ -261,6 +264,7 @@ def _observations(
         # Compute the validator and body from the same captured artifacts.
         variant = sha256(json_bytes(key)).hexdigest()
         etag = strong_etag(schema, _content_sha256(dest), variant=variant)
+        etag = validator(request, etag)
         cached = _not_modified_or_none(request, etag)
         if cached is not None:
             return cached

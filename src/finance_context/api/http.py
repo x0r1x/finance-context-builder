@@ -35,7 +35,7 @@ _STAGE_RANK = {
 }
 
 def _ctx(request: Request) -> AppContext:
-    return request.app.state.ctx
+    return getattr(request.state, "read_ctx", request.app.state.ctx)
 
 def _schema_id(model: type) -> str:
     return str(model.model_fields["schema_version"].default)

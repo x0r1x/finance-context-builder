@@ -9,6 +9,7 @@ from fastapi.responses import PlainTextResponse, Response
 from finance_context.api.errors import ApiError
 from finance_context.api.etag import json_bytes
 from finance_context.api.http import _MARKDOWN, _check_job_id, _ctx, _errors
+from finance_context.api.publication import PublicationRoute
 from finance_context.api.state import AppContext
 from finance_context.api.threads import run_blocking
 from finance_context.graph.models import TraceDocument
@@ -16,7 +17,7 @@ from finance_context.graph.trace import TraceGraph, TraceInputs, TraceInputsChan
 from finance_context.models.observation import ObservationPrecedent
 from finance_context.render.graph import render_trace_markdown
 
-router = APIRouter()
+router = APIRouter(route_class=PublicationRoute)
 
 _From = Annotated[
     str,

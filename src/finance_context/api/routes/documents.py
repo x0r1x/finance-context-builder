@@ -8,6 +8,7 @@ from fastapi import APIRouter, Request
 from fastapi.responses import PlainTextResponse, StreamingResponse
 
 from finance_context.api.http import _LOGGER, _MARKDOWN, _ctx, _errors, _require_artifact
+from finance_context.api.publication import PublicationRoute
 from finance_context.api.state import AppContext
 from finance_context.api.threads import run_blocking
 from finance_context.graph.models import GraphDocument
@@ -22,7 +23,7 @@ from finance_context.store.duckdb_io import (
     stream_local_file,
 )
 
-router = APIRouter()
+router = APIRouter(route_class=PublicationRoute)
 
 
 def _next_chunk(iterator: Iterator[bytes]) -> bytes:
@@ -69,6 +70,9 @@ def _republish_context_md(settings: Settings, path: Path, job_id: str) -> bool:
 async def get_context_json(request: Request, job_id: str) -> StreamingResponse:
     ctx = _ctx(request)
     path = await run_blocking(ctx, _require_artifact, request, job_id, "context/context.json")
+    if hasattr(request.state, "publication"):
+        body = await run_blocking(ctx, stream_local_file, path)
+        return _document_response(ctx, body, "application/json")
     body = await run_blocking(
         ctx, read_published_file, ctx.settings, path, job_id, "context/context.json"
     )
@@ -84,6 +88,9 @@ async def get_context_json(request: Request, job_id: str) -> StreamingResponse:
 async def get_context_md(request: Request, job_id: str) -> StreamingResponse:
     ctx = _ctx(request)
     path = await run_blocking(ctx, _require_artifact, request, job_id, "context/context.md")
+    if hasattr(request.state, "publication"):
+        body = await run_blocking(ctx, stream_local_file, path)
+        return _document_response(ctx, body, "text/markdown")
     if await run_blocking(ctx, refresh_context_markdown, path.parent):
         log_event(
             _LOGGER,
@@ -112,6 +119,9 @@ async def get_context_md(request: Request, job_id: str) -> StreamingResponse:
 async def get_graph_json(request: Request, job_id: str) -> StreamingResponse:
     ctx = _ctx(request)
     path = await run_blocking(ctx, _require_artifact, request, job_id, "graph/graph.json")
+    if hasattr(request.state, "publication"):
+        body = await run_blocking(ctx, stream_local_file, path)
+        return _document_response(ctx, body, "application/json")
     body = await run_blocking(
         ctx, read_published_file, ctx.settings, path, job_id, "graph/graph.json"
     )
@@ -127,6 +137,9 @@ async def get_graph_json(request: Request, job_id: str) -> StreamingResponse:
 async def get_graph_md(request: Request, job_id: str) -> StreamingResponse:
     ctx = _ctx(request)
     path = await run_blocking(ctx, _require_artifact, request, job_id, "graph/graph.md")
+    if hasattr(request.state, "publication"):
+        body = await run_blocking(ctx, stream_local_file, path)
+        return _document_response(ctx, body, "text/markdown")
     body = await run_blocking(
         ctx, read_published_file, ctx.settings, path, job_id, "graph/graph.md"
     )

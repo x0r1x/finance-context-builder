@@ -79,6 +79,7 @@ from finance_context.store.duckdb_io import (
 from finance_context.store.fs import JsonItems, file_lock, read_parquet, update_json
 from finance_context.store.paths import session_job_dir, shared_book_dir
 from finance_context.store.receipt import commit_xls, digest
+from finance_context.store.release import seal
 
 _LOGGER = logging.getLogger("finance_context.pipeline")
 _TERMINAL_STATUS = {"succeeded", "degraded", "needs_input", "failed"}
@@ -505,6 +506,8 @@ class Pipeline:
             )
         else:
             record_published_generation(dest_dir)
+        if shared_dir is not None and content_sha256:
+            seal(dest_dir, book, publisher_stamp())
         if progress_enabled():
             if open_stage is not None:
                 emit_progress(
